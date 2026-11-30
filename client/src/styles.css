@@ -115,6 +115,8 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .rate-invert { white-space: nowrap; }
 .rate-unit-fraction { min-width: 3.2rem; display: inline-grid; grid-template-rows: 1fr 1fr; align-items: center; color: inherit; font-size: .65rem; line-height: 1; text-align: center; }.rate-unit-numerator { border-bottom: 1px solid currentColor; padding: .14rem .2rem .1rem; }.rate-unit-denominator { padding: .1rem .2rem .14rem; }
 .detail-actions .secondary { width: auto; padding: .42rem .65rem; font-size: .72rem; }
+.register-inline-save { display: flex; align-items: center; gap: .5rem; min-width: 0; margin-left: auto; }
+.register-inline-save .register-inline-status { flex: 0 1 auto; }
 .register-split-actions-row td { background: #f3f6f1; text-align: right; }
 .register-split-actions-row .secondary { width: auto; font-size: .72rem; }
 .statement-workspace { min-height: calc(100vh - 96px); }

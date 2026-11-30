@@ -1144,9 +1144,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           <span aria-hidden="true">↳</span> Add line</button>
       </td><td colSpan={6}>
         <div className="register-inline-actions">
-          <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
           {error && <span className="register-inline-error">{error}</span>}
-          <button type="button" className="link-button" aria-expanded={showValuationDetails}
+          <button type="button" className="secondary" aria-expanded={showValuationDetails}
             onClick={() => setShowValuationDetails((current) => !current)}>
             {showValuationDetails ? "Hide values, rates, currencies" : "Show values, rates, currencies"}</button>
           {showValuationDetails && <label className="register-inline-currency">Transaction value currency<select required value={valuationCurrencyId}
@@ -1161,8 +1160,11 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           {onDelete && <button type="button" className="danger-button" disabled={busy} onClick={onDelete}>
             Delete transaction</button>}
           <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
-          <button type="button" className="primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
-            {busy ? "Saving…" : "Save changes"}</button>
+          <div className="register-inline-save">
+            <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
+            <button type="button" className="primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
+              {busy ? "Saving…" : "Save changes"}</button>
+          </div>
         </div>
       </td></tr>
     </>;
