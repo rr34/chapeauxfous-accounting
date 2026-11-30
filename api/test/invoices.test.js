@@ -188,6 +188,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   const shared = { invoice_id: id, amount_minor: 1000 };
   let before;
   let failPosting = true;
+  let linkedPayment = false;
   let transactionOpen = false;
   let writes = 0;
   const db = {
@@ -210,6 +211,10 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
       if (sql.startsWith("SELECT p.payment_id, p.amount_minor")) return [[{
         payment_id: id, amount_minor: 1000, transaction_id: 43, TransactionDate: "2026-11-23",
       }]];
+      if (sql.startsWith("SELECT payment_id FROM accounting_invoice_payments")) {
+        assert.deepEqual(args, [id]);
+        return [linkedPayment ? [{ payment_id: id }] : []];
+      }
       if (sql.includes("FROM transactions")) {
         assert.deepEqual(args, [7, 42]);
         return [[{ ...posting, has_reconciled_lines: ledgerLines.some((line) => line.reconciliation_state === "reconciled") }]];
@@ -267,6 +272,12 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
         return [[]];
       }
       if (sql.startsWith("UPDATE transactions")) {
+        if (sql.includes("TransactionState = 'draft'")) {
+          assert.equal(transactionOpen, true);
+          assert.deepEqual(args, [42, 7]);
+          posting.TransactionState = "draft";
+          return [[]];
+        }
         if (sql.includes("TransactionState = 'posted'")) {
           assert.deepEqual(args, ["2026-11-26", 42, 7]);
           writes++;
@@ -305,6 +316,13 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
           row.amount_minor, row.revision, row.amount_remaining_minor, row.receivable_account_id, row.invoice_status] = args;
         return [[]];
       }
+      if (sql.includes("SET invoice_status = 'draft'")) {
+        assert.equal(transactionOpen, true);
+        row.invoice_status = "draft";
+        row.amount_remaining_minor = null;
+        row.revision = args[0];
+        return [[]];
+      }
       assert.match(sql, /SET invoice_status = 'open'/);
       assert.equal(transactionOpen, true);
       row.invoice_status = "open";
@@ -331,13 +349,30 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(row.invoice_status, "draft");
   assert.equal(posting.TransactionState, "draft");
   failPosting = false;
-  const issued = await invoices.issue(7, id, input);
+  let issued = await invoices.issue(7, id, input);
   assert.equal(issued.status, "open");
   assert.equal(issued.amountRemainingMinor, 2500);
   assert.equal(issued.postingTransactionId, 42);
   assert.equal(issued.postingDate, "2026-11-26");
   assert.equal((await invoices.issue(7, id, input)).postingTransactionId, 42);
   assert.equal(writes, 2);
+  await assert.rejects(invoices.returnToDraft(7, id, { revision }), { code: "INVOICE_REVISION_CONFLICT" });
+  await assert.rejects(invoices.returnToDraft(7, id, { revision: issued.revision }), { code: "RECONCILED_LINE_IMMUTABLE" });
+  ledgerLines[2].reconciliation_state = "unreconciled";
+  linkedPayment = true;
+  await assert.rejects(invoices.returnToDraft(7, id, { revision: issued.revision }), { code: "INVOICE_RETURN_TO_DRAFT_PAID" });
+  linkedPayment = false;
+  const returned = await invoices.returnToDraft(7, id, { revision: issued.revision });
+  assert.equal(returned.status, "draft");
+  assert.equal(returned.invoiceNumber, issued.invoiceNumber);
+  assert.equal(returned.postingTransactionId, null);
+  assert.equal(returned.postingDate, issued.postingDate);
+  assert.deepEqual(returned.lines, issued.lines);
+  assert.equal(posting.TransactionState, "draft");
+  assert.equal(posting.transaction_id, 42);
+  issued = await invoices.issue(7, id, { ...input, revision: returned.revision });
+  assert.equal(issued.postingTransactionId, 42);
+  ledgerLines[2].reconciliation_state = "reconciled";
   await assert.rejects(invoices.assignAccounts(7, id, { revision: issued.revision, receivable_account_id: 13 }),
     { code: "INVOICE_LINE_ACCOUNT_REQUIRED" });
   const labor = { invoice_line_id: revision, account_id: 12, description: "  Installation labor  " };
@@ -393,7 +428,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(combined.postingDate, "2026-11-21");
   assert.equal(combined.dueOn, null);
   assert.equal(combined.lines[1].description, "Replacement parts and supplies");
-  assert.equal(issued.hasReconciledLines, true);
+  assert.equal(issued.hasReconciledLines, false);
   const fullEdit = { revision: combined.revision, payer_name: "Updated payer", payer_email: "updated@example.com",
     description: "Updated invoice", currency: "USD", due_on: "2026-12-01", payment_methods: "card_only",
     posting_date: "2026-11-22", lines: [{ id: revision, description: "Labor revised", amount_minor: 3400, account_id: 13 },

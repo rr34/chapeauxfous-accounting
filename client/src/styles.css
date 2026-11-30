@@ -224,6 +224,7 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-payment-row { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr) minmax(0, 30%) minmax(5rem, 12%); align-items: baseline; gap: .25rem .55rem; width: 100%; padding: .45rem .55rem; border: 0; background: #f7faf6; color: #17231c; text-align: left; font-size: .85rem; }
 .invoice-payment-row:not(:disabled):hover { background: #e8f0e5; }
 .invoice-payment-row:disabled { cursor: default; }
+.invoice-payment-actions { display: flex; justify-content: flex-end; padding: .25rem .55rem .45rem; }
 .invoice-payment-description { overflow-wrap: anywhere; }
 .invoice-payment-account { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .invoice-payment-amount, .invoice-outstanding { text-align: right; font-variant-numeric: tabular-nums; }

@@ -192,6 +192,17 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
         payments.push({ payment_id, invoice_id, line_item_id, amount_minor, request_sha256 });
         return [[]];
       }
+      if (sql.startsWith("DELETE FROM accounting_invoice_payments")) {
+        assert.equal(inTransaction, true);
+        const index = payments.findIndex((payment) => payment.invoice_id === args[0] && payment.payment_id === args[1]);
+        if (index < 0) return [{ affectedRows: 0 }];
+        payments.splice(index, 1);
+        return [{ affectedRows: 1 }];
+      }
+      if (sql.includes("SUM(amount_minor)")) {
+        assert.deepEqual(args, [id]);
+        return [[{ paid: String(payments.reduce((sum, payment) => sum + payment.amount_minor, 0)) }]];
+      }
       if (sql.startsWith("UPDATE accounting_invoices")) {
         assert.equal(inTransaction, true);
         [invoice.amount_paid_minor, invoice.amount_remaining_minor, invoice.invoice_status, invoice.revision] = args;
@@ -249,4 +260,24 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
   assert.deepEqual(state.ledger.filter((line) => line.transaction_id === 60)
     .map((line) => [line.line_item_id, line.account_id, line.amount_units]),
   [[200, 12, "45000"], [201, 13, "-10000"], [202, 11, "-35000"]]);
+  const ledgerBeforeUnapply = structuredClone(state.ledger);
+  const revision = last.invoice.revision;
+  await assert.rejects(invoices.unapplyPayment(owner + 1, id, last.payment.id, { revision }), { code: "INVOICE_NOT_FOUND" });
+  await assert.rejects(invoices.unapplyPayment(owner, id, last.payment.id, { revision: first.invoice.revision }),
+    { code: "INVOICE_REVISION_CONFLICT" });
+  await assert.rejects(invoices.unapplyPayment(owner, id, randomUUID(), { revision }), { code: "INVOICE_PAYMENT_NOT_FOUND" });
+  const reopened = await invoices.unapplyPayment(owner, id, last.payment.id, { revision });
+  assert.equal(reopened.status, "open");
+  assert.equal(reopened.amountPaidMinor, 25000);
+  assert.equal(reopened.amountRemainingMinor, 35000);
+  assert.deepEqual(reopened.payments.map((payment) => payment.id), [first.payment.id, second.payment.id]);
+  assert.deepEqual(state.ledger, ledgerBeforeUnapply);
+  const availableAgain = await invoices.paymentCredits(owner, id, undefined, 60);
+  assert.ok(availableAgain.some((credit) => credit.lineItemId === 202 && credit.availableMinor === 35000 && !credit.fromSuspense));
+  const partial = await invoices.unapplyPayment(owner, id, first.payment.id, { revision: reopened.revision });
+  const unpaid = await invoices.unapplyPayment(owner, id, second.payment.id, { revision: partial.revision });
+  assert.equal(unpaid.amountPaidMinor, 0);
+  assert.equal(unpaid.amountRemainingMinor, 60000);
+  assert.deepEqual(unpaid.payments, []);
+  assert.deepEqual(state.ledger, ledgerBeforeUnapply);
 });

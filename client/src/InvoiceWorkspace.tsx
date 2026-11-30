@@ -67,6 +67,12 @@ function canPostLocally(invoice: Invoice) {
   return invoice.status === "draft" && !invoice.stripeInvoiceId && !invoice.sendPending && !invoice.sendReviewRequired;
 }
 
+function canReturnToDraft(invoice: Invoice) {
+  return invoice.status === "open" && invoice.postingTransactionId != null && !invoice.hasReconciledLines
+    && !invoice.stripeInvoiceId && !invoice.sentAt && !invoice.adoptedAt && !invoice.sendPending
+    && !invoice.sendReviewRequired && invoice.amountPaidMinor === 0 && !invoice.payments?.length;
+}
+
 function invoiceEditLock(invoice: Invoice | null) {
   if (invoice?.hasReconciledLines) return "This invoice has reconciled ledger lines. Undo reconciliation before editing.";
   if (invoice?.sendPending && invoice.postingTransactionId == null) {
@@ -138,7 +144,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const [receipts, setReceipts] = useState<ReceiptPage>({ objects: [], nextCursor: null });
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [issueDate, setIssueDate] = useState<string | null>(null);
+  const [returningToDraft, setReturningToDraft] = useState(false);
   const [applyingPayment, setApplyingPayment] = useState(false);
+  const [unapplyingPayment, setUnapplyingPayment] = useState<InvoicePayment | null>(null);
   const [paymentCredit, setPaymentCredit] = useState<InvoicePaymentCredit | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
@@ -261,7 +269,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     setSelected(invoice);
     setDraft(invoiceDraft(invoice));
     setConfirm(null);
+    setReturningToDraft(false);
     setApplyingPayment(false);
+    setUnapplyingPayment(null);
     setPaymentCredit(null);
   }
 
@@ -306,11 +316,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     });
   }
 
-  const disabled = busy || paymentReturn !== null || confirm !== null || issueDate !== null || applyingPayment;
+  const disabled = busy || paymentReturn !== null || confirm !== null || issueDate !== null
+    || applyingPayment || returningToDraft || unapplyingPayment !== null;
   const postingTransactionId = selected?.postingTransactionId;
   const dirty = Boolean(draft && (!draft.invoice || JSON.stringify(draft) !== JSON.stringify(invoiceDraft(draft.invoice))));
   const closeEditor = () => {
-    setDraft(null); setSelected(null); setConfirm(null); setIssueDate(null); setApplyingPayment(false); setPaymentCredit(null); setError("");
+    setDraft(null); setSelected(null); setConfirm(null); setIssueDate(null); setReturningToDraft(false);
+    setApplyingPayment(false); setUnapplyingPayment(null); setPaymentCredit(null); setError("");
   };
   return <section className="account-register invoice-workspace" aria-label="Invoices">
     <div className="section-heading"><h2>Invoices</h2><button className="secondary" type="button"
@@ -385,6 +397,8 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           onClick={() => void run(() => openInvoice(selected.id))}>Refresh Stripe status</button>}
         {postingTransactionId != null && <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => onOpenPosting(postingTransactionId))}>View ledger posting</button>}
+        {canReturnToDraft(selected) && !returningToDraft && <button type="button" className="secondary" disabled={disabled || dirty}
+          onClick={() => { setReturningToDraft(true); setError(""); }}>Return to draft</button>}
         {selected.hostedInvoiceUrl && <a href={selected.hostedInvoiceUrl} target="_blank" rel="noreferrer">Hosted invoice</a>}
         {selected.stripePdfUrl && <a href={selected.stripePdfUrl} target="_blank" rel="noreferrer">Stripe PDF</a>}
       </>}
@@ -406,6 +420,12 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
                 </span>
                 <strong className="invoice-payment-amount">{money(payment.amountMinor, selected.currency)}</strong>
               </button>
+              {!selected.stripeInvoiceId && (selected.status === "open" || selected.status === "paid") &&
+                <div className="invoice-payment-actions">
+                  <button type="button" className="secondary" disabled={disabled || dirty}
+                    aria-label={`Unapply payment of ${money(payment.amountMinor, selected.currency)} on ${payment.date}`}
+                    onClick={() => { setUnapplyingPayment(payment); setError(""); }}>Unapply payment</button>
+                </div>}
             </li>;
           })}</ul>
         </div>}
@@ -430,7 +450,19 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           await onPostingChanged();
         })}
         onCancel={() => { setApplyingPayment(false); setPaymentCredit(null); setError(""); }}
-      /> : confirm ? <div className="invoice-confirmation" role="group" aria-label="Confirm sending">
+      /> : unapplyingPayment && selected ? <div className="invoice-confirmation" role="group" aria-label="Unapply payment">
+        <p>Unapply the {money(unapplyingPayment.amountMinor, selected.currency)} payment from {unapplyingPayment.date}?
+          The receipt stays in the ledger as an available Accounts Receivable credit.</p>
+        <div className="invoice-actions">
+          <button className="primary" type="button" disabled={busy} onClick={() => void run(async () => {
+            const { invoice } = await api<{ invoice: Invoice }>(
+              `/invoices/${selected.id}/payments/${unapplyingPayment.id}/unapply`, json({ revision: selected.revision }), token);
+            setUnapplyingPayment(null);
+            await Promise.all([reloadAfterChange(invoice, "Payment unapplied."), onPostingChanged()]);
+          })}>Confirm unapply</button>
+          <button className="secondary" type="button" disabled={busy} onClick={() => setUnapplyingPayment(null)}>Cancel</button>
+        </div>
+      </div> : confirm ? <div className="invoice-confirmation" role="group" aria-label="Confirm sending">
           <p>{confirm.instruction}</p>
           <div className="invoice-actions">
             <button className="primary" type="button" disabled={busy} onClick={() => void run(async () => {
@@ -442,7 +474,18 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
             <button className="secondary" type="button" disabled={busy} onClick={() => setConfirm(null)}>Not yet</button>
           </div>
         </div>
-        : issueDate !== null && selected && <div className="invoice-confirmation" role="group" aria-label="Post invoice">
+        : returningToDraft && selected ? <div className="invoice-confirmation" role="group" aria-label="Return to draft">
+          <p>Return invoice #{selected.invoiceNumber} to Draft? Its ledger lines will stop counting toward posted balances until you post or send it again.</p>
+          <div className="invoice-actions">
+            <button className="primary" type="button" disabled={busy} onClick={() => void run(async () => {
+              const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${selected.id}/return-to-draft`,
+                json({ revision: selected.revision }), token);
+              setReturningToDraft(false);
+              await Promise.all([reloadAfterChange(invoice, "Invoice returned to draft."), onPostingChanged()]);
+            })}>Return to draft</button>
+            <button className="secondary" type="button" disabled={busy} onClick={() => setReturningToDraft(false)}>Cancel</button>
+          </div>
+        </div> : issueDate !== null && selected && <div className="invoice-confirmation" role="group" aria-label="Post invoice">
         <p>Post {money(selected.amountMinor, selected.currency)} to Accounts Receivable on {issueDate} for invoice #{selected.invoiceNumber}. This action records the invoice in the ledger without sending it to the customer.</p>
         <div className="invoice-actions">
           <button className="primary" type="button" disabled={busy || !issueDate} onClick={() => void run(async () => {

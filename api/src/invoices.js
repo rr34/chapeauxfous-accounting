@@ -393,6 +393,33 @@ export function createInvoiceService(pool, {
     });
   }
 
+  async function returnToDraft(owner, id, input) {
+    const { revision } = z.object({ revision: z.uuid() }).parse(input);
+    return withPoolTransaction(pool, async (db) => {
+      const row = await getRow(db, owner, id, true);
+      if (row.revision !== revision) {
+        throw fail("The invoice changed. Reopen it before returning it to draft.", "INVOICE_REVISION_CONFLICT");
+      }
+      if (row.invoice_status !== "open" || row.stripe_invoice_id || row.send_started_at
+        || row.sent_at || row.adopted_at || row.send_review_required) {
+        throw fail("Only a locally posted invoice can return to draft.", "INVOICE_RETURN_TO_DRAFT_LOCKED");
+      }
+      const posting = await invoicePosting(db, row, true);
+      if (!posting) throw fail("The invoice has no posted ledger transaction.", "INVOICE_RETURN_TO_DRAFT_LOCKED");
+      const [[payment]] = await db.execute(`SELECT payment_id FROM accounting_invoice_payments
+        WHERE invoice_id = ? LIMIT 1 FOR UPDATE`, [id]);
+      if (payment || Number(row.amount_paid_minor) !== 0) {
+        throw fail("An invoice with applied payments cannot return to draft.", "INVOICE_RETURN_TO_DRAFT_PAID");
+      }
+      await assertInvoiceLinesUnreconciled(db, posting, true);
+      await db.execute(`UPDATE transactions SET TransactionState = 'draft', UpdatedAt = CURRENT_TIMESTAMP()
+        WHERE transaction_id = ? AND owner_person_id = ?`, [posting.transaction_id, owner]);
+      await db.execute(`UPDATE accounting_invoices SET invoice_status = 'draft', amount_remaining_minor = NULL, revision = ?
+        WHERE owner_person_id = ? AND invoice_id = ?`, [randomUUID(), owner, id]);
+      return invoiceObject(db, await getRow(db, owner, id));
+    });
+  }
+
   async function requirePayableInvoice(db, row) {
     if (row.stripe_invoice_id) throw fail("Manage payments for this hosted invoice in Stripe.", "INVOICE_STRIPE_PAYMENT_MANAGED");
     if (row.invoice_status !== "open" || !await invoicePosting(db, row)) {
@@ -445,6 +472,32 @@ export function createInvoiceService(pool, {
         amount === remaining ? "paid" : "open", randomUUID(), owner, id]);
       const invoice = await invoiceObject(db, await getRow(db, owner, id));
       return { invoice, payment: invoice.payments.find((payment) => payment.id === data.request_id), idempotentReplay: false };
+    });
+  }
+
+  async function unapplyPayment(owner, id, paymentId, input) {
+    const { revision } = z.object({ revision: z.uuid() }).parse(input);
+    return withPoolTransaction(pool, async (db) => {
+      const row = await getRow(db, owner, id, true);
+      if (row.revision !== revision) {
+        throw fail("The invoice changed. Reopen it before unapplying the payment.", "INVOICE_REVISION_CONFLICT");
+      }
+      if (row.stripe_invoice_id) throw fail("Manage payments for this hosted invoice in Stripe.", "INVOICE_STRIPE_PAYMENT_MANAGED");
+      if (!["open", "paid"].includes(row.invoice_status)) {
+        throw fail("Only an open or paid invoice can unapply payments.", "INVOICE_PAYMENT_NOT_UNAPPLICABLE");
+      }
+      const [removed] = await db.execute("DELETE FROM accounting_invoice_payments WHERE invoice_id = ? AND payment_id = ?",
+        [id, paymentId]);
+      if (removed.affectedRows !== 1) throw fail("Applied payment not found on this invoice.", "INVOICE_PAYMENT_NOT_FOUND", 404);
+      const [[balance]] = await db.execute(`SELECT CAST(COALESCE(SUM(amount_minor), 0) AS CHAR) AS paid
+        FROM accounting_invoice_payments WHERE invoice_id = ?`, [id]);
+      const paid = BigInt(balance.paid);
+      const outstanding = BigInt(row.amount_minor) - paid;
+      const remaining = outstanding > 0n ? outstanding : 0n;
+      await db.execute(`UPDATE accounting_invoices SET amount_paid_minor = ?, amount_remaining_minor = ?, invoice_status = ?, revision = ?
+        WHERE owner_person_id = ? AND invoice_id = ?`,
+      [String(paid), String(remaining), remaining === 0n ? "paid" : "open", randomUUID(), owner, id]);
+      return invoiceObject(db, await getRow(db, owner, id));
     });
   }
 
@@ -985,6 +1038,6 @@ export function createInvoiceService(pool, {
 
   const readSavedInvoice = (owner, id) => withPoolTransaction(pool, async (db) =>
     invoiceObject(db, await getRow(db, owner, id), { includePdfDate: true }));
-  return { saveDraft, saveEdits, issue, paymentCredits, paymentDeposit, applyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
+  return { saveDraft, saveEdits, issue, returnToDraft, paymentCredits, paymentDeposit, applyPayment, unapplyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
     list, listTable, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
 }
