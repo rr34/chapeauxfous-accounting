@@ -135,7 +135,7 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
           <span className="invoice-line-number">{index + 1}.</span>
           <div className="invoice-line-main">
             <textarea aria-label={`Description for line ${index + 1}`} rows={1} value={line.description}
-              maxLength={1000} readOnly={!editable}
+              maxLength={1000} readOnly={!accountsEditable}
               onChange={(event) => setLine(line.key, { description: event.target.value })} />
             {receiptsEditable && !line.receiptRef && <button className="secondary invoice-line-receipt-toggle" type="button"
               aria-label={`Add receipt to line ${index + 1}`} aria-expanded={openReceiptLine === line.key}
@@ -191,7 +191,7 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
         {actions}
         <button className="secondary" type="button" disabled={busy} onClick={onClose}>{mode === "read" ? "Close" : "Cancel"}</button>
         {mode !== "read" && <button className="primary" type="submit" disabled={editingLocked || !dirty || (editable && !started)}>
-          {creating ? "Create draft" : mode === "payer" ? "Save recipient" : mode === "accounts" ? "Save accounts" : "Save changes"}
+          {creating ? "Create draft" : mode === "payer" ? "Save recipient" : "Save changes"}
         </button>}
       </footer>
     </form>

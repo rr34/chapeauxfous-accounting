@@ -258,14 +258,22 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     if (mode === "read") return;
     void run(async () => {
       if (mode === "accounts" && value.invoice) {
-        const original = new Map(value.invoice.lines?.map((line) => [line.id, line.accountId]));
+        const original = new Map(value.invoice.lines?.map((line) => [line.id, line]));
         const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/accounts`,
           json({ revision: value.invoice.revision,
             receivable_account_id: value.receivableAccountId !== value.invoice.receivableAccountId ? value.receivableAccountId : undefined,
-            lines: value.lines.filter((line) => original.get(line.key) !== line.accountId)
-              .map((line) => ({ invoice_line_id: line.key, account_id: line.accountId })),
+            lines: value.lines.flatMap((line) => {
+              const saved = original.get(line.key);
+              const accountChanged = line.accountId !== saved?.accountId;
+              const descriptionChanged = line.description !== saved?.description;
+              return accountChanged || descriptionChanged ? [{
+                invoice_line_id: line.key,
+                account_id: accountChanged ? line.accountId : undefined,
+                description: descriptionChanged ? line.description : undefined,
+              }] : [];
+            }),
           }, "PATCH"), token);
-        await reloadAfterChange(invoice, "Invoice accounts saved.");
+        await reloadAfterChange(invoice, "Invoice changes saved.");
         if (invoice.postingTransactionId != null) await onPostingChanged();
         return;
       }
@@ -351,7 +359,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       actions={selected && !editingAccounts && <>
         {editorMode(selected) !== "draft" && (!selected.sendPending || postingTransactionId != null) &&
           <button type="button" className="secondary" disabled={disabled || dirty}
-          onClick={() => { setEditingAccounts(true); setError(""); }}>Edit accounts</button>}
+          onClick={() => { setEditingAccounts(true); setError(""); }}>Edit accounts and descriptions</button>}
         <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => openInvoicePdf(selected, token, false))}>Preview PDF</button>
         <button type="button" className="secondary" disabled={disabled || dirty}

@@ -203,7 +203,9 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
       }
       if (sql.startsWith("UPDATE line_items")) {
         assert.equal(transactionOpen, true);
-        (args[2] === 42 ? ledgerLines : paymentLines).find((line) => line.line_item_id === args[1]).account_id = args[0];
+        const line = (args[2] === 42 ? ledgerLines : paymentLines).find((line) => line.line_item_id === args[1]);
+        if (sql.includes("SET memo = ?")) line.memo = args[0];
+        else line.account_id = args[0];
         return [[]];
       }
       if (sql.startsWith("UPDATE transactions")) {
@@ -256,7 +258,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(writes, 2);
   await assert.rejects(invoices.assignAccounts(7, id, { revision: issued.revision, receivable_account_id: 13 }),
     { code: "INVOICE_LINE_ACCOUNT_REQUIRED" });
-  const labor = { invoice_line_id: revision, account_id: 12 };
+  const labor = { invoice_line_id: revision, account_id: 12, description: "  Installation labor  " };
   const parts = { invoice_line_id: id, account_id: 13 };
   await assert.rejects(invoices.assignAccounts(7, id, { revision: issued.revision, lines: [labor, parts] }),
     { code: "RECONCILED_LINE_IMMUTABLE" });
@@ -267,12 +269,18 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(reassigned.amountRemainingMinor, 2500);
   assert.deepEqual(ledgerLines.map((line) => [line.line_item_id, line.account_id, line.amount_units]),
     [[1, 11, "25000"], [2, 12, "-21000"], [3, 12, "-4000"]]);
+  const descriptionEdit = { lines: [{ invoice_line_id: id, description: "Replacement parts" }] };
+  await assert.rejects(invoices.assignAccounts(7, id, { ...descriptionEdit, revision: issued.revision }),
+    { code: "INVOICE_REVISION_CONFLICT" });
+  const described = await invoices.assignAccounts(7, id, { ...descriptionEdit, revision: reassigned.revision });
+  assert.equal(described.lines[1].description, "Replacement parts");
+  assert.equal(ledgerLines[2].reconciliation_state, "reconciled");
   ledgerLines[1].receipt_ref = "agent-slayer://files/8";
   const { objects: [reread] } = await invoices.list(7, { invoice_id: id });
   assert.deepEqual(reread.lines.map(({ description, amountMinor, accountId, receiptRef }) =>
     [description, amountMinor, accountId, receiptRef]),
-  [["Labor", 2100, 12, "agent-slayer://files/8"], ["Parts", 400, 12, null]]);
-  const move = { revision: reassigned.revision, receivable_account_id: 14 };
+  [["Installation labor", 2100, 12, "agent-slayer://files/8"], ["Replacement parts", 400, 12, null]]);
+  const move = { revision: described.revision, receivable_account_id: 14 };
   shared.invoice_id = revision;
   await assert.rejects(invoices.assignAccounts(7, id, move), { code: "INVOICE_RECEIVABLE_PAYMENT_CONFLICT" });
   shared.invoice_id = id;

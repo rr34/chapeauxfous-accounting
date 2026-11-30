@@ -29,12 +29,23 @@ export const invoiceReceiptAssignments = z.object({
   revision: z.uuid(),
   lines: z.array(z.object({ invoice_line_id: z.uuid(), receipt_ref: invoiceReceiptRef.nullable() })).min(1).max(500),
 });
+const invoiceLineDescription = z.string().trim().min(1).max(1000);
+const invoiceAccountAssignment = z.object({ invoice_line_id: z.uuid(), account_id: invoiceAccountId });
 export const invoiceAccountAssignments = z.object({
   revision: z.uuid(),
   receivable_account_id: invoiceAccountId.optional(),
-  lines: z.array(z.object({ invoice_line_id: z.uuid(), account_id: invoiceAccountId })).max(500).optional(),
+  lines: z.array(invoiceAccountAssignment).max(500).optional(),
 }).refine((input) => input.receivable_account_id != null || Boolean(input.lines?.length),
   "Choose at least one invoice account assignment.");
+const invoiceAccountEdits = z.object({
+  ...invoiceAccountAssignments.shape,
+  lines: z.array(invoiceAccountAssignment.extend({
+    account_id: invoiceAccountId.optional(),
+    description: invoiceLineDescription.optional(),
+  }).refine((line) => line.account_id != null || line.description != null,
+    "Provide an account or a description for each line.")).max(500).optional(),
+}).refine((input) => input.receivable_account_id != null || Boolean(input.lines?.length),
+  "Choose at least one invoice account or line description to edit.");
 export const invoiceDraft = z.object({
   ...invoicePayer.shape,
   description: z.string().trim().max(1000).nullable().optional(),
@@ -43,7 +54,7 @@ export const invoiceDraft = z.object({
   due_on: z.iso.date().nullable().optional(),
   payment_methods: z.enum(["ach_only", "card_only", "card_and_ach"]).default("ach_only"),
   lines: z.array(z.object({
-    description: z.string().trim().min(1).max(1000),
+    description: invoiceLineDescription,
     amount_minor: z.number().int().min(0).max(99999999).default(0),
     account_id: invoiceAccountId.optional(),
     receipt_ref: invoiceReceiptRef.nullable().optional(),
@@ -430,46 +441,58 @@ export function createInvoiceService(pool, {
   }
 
   async function assignAccounts(owner, id, input) {
-    const data = invoiceAccountAssignments.parse(input);
+    const data = invoiceAccountEdits.parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
-      if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before assigning accounts.", "INVOICE_REVISION_CONFLICT");
+      if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
       const transaction = await invoiceTransaction(db, row, true);
       const posting = transaction?.TransactionState === "posted" ? transaction : null;
       if (sendPending(row) && !posting) {
-        throw fail("Account assignments are locked while the invoice is being issued through Stripe.", "INVOICE_POSTING_ACCOUNTS_LOCKED");
+        throw fail("Accounts and descriptions are locked while the invoice is being issued through Stripe.", "INVOICE_POSTING_ACCOUNTS_LOCKED");
       }
       const targetReceivable = data.receivable_account_id ?? Number(row.receivable_account_id);
       const receivableChanged = targetReceivable !== Number(row.receivable_account_id);
       const lines = await readInvoiceLines(db, row, transaction, true);
-      const changes = new Map((data.lines ?? []).map((line) => [line.invoice_line_id, line.account_id]));
+      const changes = new Map((data.lines ?? []).map((line) => [line.invoice_line_id, line]));
       if (changes.size !== (data.lines?.length ?? 0) || [...changes.keys()].some((key) => !lines.some((line) => line.invoice_line_id === key))) {
         throw fail("Use distinct line IDs from this invoice.", "INVOICE_ACCOUNT_LINES_INVALID", 400);
       }
-      const targetLines = posting ? lines.filter((line) => changes.has(line.invoice_line_id)
-        && changes.get(line.invoice_line_id) !== Number(line.account_id)) : lines;
-      if (posting && !receivableChanged && targetLines.length === 0) return invoiceObject(db, row);
-      if (receivableChanged && lines.some((line) => (changes.get(line.invoice_line_id) ?? Number(line.account_id)) === targetReceivable)) {
+      const accountFor = (line) => changes.get(line.invoice_line_id)?.account_id ?? Number(line.account_id);
+      const movedLines = lines.filter((line) => accountFor(line) !== Number(line.account_id));
+      const editedDescriptions = lines.flatMap((line) => {
+        const description = changes.get(line.invoice_line_id)?.description;
+        return description != null && description !== line.description ? [{ line, description }] : [];
+      });
+      if (!receivableChanged && !movedLines.length && !editedDescriptions.length) return invoiceObject(db, row);
+      if (receivableChanged && lines.some((line) => accountFor(line) === targetReceivable)) {
         throw fail("The A/R account must differ from every invoice billing account.", "INVOICE_LINE_ACCOUNT_REQUIRED", 400);
       }
-      const accounts = await resolveInvoiceAccounts(db, owner, row.currency,
-        targetReceivable,
-        targetLines.map((line) => changes.get(line.invoice_line_id) ?? line.account_id));
-      const assignments = targetLines.flatMap((line, index) => changes.has(line.invoice_line_id)
-        ? [{ line, accountId: accounts.lineIds[index] }] : []);
-      if (posting) {
-        const moves = receivableChanged
-          ? await reclassifyInvoiceReceivable(db, row, posting, accounts.receivableId, accounts.scale)
-          : new Map([[posting.transaction_id, []]]);
-        moves.get(posting.transaction_id).push(...assignments);
-        for (const [transactionId, linesToMove] of moves) {
-          await reclassifyInvoicePosting(db, owner, { transaction_id: transactionId }, linesToMove);
+      if (receivableChanged || movedLines.length) {
+        const targetLines = posting ? movedLines : lines;
+        const accounts = await resolveInvoiceAccounts(db, owner, row.currency,
+          targetReceivable, targetLines.map(accountFor));
+        if (posting) {
+          const moves = receivableChanged
+            ? await reclassifyInvoiceReceivable(db, row, posting, accounts.receivableId, accounts.scale)
+            : new Map([[posting.transaction_id, []]]);
+          moves.get(posting.transaction_id).push(...movedLines.map((line, index) => ({ line, accountId: accounts.lineIds[index] })));
+          for (const [transactionId, linesToMove] of moves) {
+            await reclassifyInvoicePosting(db, owner, { transaction_id: transactionId }, linesToMove);
+          }
+        } else if (lines.length) {
+          await saveInvoiceLedgerDraft(db, { ...row, receivable_account_id: accounts.receivableId }, accounts, lines, lines);
         }
       }
+      for (const { line, description } of editedDescriptions) {
+        await db.execute("UPDATE line_items SET memo = ? WHERE line_item_id = ? AND transaction_id = ?",
+          [description, line.line_item_id, transaction.transaction_id]);
+      }
+      if (editedDescriptions.length) {
+        await db.execute("UPDATE transactions SET UpdatedAt = CURRENT_TIMESTAMP() WHERE transaction_id = ? AND owner_person_id = ?",
+          [transaction.transaction_id, owner]);
+      }
       await db.execute("UPDATE accounting_invoices SET receivable_account_id = ?, revision = ? WHERE owner_person_id = ? AND invoice_id = ?",
-        [accounts.receivableId, randomUUID(), owner, id]);
-      if (!posting && lines.length) await saveInvoiceLedgerDraft(db, { ...row, receivable_account_id: accounts.receivableId },
-        accounts, lines, lines);
+        [targetReceivable, randomUUID(), owner, id]);
       return invoiceObject(db, await getRow(db, owner, id));
     });
   }

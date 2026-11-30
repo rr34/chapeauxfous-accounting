@@ -1081,9 +1081,6 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           {formatRegisterDate(date)} <span aria-hidden="true">✎</span></button></td>
         <td className="register-description"><textarea aria-label="Transaction description" value={description}
           onChange={(event) => setDescription(event.target.value)} rows={2} />
-          <button type="button" className="register-values-toggle" aria-expanded={showValuationDetails}
-            onClick={() => setShowValuationDetails((current) => !current)}>
-            {showValuationDetails ? "Hide values & rates" : "Values & rates"}</button>
           {evidenceFiles.map((evidence) => <button type="button" className="register-evidence-link"
             key={evidence.id} onClick={() => void downloadEvidenceFile(evidence.downloadPath
               ?? `/api/evidence-files/${evidence.id}/content`, evidence.fileName, token)
@@ -1142,10 +1139,17 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           {registerEditValueRow(line, index)}
         </Fragment>;
       })}
-      <tr className="register-inline-actions-row"><td /><td colSpan={6}>
+      <tr className="register-inline-actions-row"><td className="register-inline-add-cell">
+        <button type="button" className="register-inline-add-line" onClick={addBalancingLine}>
+          <span aria-hidden="true">↳</span> Add line</button>
+      </td><td colSpan={6}>
         <div className="register-inline-actions">
-          <button type="button" className="secondary" onClick={addBalancingLine}>＋ Add line</button>
-          <label className="register-inline-currency">Transaction value currency<select required value={valuationCurrencyId}
+          <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
+          {error && <span className="register-inline-error">{error}</span>}
+          <button type="button" className="link-button" aria-expanded={showValuationDetails}
+            onClick={() => setShowValuationDetails((current) => !current)}>
+            {showValuationDetails ? "Hide values, rates, currencies" : "Show values, rates, currencies"}</button>
+          {showValuationDetails && <label className="register-inline-currency">Transaction value currency<select required value={valuationCurrencyId}
             disabled={paymentLinks.length > 0}
             onChange={(event) => {
               const nextId = event.target.value ? Number(event.target.value) : "";
@@ -1153,9 +1157,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
               setLines((current) => rebalanceLines(current.map((candidate) =>
                 synchronizeLine({ ...candidate, rateSource: "implied" }, Number(nextId))), Number(nextId)));
             }}><option value="">Choose currency…</option>
-            <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>
-          <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
-          {error && <span className="register-inline-error">{error}</span>}
+            <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}
           {onDelete && <button type="button" className="danger-button" disabled={busy} onClick={onDelete}>
             Delete transaction</button>}
           <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
