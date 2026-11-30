@@ -737,6 +737,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     hostedInvoiceUrl: z.string().nullable(), stripePdfUrl: z.string().nullable(),
     sentAt: z.string().nullable(), adoptedAt: z.string().nullable(), refreshFailed: z.boolean(),
     postingTransactionId: z.number().int().positive().nullable().optional(),
+    postingDate: z.iso.date().nullable().optional().describe("The ledger transaction date, planned for drafts and effective for posted invoices. Null when no ledger transaction exists."),
     payments: z.array(paymentOutput).optional(),
     lines: z.array(z.object({
       id: invoiceId, sourceRef: z.string(), position: z.number().int(), description: z.string(),

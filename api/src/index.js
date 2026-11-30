@@ -6,7 +6,7 @@ import { requireAuth } from "./auth.js";
 import { createApiToken, listApiTokens, revokeApiToken } from "./api-tokens.js";
 import { mountAccountingMcp } from "./mcp.js";
 import { z } from "zod";
-import { createInvoiceService, invoiceAccountId, invoiceDraft, invoiceId, invoiceIssue, invoiceReceiptAssignments, stripeBrowserKey, stripeInvoiceId } from "./invoices.js";
+import { createInvoiceService, invoiceAccountId, invoiceEditorDraft, invoiceId, invoiceIssue, invoiceReceiptAssignments, invoiceTableQuery, stripeBrowserKey, stripeInvoiceId } from "./invoices.js";
 import { invoicePdfFilename, renderInvoicePdf } from "./invoice-pdf.js";
 import { invoicePaymentInput } from "./invoice-payments.js";
 import { readLedgerInvoiceLinks } from "./invoice-ledger.js";
@@ -139,6 +139,7 @@ app.get("/api/invoices", ...invoiceRoute((owner, req) => invoices.list(owner, {
   invoice_number: z.coerce.number().int().positive().optional().parse(req.query.invoice_number),
   text: z.string().trim().min(1).max(255).optional().parse(req.query.text),
 })));
+app.get("/api/invoices/table", ...invoiceRoute((owner, req) => invoices.listTable(owner, invoiceTableQuery.parse(req.query))));
 app.get("/api/invoice-receipts", ...invoiceRoute((owner, req) => listInvoiceReceipts(pool, owner,
   z.coerce.number().int().positive().optional().parse(req.query.cursor))));
 app.post("/api/invoice-receipts", requireAuth,
@@ -152,7 +153,7 @@ app.post("/api/invoice-receipts", requireAuth,
     return { receipt };
   }, (res, result) => res.status(201).json(result)));
 app.post("/api/invoices", ...invoiceRoute(async (owner, req) => ({
-  invoice: await invoices.saveDraft(owner, invoiceDraft.parse(req.body)),
+  invoice: await invoices.saveDraft(owner, invoiceEditorDraft.parse(req.body)),
 })));
 app.post("/api/invoices/adopt", ...invoiceRoute((owner, req) =>
   invoices.adopt(owner, stripeInvoiceId.parse(req.body?.stripeInvoiceId), {
@@ -186,7 +187,7 @@ app.get("/api/invoices/:id/preview-pdf", ...invoiceRoute(async (owner, req) => {
   }).send(bytes);
 }));
 app.patch("/api/invoices/:id", ...invoiceRoute(async (owner, req) => ({
-  invoice: await invoices.saveDraft(owner, invoiceDraft.parse(req.body), {
+  invoice: await invoices.saveDraft(owner, invoiceEditorDraft.parse(req.body), {
     id: invoiceId.parse(req.params.id), revision: invoiceId.parse(req.body?.revision),
   }),
 })));
@@ -197,6 +198,9 @@ app.patch("/api/invoices/:id/payer", ...invoiceRoute(async (owner, req) => {
 }));
 app.patch("/api/invoices/:id/accounts", ...invoiceRoute(async (owner, req) => ({
   invoice: await invoices.assignAccounts(owner, invoiceId.parse(req.params.id), req.body),
+})));
+app.patch("/api/invoices/:id/posting-date", ...invoiceRoute(async (owner, req) => ({
+  invoice: await invoices.changePostingDate(owner, invoiceId.parse(req.params.id), req.body),
 })));
 app.patch("/api/invoices/:id/receipts", ...invoiceRoute(async (owner, req) => ({
   invoice: await invoices.assignReceipts(owner, invoiceId.parse(req.params.id), req.body),

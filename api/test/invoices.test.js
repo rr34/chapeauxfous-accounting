@@ -6,7 +6,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 process.env.MYSQL_HOST = "127.0.0.1";
 process.env.MYSQL_USER = "test";
 process.env.MYSQL_DATABASE = "accounting_test";
-const { createInvoiceService } = await import("../src/invoices.js");
+const { createInvoiceService, invoiceTableQuery } = await import("../src/invoices.js");
 const { readLedgerInvoiceLinks, readInvoiceLines } = await import("../src/invoice-ledger.js");
 const { createAccountingMcpServer } = await import("../src/mcp.js");
 const { extractDeferredActionReference } = await import("../../../agent-chapeaux-fous/src/deferred-actions.mjs");
@@ -24,6 +24,30 @@ const accounts = [
   { account_id: 12, type: "expense", name: "Suspense", is_suspense: 1, account_currency_id: 1, scale: 2 },
   { account_id: 13, type: "income", name: "Revenue", is_suspense: 0, account_currency_id: 1, scale: 2 },
 ];
+
+test("invoice table filters posted ledger dates and invoice fields before paginating", async () => {
+  const row = { invoice_id: id, invoice_number: "27", posting_date: "2026-11-15",
+    payer_name: "Acme", payer_email: null, invoice_status: "paid", amount_minor: "500", currency: "USD" };
+  const service = createInvoiceService({ async execute(sql, params) {
+    assert.match(sql, /LEFT JOIN transactions t ON t.transaction_id = i.ledger_transaction_id/);
+    assert.match(sql, /t.owner_person_id = i.owner_person_id AND t.TransactionState = 'posted'/);
+    assert.match(sql, /WHERE i.owner_person_id = \? AND t.TransactionDate >= \? AND t.TransactionDate <= \?/);
+    assert.match(sql, /i.invoice_number = \?.*LOCATE.*i.invoice_status = \?/);
+    assert.match(sql, /ORDER BY \(t.TransactionDate\) IS NULL, t.TransactionDate ASC, i.invoice_number DESC LIMIT \? OFFSET \?/);
+    assert.deepEqual(params, [7, "2026-11-01", "2026-11-30", 27, "Acme", "paid", 26, 25]);
+    return [Array.from({ length: 26 }, (_, index) => ({ ...row, invoice_number: String(27 + index) }))];
+  } });
+  const result = await service.listTable(7, invoiceTableQuery.parse({
+    sort: "postingDate", direction: "asc", offset: "25", postedFrom: "2026-11-01",
+    postedThrough: "2026-11-30", invoiceNumber: "27", customer: " Acme ", status: "paid",
+  }));
+  assert.equal(result.nextOffset, 50);
+  assert.equal(result.objects.length, 25);
+  assert.deepEqual(result.objects[0], { id, invoiceNumber: 27, postingDate: "2026-11-15",
+    payerName: "Acme", payerEmail: null, status: "paid", amountMinor: 500, currency: "USD" });
+  assert.equal(invoiceTableQuery.safeParse({ sort: "unknown" }).success, false);
+  assert.equal(invoiceTableQuery.safeParse({ postedFrom: "2026-11-30", postedThrough: "2026-11-01" }).success, false);
+});
 
 test("ledger invoice links identify exact billing and allocation rows without claiming the bank line", async () => {
   const base = { invoice_id: id, invoice_number: "27", currency: "USD", receivable_account_id: "11" };
@@ -190,6 +214,11 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
         assert.deepEqual(args, [42, 11]);
         return [[ledgerLines[0]]];
       }
+      if (sql.includes("reconciliation_state = 'reconciled' LIMIT 1 FOR UPDATE")) {
+        assert.equal(transactionOpen, true);
+        assert.deepEqual(args, [42]);
+        return [ledgerLines.filter((line) => line.reconciliation_state === "reconciled").slice(0, 1)];
+      }
       if (sql.includes("AS target_is_receiving_account")) {
         assert.deepEqual(args, [14, 7, id]);
         return [[payment]];
@@ -216,12 +245,22 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
           if (failPosting) throw new Error("Ledger write failed");
           return [[]];
         }
+        if (sql.includes("SET TransactionDate = ?")) {
+          assert.equal(transactionOpen, true);
+          assert.deepEqual(args.slice(1), [42, 7]);
+          posting = { ...posting, TransactionDate: args[0] };
+          return [[]];
+        }
         assert.ok([42, 43].includes(args[0]));
         assert.equal(args[1], 7);
         return [[]];
       }
       if (sql.includes("SET receivable_account_id")) {
         [row.receivable_account_id, row.revision] = args;
+        return [[]];
+      }
+      if (sql.includes("SET revision = ?")) {
+        row.revision = args[0];
         return [[]];
       }
       assert.match(sql, /SET invoice_status = 'open'/);
@@ -254,6 +293,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(issued.status, "open");
   assert.equal(issued.amountRemainingMinor, 2500);
   assert.equal(issued.postingTransactionId, 42);
+  assert.equal(issued.postingDate, "2026-11-26");
   assert.equal((await invoices.issue(7, id, input)).postingTransactionId, 42);
   assert.equal(writes, 2);
   await assert.rejects(invoices.assignAccounts(7, id, { revision: issued.revision, receivable_account_id: 13 }),
@@ -293,6 +333,19 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(moved.postingTransactionId, 42);
   assert.deepEqual(ledgerLines.map((line) => line.account_id), [14, 12, 12]);
   assert.deepEqual(paymentLines.map((line) => line.account_id), [14, 15]);
+  const dateEdit = { revision: moved.revision, posting_date: "2026-11-20" };
+  await assert.rejects(invoices.changePostingDate(7, id, dateEdit), { code: "RECONCILED_LINE_IMMUTABLE" });
+  assert.equal(posting.TransactionDate, "2026-11-26");
+  ledgerLines[2].reconciliation_state = "unreconciled";
+  const redated = await invoices.changePostingDate(7, id, dateEdit);
+  assert.equal(redated.postingDate, "2026-11-20");
+  assert.equal(redated.postingTransactionId, 42);
+  assert.equal(redated.amountRemainingMinor, 2500);
+  await assert.rejects(invoices.changePostingDate(7, id, dateEdit), { code: "INVOICE_REVISION_CONFLICT" });
+  const combined = await invoices.assignAccounts(7, id, { revision: redated.revision,
+    posting_date: "2026-11-21", lines: [{ invoice_line_id: id, description: "Replacement parts and supplies" }] });
+  assert.equal(combined.postingDate, "2026-11-21");
+  assert.equal(combined.lines[1].description, "Replacement parts and supplies");
 });
 
 test("Stripe setup returns to the initiating Accounting owner and browser", async () => {
@@ -338,7 +391,7 @@ test("a confirmed invoice sends once, with an owner- and revision-bound handoff"
     stripe_hosted_url: null, stripe_pdf_url: null, sent_at: null, adopted_at: null, send_started_at: null,
   };
   const calls = [];
-  const posting = { transaction_id: 42, TransactionState: "draft" };
+  const posting = { transaction_id: 42, TransactionState: "draft", TransactionDate: "2026-11-24" };
   let finalized = false;
   let failSend = true;
   const db = {
@@ -364,7 +417,7 @@ test("a confirmed invoice sends once, with an owner- and revision-bound handoff"
         source_id: id, description: "Work", amount_units: "-2500", scale: 2, receipt_ref: null, account_id: 12,
       }]];
       if (sql.startsWith("UPDATE transactions")) {
-        assert.deepEqual(args, ["2026-11-26", 42, 7]);
+        assert.deepEqual(args, ["2026-11-24", 42, 7]);
         assert.equal(posting.TransactionState, "draft");
         posting.TransactionDate = args[0];
         posting.TransactionState = "posted";
@@ -452,6 +505,7 @@ test("a confirmed invoice sends once, with an owner- and revision-bound handoff"
     assert.equal(Boolean(result.isError), false, JSON.stringify(result.structuredContent ?? result.content));
     assert.equal(result.structuredContent.invoice.hostedInvoiceUrl, status.hosted_invoice_url);
     assert.equal(result.structuredContent.invoice.postingTransactionId, 42);
+    assert.equal(result.structuredContent.invoice.postingDate, "2026-11-24");
     assert.deepEqual(calls, ["customer", "create", "mark", "line", "finalize", "post", "send", "send"]);
     assert.equal((await invoices.send(7, handoff.arguments.send_token)).idempotentReplay, true);
     assert.equal(calls.length, 8);

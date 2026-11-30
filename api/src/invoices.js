@@ -3,7 +3,7 @@ import Stripe from "stripe";
 import { z } from "zod";
 import { createTransaction, validateTransaction } from "./accounting.js";
 import { withConnectionTransaction, withPoolTransaction } from "./db.js";
-import { invoiceTransaction, postInvoiceLedger, readInvoiceLines, saveInvoiceLedgerDraft } from "./invoice-ledger.js";
+import { invoiceTransaction, postInvoiceLedger, readInvoiceLines, saveInvoiceLedgerDraft, updateInvoiceLedgerDate } from "./invoice-ledger.js";
 import { validateInvoiceReceiptRefs } from "./invoice-receipts.js";
 import { findInvoicePaymentCredits, invoiceMinorToLedgerUnits, invoicePaymentInput, linkInvoiceDeposit, linkInvoicePayment, previewInvoiceDeposit,
   paymentReceivable, readInvoicePayments, recordInvoicePayment } from "./invoice-payments.js";
@@ -16,6 +16,19 @@ const policies = {
 export const invoiceId = z.uuid();
 export const invoiceIssue = z.object({ revision: z.uuid(), issue_date: z.iso.date() });
 export const invoiceStatus = z.enum(["draft", "open", "paid", "void", "uncollectible"]);
+export const invoiceTableQuery = z.object({
+  sort: z.enum(["postingDate", "invoiceNumber", "customer", "status"]).default("invoiceNumber"),
+  direction: z.enum(["asc", "desc"]).default("desc"),
+  offset: z.coerce.number().int().nonnegative().default(0),
+  postedFrom: z.iso.date().optional(),
+  postedThrough: z.iso.date().optional(),
+  invoiceNumber: z.coerce.number().int().positive().optional(),
+  customer: z.string().trim().min(1).max(500).optional(),
+  status: invoiceStatus.optional(),
+  text: z.string().trim().min(1).max(255).optional(),
+}).refine(({ postedFrom, postedThrough }) => !postedFrom || !postedThrough || postedFrom <= postedThrough, {
+  path: ["postedThrough"], message: "The posting date range must end on or after its start.",
+});
 export const invoicePayer = z.object({
   payer_name: z.string().trim().min(1).max(500).nullable().optional(),
   payer_email: z.email().max(320).nullable().optional(),
@@ -39,13 +52,15 @@ export const invoiceAccountAssignments = z.object({
   "Choose at least one invoice account assignment.");
 const invoiceAccountEdits = z.object({
   ...invoiceAccountAssignments.shape,
+  posting_date: z.iso.date().optional(),
   lines: z.array(invoiceAccountAssignment.extend({
     account_id: invoiceAccountId.optional(),
     description: invoiceLineDescription.optional(),
   }).refine((line) => line.account_id != null || line.description != null,
     "Provide an account or a description for each line.")).max(500).optional(),
-}).refine((input) => input.receivable_account_id != null || Boolean(input.lines?.length),
-  "Choose at least one invoice account or line description to edit.");
+}).refine((input) => input.posting_date != null || input.receivable_account_id != null || Boolean(input.lines?.length),
+  "Choose a posting date, account, or line description to edit.");
+const invoicePostingDateEdit = z.object({ revision: z.uuid(), posting_date: z.iso.date() });
 export const invoiceDraft = z.object({
   ...invoicePayer.shape,
   description: z.string().trim().max(1000).nullable().optional(),
@@ -60,6 +75,7 @@ export const invoiceDraft = z.object({
     receipt_ref: invoiceReceiptRef.nullable().optional(),
   })).min(1).max(100),
 });
+export const invoiceEditorDraft = invoiceDraft.extend({ posting_date: z.iso.date().optional() });
 
 function fail(message, code, status = 409) {
   return Object.assign(new Error(message), { code, status });
@@ -121,6 +137,7 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
     stripePdfUrl: row.stripe_pdf_url, sentAt: row.sent_at, adoptedAt: row.adopted_at, refreshFailed,
     ...(includePdfDate ? { pdfDate: (posting?.TransactionDate ?? row.sent_at ?? row.created_at)?.slice(0, 10) ?? null } : {}),
     ...(includeLines ? {
+      postingDate: transaction?.TransactionDate ?? null,
       postingTransactionId: posting ? Number(posting.transaction_id) : null,
       payments,
       lines: lines.map((line) => ({
@@ -296,11 +313,13 @@ export function createInvoiceService(pool, {
     if (postFinalized && remote.metadata?.accounting_invoice_id === id && remote.metadata?.accounting_ledger_posting === "1"
       && finalizedAt && ["open", "paid", "uncollectible"].includes(remote.status)) {
       const row = await getRow(db, owner, id, true);
-      if (row.send_started_at && !row.adopted_at && row.stripe_invoice_id === remote.id && !await invoicePosting(db, row)) {
+      const ownsPosting = row.send_started_at && !row.adopted_at && row.stripe_invoice_id === remote.id;
+      const transaction = ownsPosting ? await invoiceTransaction(db, row, true) : null;
+      if (ownsPosting && transaction?.TransactionState !== "posted") {
         if (remote.currency?.toUpperCase() !== row.currency || Number(remote.total) !== Number(row.amount_minor)) {
           throw fail("Stripe’s finalized currency or total differs from the saved invoice.", "INVOICE_STRIPE_POSTING_MISMATCH");
         }
-        await postInvoiceLedger(db, row, new Date(finalizedAt * 1000).toISOString().slice(0, 10));
+        await postInvoiceLedger(db, row, transaction?.TransactionDate ?? new Date(finalizedAt * 1000).toISOString().slice(0, 10));
       }
     }
     await db.execute(`UPDATE accounting_invoices SET stripe_status = ?, amount_paid_minor = ?,
@@ -399,7 +418,7 @@ export function createInvoiceService(pool, {
   }
 
   async function saveDraft(owner, input, { id = randomUUID(), revision = null } = {}) {
-    const data = invoiceDraft.parse(input);
+    const data = invoiceEditorDraft.parse(input);
     return withPoolTransaction(pool, async (db) => {
       const total = data.lines.reduce((sum, line) => sum + line.amount_minor, 0);
       if (total > 99999999) throw fail("The invoice total exceeds the supported limit.", "INVOICE_AMOUNT_LIMIT", 400);
@@ -435,7 +454,7 @@ export function createInvoiceService(pool, {
           currency = ?, due_on = ?, payment_methods = ?, amount_minor = ?, revision = ?, amount_remaining_minor = NULL,
           receivable_account_id = ? WHERE owner_person_id = ? AND invoice_id = ?`, [...values, accounts.receivableId, owner, id]);
       }
-      await saveInvoiceLedgerDraft(db, await getRow(db, owner, id), accounts, data.lines, existing);
+      await saveInvoiceLedgerDraft(db, await getRow(db, owner, id), accounts, data.lines, existing, data.posting_date);
       return invoiceObject(db, await getRow(db, owner, id));
     });
   }
@@ -450,6 +469,7 @@ export function createInvoiceService(pool, {
       if (sendPending(row) && !posting) {
         throw fail("Accounts and descriptions are locked while the invoice is being issued through Stripe.", "INVOICE_POSTING_ACCOUNTS_LOCKED");
       }
+      const dateChanged = data.posting_date != null && await updateInvoiceLedgerDate(db, row, transaction, data.posting_date);
       const targetReceivable = data.receivable_account_id ?? Number(row.receivable_account_id);
       const receivableChanged = targetReceivable !== Number(row.receivable_account_id);
       const lines = await readInvoiceLines(db, row, transaction, true);
@@ -463,7 +483,7 @@ export function createInvoiceService(pool, {
         const description = changes.get(line.invoice_line_id)?.description;
         return description != null && description !== line.description ? [{ line, description }] : [];
       });
-      if (!receivableChanged && !movedLines.length && !editedDescriptions.length) return invoiceObject(db, row);
+      if (!dateChanged && !receivableChanged && !movedLines.length && !editedDescriptions.length) return invoiceObject(db, row);
       if (receivableChanged && lines.some((line) => accountFor(line) === targetReceivable)) {
         throw fail("The A/R account must differ from every invoice billing account.", "INVOICE_LINE_ACCOUNT_REQUIRED", 400);
       }
@@ -519,8 +539,24 @@ export function createInvoiceService(pool, {
     });
   }
 
+  async function changePostingDate(owner, id, input) {
+    const data = invoicePostingDateEdit.parse(input);
+    return withPoolTransaction(pool, async (db) => {
+      const row = await getRow(db, owner, id, true);
+      if (row.revision !== data.revision) {
+        throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
+      }
+      const posting = await invoicePosting(db, row, true);
+      if (await updateInvoiceLedgerDate(db, row, posting, data.posting_date)) {
+        await db.execute("UPDATE accounting_invoices SET revision = ? WHERE owner_person_id = ? AND invoice_id = ?",
+          [randomUUID(), owner, id]);
+      }
+      return invoiceObject(db, await getRow(db, owner, id));
+    });
+  }
+
   async function correctPaidPayer(owner, id, revision, input) {
-    const payer = invoicePayer.required().strict().parse(input);
+    const payer = invoicePayer.required().extend({ posting_date: z.iso.date().optional() }).strict().parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
       if (row.revision !== revision) {
@@ -528,6 +564,9 @@ export function createInvoiceService(pool, {
       }
       if (row.stripe_invoice_id || row.invoice_status !== "paid") {
         throw fail("Recipient correction is available for locally paid invoices.", "INVOICE_PAYER_LOCKED");
+      }
+      if (payer.posting_date != null) {
+        await updateInvoiceLedgerDate(db, row, await invoicePosting(db, row, true), payer.posting_date);
       }
       await db.execute(`UPDATE accounting_invoices SET payer_name = ?, payer_email = ?, revision = ?
         WHERE owner_person_id = ? AND invoice_id = ?`, [payer.payer_name, payer.payer_email, randomUUID(), owner, id]);
@@ -556,6 +595,48 @@ export function createInvoiceService(pool, {
     return {
       objects: await Promise.all(rows.slice(0, limit).map((row) => invoiceObject(pool, row, { includeLines: false }))),
       nextCursor: rows.length > limit ? rows[limit - 1].invoice_id : null,
+    };
+  }
+
+  async function listTable(owner, { sort, direction, offset, postedFrom, postedThrough, invoiceNumber, customer, status, text }) {
+    const sortColumn = {
+      postingDate: "t.TransactionDate",
+      invoiceNumber: "i.invoice_number",
+      customer: "LOWER(COALESCE(NULLIF(i.payer_name, ''), NULLIF(i.payer_email, '')))",
+      status: "CAST(i.invoice_status AS CHAR)",
+    }[sort];
+    const order = direction === "asc" ? "ASC" : "DESC";
+    const orderBy = sort === "invoiceNumber" ? `i.invoice_number ${order}`
+      : `(${sortColumn}) IS NULL, ${sortColumn} ${order}, i.invoice_number DESC`;
+    const conditions = ["i.owner_person_id = ?"];
+    const params = [owner];
+    function add(value, condition) {
+      if (value == null) return;
+      conditions.push(condition);
+      params.push(value);
+    }
+    add(postedFrom, "t.TransactionDate >= ?");
+    add(postedThrough, "t.TransactionDate <= ?");
+    add(invoiceNumber, "i.invoice_number = ?");
+    add(customer, "LOCATE(LOWER(?), LOWER(CONCAT_WS(' ', i.payer_name, i.payer_email))) > 0");
+    add(status, "i.invoice_status = ?");
+    add(text, "LOCATE(LOWER(?), LOWER(CONCAT_WS(' ', CONCAT('#', i.invoice_number), i.payer_name, i.payer_email, i.description, i.stripe_invoice_id))) > 0");
+    const limit = 25;
+    const [rows] = await pool.execute(`SELECT i.invoice_id, i.invoice_number, i.payer_name, i.payer_email,
+      i.invoice_status, i.amount_minor, i.currency, t.TransactionDate AS posting_date
+      FROM accounting_invoices i
+      LEFT JOIN transactions t ON t.transaction_id = i.ledger_transaction_id
+        AND t.owner_person_id = i.owner_person_id AND t.TransactionState = 'posted'
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+    [...params, limit + 1, offset]);
+    return {
+      objects: rows.slice(0, limit).map((row) => ({
+        id: row.invoice_id, invoiceNumber: Number(row.invoice_number), postingDate: row.posting_date,
+        payerName: row.payer_name, payerEmail: row.payer_email, status: row.invoice_status,
+        amountMinor: Number(row.amount_minor), currency: row.currency,
+      })),
+      nextOffset: rows.length > limit ? offset + limit : null,
     };
   }
 
@@ -797,6 +878,6 @@ export function createInvoiceService(pool, {
 
   const readSavedInvoice = (owner, id) => withPoolTransaction(pool, async (db) =>
     invoiceObject(db, await getRow(db, owner, id), { includePdfDate: true }));
-  return { saveDraft, issue, paymentCredits, paymentDeposit, applyPayment, assignAccounts, assignReceipts, correctPaidPayer, readSavedInvoice,
-    list, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
+  return { saveDraft, issue, paymentCredits, paymentDeposit, applyPayment, assignAccounts, assignReceipts, changePostingDate, correctPaidPayer, readSavedInvoice,
+    list, listTable, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
 }

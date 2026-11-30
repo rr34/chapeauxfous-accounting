@@ -55,7 +55,7 @@ export async function readInvoiceLines(db, row, transaction, lock = false) {
   }));
 }
 
-export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = []) {
+export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = [], postingDate) {
   const owner = Number(row.owner_person_id);
   const units = (amount) => String(invoiceMinorToLedgerUnits(amount, row.currency, accounts.scale));
   const description = `Invoice #${row.invoice_number}${row.payer_name ? ` · ${row.payer_name}` : ""}`;
@@ -67,7 +67,7 @@ export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing 
   const arLine = { accountId: accounts.receivableId, amountUnits: units(row.amount_minor), memo: row.description };
   let transactionId = row.ledger_transaction_id;
   if (transactionId == null) {
-    const result = await createTransaction({ personId: owner, transactionDate: row.created_at.slice(0, 10),
+    const result = await createTransaction({ personId: owner, transactionDate: postingDate ?? row.created_at.slice(0, 10),
       valuationCurrencyId: accounts.currencyId, description, sourceSystem: invoicePostingSource, sourceId: row.invoice_id,
       lineItems: [arLine, ...billingLines], post: false,
     }, (work) => work(db));
@@ -82,6 +82,7 @@ export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing 
   }
   const transaction = await invoiceTransaction(db, row, true);
   if (transaction.TransactionState !== "draft") throw new Error("Only an invoice draft can replace its ledger lines.");
+  if (postingDate != null) await updateInvoiceLedgerDate(db, row, transaction, postingDate);
   const [updated] = await db.execute(`UPDATE line_items SET account_id = ?, amount_units = ?, value_units = ?, memo = ?
     WHERE transaction_id = ? AND source_id IS NULL`,
   [arLine.accountId, arLine.amountUnits, arLine.amountUnits, arLine.memo, transactionId]);
@@ -100,6 +101,24 @@ export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing 
   await db.execute(`UPDATE transactions SET description = ?, valuation_currency_id = ?, UpdatedAt = CURRENT_TIMESTAMP()
     WHERE transaction_id = ? AND owner_person_id = ?`, [description, accounts.currencyId, transactionId, owner]);
   await validateTransaction(db, Number(transactionId), owner, { lock: true });
+}
+
+// The caller holds the invoice and transaction locks.
+export async function updateInvoiceLedgerDate(db, row, transaction, postingDate) {
+  if (!transaction || !["draft", "posted"].includes(transaction.TransactionState)) {
+    throw Object.assign(new Error("This invoice has no editable ledger transaction."),
+      { code: "INVOICE_POSTING_DATE_LOCKED", status: 409 });
+  }
+  if (transaction.TransactionDate === postingDate) return false;
+  const [[reconciled]] = await db.execute(`SELECT line_item_id FROM line_items
+    WHERE transaction_id = ? AND reconciliation_state = 'reconciled' LIMIT 1 FOR UPDATE`, [transaction.transaction_id]);
+  if (reconciled) {
+    throw Object.assign(new Error("A transaction containing reconciled lines cannot change date."),
+      { code: "RECONCILED_LINE_IMMUTABLE", status: 409 });
+  }
+  await db.execute(`UPDATE transactions SET TransactionDate = ?, UpdatedAt = CURRENT_TIMESTAMP()
+    WHERE transaction_id = ? AND owner_person_id = ?`, [postingDate, transaction.transaction_id, row.owner_person_id]);
+  return true;
 }
 
 export async function postInvoiceLedger(db, row, transactionDate) {

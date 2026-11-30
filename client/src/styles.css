@@ -170,7 +170,7 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-create-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
 .invoice-header-row { display: grid; gap: .6rem; align-items: start; }
 .invoice-header-payer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.invoice-header-payment { grid-template-columns: minmax(8.5rem, 1fr) minmax(0, .8fr) minmax(0, 1.65fr) minmax(0, .85fr); }
+.invoice-header-payment { grid-template-columns: minmax(8.5rem, 1fr) minmax(0, .8fr) minmax(0, 1.65fr) minmax(8.5rem, 1fr) minmax(0, .85fr); }
 .invoice-header-account { grid-template-columns: minmax(0, 1fr) 6rem; }
 .invoice-header-row label, .invoice-header-row input, .invoice-header-row select { min-width: 0; }
 .invoice-header-row input, .invoice-header-row select { min-height: 2.25rem; padding: .38rem .5rem; }
@@ -208,6 +208,15 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
   .invoice-header-payment { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .invoice-list { margin: 0; padding: 0; list-style: none; }
+.invoice-table-wrap { overflow: auto; min-width: 0; min-height: 0; border: 1px solid #e0e4dd; border-radius: 8px; }
+.invoice-table { width: 100%; border-collapse: collapse; background: white; font-size: .875rem; }
+.invoice-table th, .invoice-table td { padding: .55rem .75rem; text-align: left; border-bottom: 1px solid #e5e9e3; }
+.invoice-table th { position: sticky; top: 0; background: #eef2ec; color: #526158; white-space: nowrap; }
+.invoice-table th button { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 700; }
+.invoice-table tbody tr:last-child td { border-bottom: 0; }
+.invoice-table tbody tr:hover { background: #f5f8f3; }
+.invoice-table .link-button { padding: 0; text-decoration: underline; }
+.invoice-table .amount { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .invoice-list li { display: flex; gap: .7rem; align-items: center; border-bottom: 1px solid #dce2da; padding: .45rem 0; }
 .invoice-payment-list { margin-top: .35rem; border: 2px solid #48584d; border-radius: 6px; }
 .invoice-payment-list li { display: block; padding: 0; }

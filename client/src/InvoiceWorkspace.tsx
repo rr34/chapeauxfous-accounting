@@ -21,11 +21,18 @@ type Invoice = {
   sentAt: string | null; lines?: InvoiceLine[];
   sendPending: boolean; sendReviewRequired: boolean;
   receivableAccountId: number;
+  postingDate?: string | null;
   postingTransactionId?: number | null;
   payments?: InvoicePayment[];
 };
 type Draft = InvoiceDraftFields & { invoice: Invoice | null };
-type Page = { objects: Invoice[]; nextCursor: string | null };
+type InvoiceRow = Pick<Invoice, "id" | "invoiceNumber" | "payerName" | "payerEmail" | "status" | "amountMinor" | "currency">
+  & { postingDate: string | null };
+type Page = { objects: InvoiceRow[]; nextOffset: number | null };
+const sortColumns = [
+  ["postingDate", "Posting date"], ["invoiceNumber", "Invoice number"], ["customer", "Customer"], ["status", "Payment status"],
+] as const;
+type InvoiceSort = { sort: typeof sortColumns[number][0]; direction: "asc" | "desc" };
 type ReceiptPage = { objects: InvoiceReceiptOption[]; nextCursor: string | null };
 type Confirmation = { instruction: string; onApproval: { arguments: { send_token: string } } };
 
@@ -46,6 +53,7 @@ function invoiceDraft(invoice: Invoice | null = null): Draft {
   return {
     invoice, payer: invoice?.payerName ?? "", email: invoice?.payerEmail ?? "", description: invoice?.description ?? "",
     currency: invoice?.currency ?? "USD", due: invoice?.dueOn ?? "", methods: invoice?.paymentMethods ?? "ach_only",
+    postingDate: invoice ? invoice.postingDate ?? "" : localDate(),
     receivableAccountId: invoice?.receivableAccountId,
     lines: invoice?.lines?.map((line) => ({
       key: line.id, description: line.description, amount: unitsToDecimal(String(line.amountMinor), scale(invoice.currency)),
@@ -116,9 +124,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
 }) {
   const fullAccountNames = useMemo(() => accountFullNames(accounts), [accounts]);
   const [connection, setConnection] = useState<StripeConnection | null>(null);
-  const [page, setPage] = useState<Page>({ objects: [], nextCursor: null });
-  const [filter, setFilter] = useState("");
-  const [query, setQuery] = useState("");
+  const [page, setPage] = useState<Page>({ objects: [], nextOffset: null });
+  const [filters, setFilters] = useState<URLSearchParams>(() => new URLSearchParams());
+  const [sort, setSort] = useState<InvoiceSort>({ sort: "invoiceNumber", direction: "desc" });
   const [selected, setSelected] = useState<Invoice | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [editingAccounts, setEditingAccounts] = useState(false);
@@ -133,11 +141,29 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const [notice, setNotice] = useState("");
   const stripeReturn = useRef<Promise<void> | null>(null);
 
-  async function fetchPage(text = query, cursor?: string) {
-    const params = new URLSearchParams();
-    if (text) params.set("text", text);
-    if (cursor) params.set("cursor", cursor);
-    return api<Page>(`/invoices?${params}`, {}, token);
+  async function fetchPage(activeFilters = filters, activeSort = sort, offset = 0) {
+    const params = new URLSearchParams(activeFilters);
+    params.set("sort", activeSort.sort);
+    params.set("direction", activeSort.direction);
+    params.set("offset", String(offset));
+    return api<Page>(`/invoices/table?${params}`, {}, token);
+  }
+
+  function applyFilters(next: URLSearchParams) {
+    return run(async () => {
+      setPage(await fetchPage(next));
+      setFilters(next);
+    });
+  }
+
+  function sortBy(column: InvoiceSort["sort"]) {
+    const next: InvoiceSort = { sort: column, direction: sort.sort === column
+      ? (sort.direction === "asc" ? "desc" : "asc")
+      : (column === "postingDate" || column === "invoiceNumber" ? "desc" : "asc") };
+    return run(async () => {
+      setPage(await fetchPage(filters, next));
+      setSort(next);
+    });
   }
 
   useEffect(() => {
@@ -148,7 +174,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     });
     void pending.then(async () => {
       const [stripe, initial, receiptPage] = await Promise.allSettled([
-        api<StripeConnection>("/payments/stripe", {}, token), api<Page>("/invoices", {}, token),
+        api<StripeConnection>("/payments/stripe", {}, token), api<Page>("/invoices/table", {}, token),
         api<ReceiptPage>("/invoice-receipts", {}, token),
       ]);
       if (!current) return;
@@ -214,6 +240,11 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   async function openInvoice(id: string) {
     const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${id}`, {}, token);
     showInvoice(invoice);
+    const row = page.objects.find((item) => item.id === id);
+    if (row && (row.status !== invoice.status
+      || row.postingDate !== (invoice.postingTransactionId != null ? invoice.postingDate : null))) {
+      setPage(await fetchPage());
+    }
   }
 
   function findPaymentInLedger(invoice: Invoice) {
@@ -223,7 +254,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
 
   function showInvoice(invoice: Invoice) {
     setSelected(invoice);
-    setPage((current) => ({ ...current, objects: current.objects.map((item) => item.id === invoice.id ? invoice : item) }));
     setDraft(invoiceDraft(invoice));
     setEditingAccounts(false);
     setConfirm(null);
@@ -255,12 +285,20 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   function saveDraft(event: FormEvent, value: Draft) {
     event.preventDefault();
     const mode = editingAccounts ? "accounts" : editorMode(value.invoice);
-    if (mode === "read") return;
+    const postingDate = value.postingDate !== (value.invoice?.postingDate ?? "") ? value.postingDate : undefined;
     void run(async () => {
+      if (mode === "read") {
+        if (!value.invoice?.postingTransactionId || !postingDate) return;
+        const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/posting-date`,
+          json({ revision: value.invoice.revision, posting_date: postingDate }, "PATCH"), token);
+        await reloadAfterChange(invoice, "Posting date saved.");
+        await onPostingChanged();
+        return;
+      }
       if (mode === "accounts" && value.invoice) {
         const original = new Map(value.invoice.lines?.map((line) => [line.id, line]));
         const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/accounts`,
-          json({ revision: value.invoice.revision,
+          json({ revision: value.invoice.revision, posting_date: postingDate,
             receivable_account_id: value.receivableAccountId !== value.invoice.receivableAccountId ? value.receivableAccountId : undefined,
             lines: value.lines.flatMap((line) => {
               const saved = original.get(line.key);
@@ -280,14 +318,16 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       const payer = { payer_name: value.payer.trim() || null, payer_email: value.email.trim() || null };
       if (mode === "payer" && value.invoice) {
         const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/payer`,
-          json({ ...payer, revision: value.invoice.revision }, "PATCH"), token);
-        await reloadAfterChange(invoice, "Recipient saved.");
+          json({ ...payer, revision: value.invoice.revision, posting_date: postingDate }, "PATCH"), token);
+        await reloadAfterChange(invoice, "Invoice changes saved.");
+        if (postingDate) await onPostingChanged();
         return;
       }
       const digits = scale(value.currency);
       const payload = {
         ...payer,
         description: value.description.trim() || null, currency: value.currency, due_on: value.due || null,
+        posting_date: postingDate,
         payment_methods: value.methods, revision: value.invoice?.revision,
         receivable_account_id: value.receivableAccountId,
         lines: value.lines.filter((line, index) => index < (value.invoice?.lines?.length ?? 0)
@@ -368,13 +408,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           && selected.lines?.length && selected.lines.length <= 100
           && selected.lines.every((line) => line.amountMinor >= 0) ? <button type="button" className="secondary"
           disabled={disabled || dirty} onClick={() => {
-            setDraft({ ...invoiceDraft(selected), invoice: null, due: "" });
+            setDraft({ ...invoiceDraft(selected), invoice: null, due: "", postingDate: localDate() });
             setSelected(null);
             setError("");
           }}>Copy to new draft</button> : null}
         {editorMode(selected) === "draft" && selected.amountMinor > 0 && selected.payerName && !confirm && issueDate === null &&
           <button className="secondary" type="button" disabled={busy || dirty} onClick={() => {
-            setIssueDate(localDate());
+            setIssueDate(selected.postingDate || localDate());
             setError("");
           }}>Post invoice</button>}
         {selected.status === "open" && selected.amountRemainingMinor > 0 && postingTransactionId != null
@@ -447,40 +487,77 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           </div>
         </div>
         : issueDate !== null && selected && <div className="invoice-confirmation" role="group" aria-label="Post invoice">
-        <p>Post {money(selected.amountMinor, selected.currency)} to Accounts Receivable for invoice #{selected.invoiceNumber}. This action records the invoice in the ledger without sending it to the customer.</p>
-        <label>Posting date<input type="date" value={issueDate} disabled={busy}
-          onChange={(event) => setIssueDate(event.target.value)} /></label>
+        <p>Post {money(selected.amountMinor, selected.currency)} to Accounts Receivable on {issueDate} for invoice #{selected.invoiceNumber}. This action records the invoice in the ledger without sending it to the customer.</p>
         <div className="invoice-actions">
           <button className="primary" type="button" disabled={busy || !issueDate} onClick={() => void run(async () => {
             const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${selected.id}/issue`,
               json({ revision: selected.revision, issue_date: issueDate }), token);
             setIssueDate(null);
             await reloadAfterChange(invoice, "Invoice posted to the ledger.");
+            await onPostingChanged();
           })}>Post invoice</button>
           <button className="secondary" type="button" disabled={busy} onClick={() => setIssueDate(null)}>Cancel</button>
         </div>
       </div>} />}
     <form className="invoice-inline-form" onSubmit={(event) => {
       event.preventDefault();
-      void run(async () => {
-        const text = filter.trim();
-        setPage(await fetchPage(text));
-        setQuery(text);
-      });
+      const next = new URLSearchParams();
+      for (const [key, value] of new FormData(event.currentTarget)) {
+        if (typeof value === "string" && value.trim()) next.set(key, value.trim());
+      }
+      const from = next.get("postedFrom");
+      const through = next.get("postedThrough");
+      if (from && through && from > through) {
+        setError("The posting date range must end on or after its start.");
+        return;
+      }
+      void applyFilters(next);
     }}>
-      <label>Find invoices<input type="search" value={filter} maxLength={255} disabled={disabled}
-        onChange={(event) => setFilter(event.target.value)} /></label>
-      <button className="secondary" disabled={disabled}>Search</button>
+      <label>Posted from<input name="postedFrom" type="date" disabled={disabled} /></label>
+      <label>Posted through<input name="postedThrough" type="date" disabled={disabled} /></label>
+      <label>Invoice number<input name="invoiceNumber" type="number" min="1" step="1" disabled={disabled} /></label>
+      <label>Customer<input name="customer" type="search" maxLength={500} disabled={disabled} /></label>
+      <label>Payment status<select name="status" disabled={disabled}>
+        <option value="">All statuses</option>
+        <option value="paid">Paid</option>
+        <option value="open">Open (balance due)</option>
+        <option value="draft">Draft</option>
+        <option value="void">Void</option>
+        <option value="uncollectible">Uncollectible</option>
+      </select></label>
+      <label>Find invoices<input name="text" type="search" maxLength={255} disabled={disabled} /></label>
+      <button className="secondary" disabled={disabled}>Apply filters</button>
+      <button className="secondary" type="reset" disabled={disabled}
+        onClick={() => void applyFilters(new URLSearchParams())}>Clear filters</button>
     </form>
-    {!busy && page.objects.length === 0 && <p>No invoices found.</p>}
-    <ul className="invoice-list">{page.objects.map((invoice) => <li key={invoice.id}>
-      <button className="secondary" type="button" disabled={disabled} aria-pressed={selected?.id === invoice.id}
-        onClick={() => void run(() => openInvoice(invoice.id))}>{invoice.displayName}</button>
-      <span>{statusLabel(invoice.status)}</span>
-    </li>)}</ul>
-    {page.nextCursor && <button className="secondary" disabled={disabled} type="button" onClick={() => void run(async () => {
-      const next = await fetchPage(query, page.nextCursor ?? undefined);
-      setPage({ objects: [...page.objects, ...next.objects], nextCursor: next.nextCursor });
+    <div className="invoice-table-wrap">
+      <table className="invoice-table" aria-label="Invoices">
+        <thead><tr>{sortColumns.map(([column, label]) => {
+          const active = sort.sort === column;
+          return <th key={column} scope="col" aria-sort={active
+            ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
+            <button type="button" disabled={disabled} onClick={() => void sortBy(column)}>
+              {label} <span aria-hidden="true">{active ? (sort.direction === "asc" ? "↑" : "↓") : "↕"}</span>
+            </button>
+          </th>;
+        })}<th scope="col" className="amount">Total</th></tr></thead>
+        <tbody>
+          {page.objects.map((invoice) => <tr key={invoice.id}>
+            <td>{invoice.postingDate ?? "Unposted"}</td>
+            <td><button className="link-button" type="button" disabled={disabled}
+              aria-label={`Open invoice #${invoice.invoiceNumber}`}
+              onClick={() => void run(() => openInvoice(invoice.id))}>#{invoice.invoiceNumber}</button></td>
+            <td>{invoice.payerName || invoice.payerEmail || "—"}</td>
+            <td>{statusLabel(invoice.status)}</td>
+            <td className="amount">{money(invoice.amountMinor, invoice.currency)}</td>
+          </tr>)}
+          {!busy && page.objects.length === 0 && <tr><td colSpan={5}>No invoices found.</td></tr>}
+        </tbody>
+      </table>
+    </div>
+    {page.nextOffset != null && <button className="secondary" disabled={disabled} type="button" onClick={() => void run(async () => {
+      const next = await fetchPage(filters, sort, page.nextOffset ?? 0);
+      setPage({ objects: [...page.objects, ...next.objects], nextOffset: next.nextOffset });
     })}>Load more</button>}
   </section>;
 }

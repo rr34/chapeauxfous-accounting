@@ -9,7 +9,7 @@ export type EditableInvoiceLine = {
   key: string; description: string; amount: string; accountId?: number; receiptRef?: string | null;
 };
 export type InvoiceDraftFields = {
-  payer: string; email: string; description: string; currency: string; due: string;
+  payer: string; email: string; description: string; currency: string; due: string; postingDate: string;
   methods: PaymentMethods; receivableAccountId?: number; lines: EditableInvoiceLine[];
 };
 export type InvoiceReceiptOption = { sourceRef: string; displayName: string };
@@ -24,6 +24,7 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
   title: string; eyebrow?: string; busy: boolean; onClose: () => void; children: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdrop = useRef(false);
   const titleId = useId();
   useEffect(() => {
     const element = dialog.current;
@@ -32,7 +33,15 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
   }, []);
   return <dialog className="invoice-dialog" ref={dialog} aria-labelledby={titleId}
     onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
-    onClick={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
+    onPointerDown={(event) => { pointerDownOnBackdrop.current = event.target === event.currentTarget; }}
+    onPointerUp={(event) => {
+      pointerDownOnBackdrop.current &&= event.target === event.currentTarget;
+    }}
+    onClick={(event) => {
+      const backdropClick = pointerDownOnBackdrop.current && event.target === event.currentTarget;
+      pointerDownOnBackdrop.current = false;
+      if (backdropClick && !busy) onClose();
+    }}>
     <div className="invoice-dialog-content">
       <header className="invoice-dialog-heading">
         <div>{eyebrow && <p className="eyebrow">{eyebrow}</p>}<h2 id={titleId}>{title}</h2></div>
@@ -60,6 +69,8 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
   const creating = existingLineCount === null;
   const editable = mode === "draft";
   const payerEditable = editable || mode === "payer";
+  const postingDateEditable = editable || posted;
+  const canSave = mode !== "read" || postingDateEditable;
   const accountsEditable = editable || mode === "accounts";
   const receiptsEditable = mode !== "accounts";
   const [openReceiptLine, setOpenReceiptLine] = useState<string | null>(null);
@@ -98,8 +109,8 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
             onChange={(event) => onChange({ ...draft, email: event.target.value })} /></label>
         </div>
         <div className="invoice-header-row invoice-header-payment">
-          <label>Due date<input type="date" value={draft.due} readOnly={!editable}
-            onChange={(event) => onChange({ ...draft, due: event.target.value })} /></label>
+          <label>Posting date<input type="date" value={draft.postingDate} readOnly={!postingDateEditable} required={postingDateEditable}
+            onChange={(event) => onChange({ ...draft, postingDate: event.target.value })} /></label>
           <div className="invoice-header-field"><span>Status</span><strong>{paymentStatus || "Draft"}</strong></div>
           <label>Payment methods<select value={draft.methods} disabled={!editable}
             onChange={(event) => onChange({ ...draft, methods: event.target.value as PaymentMethods })}>
@@ -107,6 +118,8 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
             <option value="card_and_ach">Credit card and bank account</option>
             <option value="card_only">Credit card only</option>
           </select></label>
+          <label>Due date<input type="date" value={draft.due} readOnly={!editable}
+            onChange={(event) => onChange({ ...draft, due: event.target.value })} /></label>
           <div className="invoice-header-field"><span>Total</span><strong>{editable ? total : savedTotal ?? total}</strong></div>
         </div>
         <div className="invoice-header-row invoice-header-account">
@@ -182,16 +195,16 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
         </article>)}</div>
       </fieldset>
       {creating && <p className="muted">You only need one line to start. Payer, due date, and prices can be filled in later.</p>}
-      {mode === "payer" && <p className="muted">You can correct the recipient on this locally paid invoice.</p>}
+      {mode === "payer" && <p className="muted">You can correct the recipient and posting date on this locally paid invoice.</p>}
       {mode === "accounts" && posted && <p className="muted">Saving updates the ledger posting and moves any eligible linked payment credits with the A/R account.</p>}
       {details}
       {confirmation}
       {error && <p className="error" role="alert">{error}</p>}
       <footer className="invoice-actions invoice-dialog-footer">
         {actions}
-        <button className="secondary" type="button" disabled={busy} onClick={onClose}>{mode === "read" ? "Close" : "Cancel"}</button>
-        {mode !== "read" && <button className="primary" type="submit" disabled={editingLocked || !dirty || (editable && !started)}>
-          {creating ? "Create draft" : mode === "payer" ? "Save recipient" : "Save changes"}
+        <button className="secondary" type="button" disabled={busy} onClick={onClose}>{mode === "read" && !dirty ? "Close" : "Cancel"}</button>
+        {canSave && <button className="primary" type="submit" disabled={editingLocked || !dirty || (editable && !started)}>
+          {creating ? "Create draft" : mode === "read" ? "Save posting date" : "Save changes"}
         </button>}
       </footer>
     </form>
