@@ -62,8 +62,8 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
     onApply({ ...input, request_id: request.current.id });
   }
 
-  return <section className="invoice-confirmation" aria-label="Apply payment">
-    <h3>Apply payment</h3>
+  return <section className="invoice-confirmation" aria-label="Payments">
+    <h3>Payments</h3>
     <div className="invoice-actions">
       <button type="button" className="secondary" disabled={busy} onClick={onFindPayment}>
         {credit ? "Choose a different payment in ledger" : "Find payment in ledger"}

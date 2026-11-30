@@ -52,27 +52,20 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
   </dialog>;
 }
 
-export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber, mode, posted, paymentStatus, savedTotal, busy, error,
+export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock, paymentStatus, busy, error,
   accounts, receipts, hasMoreReceipts, onMoreReceipts, onReceiptChange, onUploadReceipt,
   dirty, actions, details, confirmation, onChange, onClose, onSave }: {
-  draft: InvoiceDraftFields; existingLineCount: number | null; mode: "draft" | "payer" | "accounts" | "read";
-  posted: boolean;
+  draft: InvoiceDraftFields; creating: boolean; editLock?: string;
   accounts: Account[];
   receipts: InvoiceReceiptOption[]; hasMoreReceipts: boolean; onMoreReceipts: () => void;
   onReceiptChange: (lineId: string, receiptRef: string | null) => void;
   onUploadReceipt: (lineId: string, file: File) => void;
   invoiceNumber?: number;
-  paymentStatus?: string; savedTotal?: string; busy: boolean; error: string; dirty: boolean;
+  paymentStatus?: string; busy: boolean; error: string; dirty: boolean;
   actions?: ReactNode; details?: ReactNode; confirmation?: ReactNode;
   onChange: (fields: InvoiceDraftFields) => void; onClose: () => void; onSave: (event: FormEvent) => void;
 }) {
-  const creating = existingLineCount === null;
-  const editable = mode === "draft";
-  const payerEditable = editable || mode === "payer";
-  const postingDateEditable = editable || posted;
-  const canSave = mode !== "read" || postingDateEditable;
-  const accountsEditable = editable || mode === "accounts";
-  const receiptsEditable = mode !== "accounts";
+  const editable = !editLock;
   const [openReceiptLine, setOpenReceiptLine] = useState<string | null>(null);
   const selectable = accounts.filter((account) => !account.placeholder && account.archivedAt == null
     && account.currencyCode === draft.currency);
@@ -85,6 +78,7 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
   const defaultLineAccountLabel = "Default suspense account";
   if (editable) lineAccountChoices.unshift({ value: "", label: defaultLineAccountLabel, currencyCode: draft.currency });
   const editingLocked = busy || Boolean(confirmation);
+  const lineLimit = creating ? 100 : 501;
   const started = draft.lines.some((line) => line.description.trim() || line.amount.trim() || line.receiptRef);
   const total = (() => {
     try {
@@ -103,13 +97,13 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
     <form className="invoice-editor-form" onSubmit={onSave}>
       <fieldset disabled={editingLocked}>
         <div className="invoice-header-row invoice-header-payer">
-          <label>Payer name<input value={draft.payer} maxLength={500} readOnly={!payerEditable}
+          <label>Payer name<input value={draft.payer} maxLength={500} readOnly={!editable}
             onChange={(event) => onChange({ ...draft, payer: event.target.value })} /></label>
-          <label>Payer email<input type="email" value={draft.email} maxLength={320} readOnly={!payerEditable}
+          <label>Payer email<input type="email" value={draft.email} maxLength={320} readOnly={!editable}
             onChange={(event) => onChange({ ...draft, email: event.target.value })} /></label>
         </div>
         <div className="invoice-header-row invoice-header-payment">
-          <label>Posting date<input type="date" value={draft.postingDate} readOnly={!postingDateEditable} required={postingDateEditable}
+          <label>Posting date<input type="date" value={draft.postingDate} required readOnly={!editable}
             onChange={(event) => onChange({ ...draft, postingDate: event.target.value })} /></label>
           <div className="invoice-header-field"><span>Status</span><strong>{paymentStatus || "Draft"}</strong></div>
           <label>Payment methods<select value={draft.methods} disabled={!editable}
@@ -120,37 +114,38 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
           </select></label>
           <label>Due date<input type="date" value={draft.due} readOnly={!editable}
             onChange={(event) => onChange({ ...draft, due: event.target.value })} /></label>
-          <div className="invoice-header-field"><span>Total</span><strong>{editable ? total : savedTotal ?? total}</strong></div>
+          <div className="invoice-header-field"><span>Total</span><strong>{total}</strong></div>
         </div>
         <div className="invoice-header-row invoice-header-account">
           <label id="invoice-receivable-account" tabIndex={-1} title={draft.receivableAccountId == null
             ? "Default Accounts Receivable" : accountNames.get(draft.receivableAccountId)}>
-            Accounts Receivable<select value={draft.receivableAccountId ?? ""} disabled={!accountsEditable}
+            Accounts Receivable<select value={draft.receivableAccountId ?? ""} disabled={!editable}
             onChange={(event) => onChange({ ...draft, receivableAccountId: Number(event.target.value) || undefined })}>
-            <option value="" disabled={!creating}>Default Accounts Receivable</option>
+            <option value="">Default Accounts Receivable</option>
+            {draft.receivableAccountId != null && !selectable.some((account) => account.id === draft.receivableAccountId) &&
+              <option value={draft.receivableAccountId}>{accountNames.get(draft.receivableAccountId)}</option>}
             {selectable.filter((account) => account.type === "asset" && !account.suspense)
               .map((account) => <option key={account.id} value={account.id}>{accountNames.get(account.id) ?? account.name}</option>)}
           </select></label>
-          <label>Currency<input value={draft.currency} placeholder="USD" maxLength={3} pattern="[A-Z]{3}" required readOnly={!creating}
+          <label>Currency<input value={draft.currency} placeholder="USD" maxLength={3} pattern="[A-Z]{3}" required readOnly={!creating || !editable}
             onChange={(event) => onChange({ ...draft, currency: event.target.value.toUpperCase(),
               receivableAccountId: undefined, lines: draft.lines.map((line) => ({ ...line, accountId: undefined })) })} /></label>
         </div>
-        <label>Invoice description {editable && <small>Optional</small>}<textarea value={draft.description} maxLength={1000} readOnly={!editable}
+        <label>Invoice description <small>Optional</small><textarea value={draft.description} maxLength={1000} readOnly={!editable}
           onChange={(event) => onChange({ ...draft, description: event.target.value })} placeholder="What this invoice covers" /></label>
         <div className="invoice-line-heading"><h3>Invoice lines</h3>
           <div className="invoice-actions">
-            {receiptsEditable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
-            {editable && <button className="secondary" type="button" disabled={draft.lines.length >= 100} onClick={addLine}>Add line</button>}
+            {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
+            {editable && <button className="secondary" type="button" disabled={draft.lines.length >= lineLimit} onClick={addLine}>Add line</button>}
           </div></div>
-        {receiptsEditable && !editable && draft.lines.length > 0 && <small>Receipt changes save automatically.</small>}
         <div className="invoice-line-list">{draft.lines.map((line, index) => <article className="invoice-line-card"
           key={line.key} id={`invoice-line-${line.key}`} tabIndex={-1}>
           <span className="invoice-line-number">{index + 1}.</span>
           <div className="invoice-line-main">
             <textarea aria-label={`Description for line ${index + 1}`} rows={1} value={line.description}
-              maxLength={1000} readOnly={!accountsEditable}
+              maxLength={1000} readOnly={!editable}
               onChange={(event) => setLine(line.key, { description: event.target.value })} />
-            {receiptsEditable && !line.receiptRef && <button className="secondary invoice-line-receipt-toggle" type="button"
+            {editable && !line.receiptRef && <button className="secondary invoice-line-receipt-toggle" type="button"
               aria-label={`Add receipt to line ${index + 1}`} aria-expanded={openReceiptLine === line.key}
               aria-controls={openReceiptLine === line.key ? `line-receipt-${line.key}` : undefined}
               onClick={() => setOpenReceiptLine((current) => current === line.key ? null : line.key)}>+ receipt</button>}
@@ -158,19 +153,19 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
               placeholder="Account"
               value={line.accountId == null ? "" : String(line.accountId)} choices={lineAccountChoices}
               selectedLabel={line.accountId == null ? defaultLineAccountLabel : accountNames.get(line.accountId)}
-              disabled={!accountsEditable || editingLocked} clearOnType={false}
+              disabled={!editable || editingLocked} clearOnType={false}
               onChange={(accountId) => setLine(line.key, { accountId: accountId ? Number(accountId) : undefined })} />
             <input className="invoice-line-amount" aria-label={`Amount for line ${index + 1} (${draft.currency || "currency"})`}
               inputMode="decimal" value={line.amount} placeholder="0.00" readOnly={!editable}
               onChange={(event) => setLine(line.key, { amount: event.target.value })} />
-            {editable && index >= (existingLineCount ?? 0) && <button className="secondary invoice-line-remove" type="button"
+            {editable && draft.lines.length > 1 && <button className="secondary invoice-line-remove" type="button"
               aria-label={`Remove line ${index + 1}`} title="Remove line"
               onClick={() => onChange({ ...draft, lines: draft.lines.filter((entry) => entry.key !== line.key) })}>×</button>}
           </div>
-          {(line.receiptRef || (receiptsEditable && openReceiptLine === line.key)) &&
+          {(line.receiptRef || (editable && openReceiptLine === line.key)) &&
             <div className="invoice-line-references" id={`line-receipt-${line.key}`}>
             <select aria-label={`Receipt for line ${index + 1}`}
-              value={line.receiptRef ?? ""} disabled={!receiptsEditable}
+              value={line.receiptRef ?? ""} disabled={!editable}
               onChange={(event) => {
                 const receiptRef = event.target.value || null;
                 if (!receiptRef && line.receiptRef) {
@@ -184,7 +179,7 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
                   ? "Agent receipt · Upload in Accounting to include it" : `Receipt #${line.receiptRef.split("/").at(-1)}`}</option>}
               {receipts.map((file) => <option key={file.sourceRef} value={file.sourceRef}>{file.displayName}</option>)}
             </select>
-            {receiptsEditable && <label className="secondary invoice-line-upload">Upload<input type="file"
+            {editable && <label className="secondary invoice-line-upload">Upload<input type="file"
               aria-label={`Upload receipt for line ${index + 1}`} accept="application/pdf,image/jpeg,image/png,.pdf,.jpg,.jpeg,.png"
               onChange={(event) => {
                 const file = event.currentTarget.files?.[0];
@@ -195,16 +190,15 @@ export default function InvoiceEditor({ draft, existingLineCount, invoiceNumber,
         </article>)}</div>
       </fieldset>
       {creating && <p className="muted">You only need one line to start. Payer, due date, and prices can be filled in later.</p>}
-      {mode === "payer" && <p className="muted">You can correct the recipient and posting date on this locally paid invoice.</p>}
-      {mode === "accounts" && posted && <p className="muted">Saving updates the ledger posting and moves any eligible linked payment credits with the A/R account.</p>}
+      {editLock && <p className="muted">{editLock}</p>}
       {details}
       {confirmation}
       {error && <p className="error" role="alert">{error}</p>}
       <footer className="invoice-actions invoice-dialog-footer">
         {actions}
-        <button className="secondary" type="button" disabled={busy} onClick={onClose}>{mode === "read" && !dirty ? "Close" : "Cancel"}</button>
-        {canSave && <button className="primary" type="submit" disabled={editingLocked || !dirty || (editable && !started)}>
-          {creating ? "Create draft" : mode === "read" ? "Save posting date" : "Save changes"}
+        <button className="secondary" type="button" disabled={busy} onClick={onClose}>{dirty ? "Cancel" : "Close"}</button>
+        {editable && <button className="primary" type="submit" disabled={editingLocked || !dirty || (creating && !started)}>
+          {creating ? "Create draft" : "Save changes"}
         </button>}
       </footer>
     </form>

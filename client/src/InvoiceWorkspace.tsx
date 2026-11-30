@@ -23,6 +23,7 @@ type Invoice = {
   receivableAccountId: number;
   postingDate?: string | null;
   postingTransactionId?: number | null;
+  hasReconciledLines?: boolean;
   payments?: InvoicePayment[];
 };
 type Draft = InvoiceDraftFields & { invoice: Invoice | null };
@@ -53,20 +54,25 @@ function invoiceDraft(invoice: Invoice | null = null): Draft {
   return {
     invoice, payer: invoice?.payerName ?? "", email: invoice?.payerEmail ?? "", description: invoice?.description ?? "",
     currency: invoice?.currency ?? "USD", due: invoice?.dueOn ?? "", methods: invoice?.paymentMethods ?? "ach_only",
-    postingDate: invoice ? invoice.postingDate ?? "" : localDate(),
+    postingDate: invoice?.postingDate ?? localDate(),
     receivableAccountId: invoice?.receivableAccountId,
-    lines: invoice?.lines?.map((line) => ({
+    lines: invoice?.lines?.length ? invoice.lines.map((line) => ({
       key: line.id, description: line.description, amount: unitsToDecimal(String(line.amountMinor), scale(invoice.currency)),
       receiptRef: line.receiptRef, accountId: line.accountId,
-    })) ?? [blankInvoiceLine()],
+    })) : [blankInvoiceLine()],
   };
 }
 
-function editorMode(invoice: Invoice | null) {
-  if (!invoice || (invoice.status === "draft" && !invoice.stripeInvoiceId
-    && !invoice.sendPending && !invoice.sendReviewRequired)) return "draft";
-  if (invoice.status === "paid" && !invoice.stripeInvoiceId) return "payer";
-  return "read";
+function canPostLocally(invoice: Invoice) {
+  return invoice.status === "draft" && !invoice.stripeInvoiceId && !invoice.sendPending && !invoice.sendReviewRequired;
+}
+
+function invoiceEditLock(invoice: Invoice | null) {
+  if (invoice?.hasReconciledLines) return "This invoice has reconciled ledger lines. Undo reconciliation before editing.";
+  if (invoice?.sendPending && invoice.postingTransactionId == null) {
+    return "Resolve the pending Stripe send before editing its unposted ledger draft.";
+  }
+  return undefined;
 }
 
 async function openInvoicePdf(invoice: Invoice, token: string, download: boolean) {
@@ -129,7 +135,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const [sort, setSort] = useState<InvoiceSort>({ sort: "invoiceNumber", direction: "desc" });
   const [selected, setSelected] = useState<Invoice | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [editingAccounts, setEditingAccounts] = useState(false);
   const [receipts, setReceipts] = useState<ReceiptPage>({ objects: [], nextCursor: null });
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [issueDate, setIssueDate] = useState<string | null>(null);
@@ -255,7 +260,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   function showInvoice(invoice: Invoice) {
     setSelected(invoice);
     setDraft(invoiceDraft(invoice));
-    setEditingAccounts(false);
     setConfirm(null);
     setApplyingPayment(false);
     setPaymentCredit(null);
@@ -264,83 +268,41 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   async function reloadAfterChange(invoice: Invoice, message: string) {
     setSelected(invoice);
     setDraft(invoiceDraft(invoice));
-    setEditingAccounts(false);
     setConfirm(null);
     setNotice(message);
     setPage(await fetchPage());
   }
 
-  async function saveLineReceipt(value: Draft, lineId: string, receiptRef: string | null) {
-    let invoice = value.invoice;
-    if (invoice && editorMode(invoice) !== "draft") {
-      const { invoice: updated } = await api<{ invoice: Invoice }>(`/invoices/${invoice.id}/receipts`,
-        json({ revision: invoice.revision, lines: [{ invoice_line_id: lineId, receipt_ref: receiptRef }] }, "PATCH"), token);
-      invoice = updated;
-      setSelected(updated);
-    }
-    setDraft((current) => current && { ...current, invoice, lines: current.lines.map((line) =>
+  function setLineReceipt(lineId: string, receiptRef: string | null) {
+    setDraft((current) => current && { ...current, lines: current.lines.map((line) =>
       line.key === lineId ? { ...line, receiptRef } : line) });
   }
 
-  function saveDraft(event: FormEvent, value: Draft) {
+  function saveInvoice(event: FormEvent, value: Draft) {
     event.preventDefault();
-    const mode = editingAccounts ? "accounts" : editorMode(value.invoice);
-    const postingDate = value.postingDate !== (value.invoice?.postingDate ?? "") ? value.postingDate : undefined;
+    if (invoiceEditLock(value.invoice)) return;
     void run(async () => {
-      if (mode === "read") {
-        if (!value.invoice?.postingTransactionId || !postingDate) return;
-        const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/posting-date`,
-          json({ revision: value.invoice.revision, posting_date: postingDate }, "PATCH"), token);
-        await reloadAfterChange(invoice, "Posting date saved.");
-        await onPostingChanged();
-        return;
-      }
-      if (mode === "accounts" && value.invoice) {
-        const original = new Map(value.invoice.lines?.map((line) => [line.id, line]));
-        const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/accounts`,
-          json({ revision: value.invoice.revision, posting_date: postingDate,
-            receivable_account_id: value.receivableAccountId !== value.invoice.receivableAccountId ? value.receivableAccountId : undefined,
-            lines: value.lines.flatMap((line) => {
-              const saved = original.get(line.key);
-              const accountChanged = line.accountId !== saved?.accountId;
-              const descriptionChanged = line.description !== saved?.description;
-              return accountChanged || descriptionChanged ? [{
-                invoice_line_id: line.key,
-                account_id: accountChanged ? line.accountId : undefined,
-                description: descriptionChanged ? line.description : undefined,
-              }] : [];
-            }),
-          }, "PATCH"), token);
-        await reloadAfterChange(invoice, "Invoice changes saved.");
-        if (invoice.postingTransactionId != null) await onPostingChanged();
-        return;
-      }
-      const payer = { payer_name: value.payer.trim() || null, payer_email: value.email.trim() || null };
-      if (mode === "payer" && value.invoice) {
-        const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${value.invoice.id}/payer`,
-          json({ ...payer, revision: value.invoice.revision, posting_date: postingDate }, "PATCH"), token);
-        await reloadAfterChange(invoice, "Invoice changes saved.");
-        if (postingDate) await onPostingChanged();
-        return;
-      }
       const digits = scale(value.currency);
+      const savedIds = new Set(value.invoice?.lines?.map((line) => line.id));
       const payload = {
-        ...payer,
+        payer_name: value.payer.trim() || null, payer_email: value.email.trim() || null,
         description: value.description.trim() || null, currency: value.currency, due_on: value.due || null,
-        posting_date: postingDate,
+        posting_date: value.postingDate || undefined,
         payment_methods: value.methods, revision: value.invoice?.revision,
-        receivable_account_id: value.receivableAccountId,
-        lines: value.lines.filter((line, index) => index < (value.invoice?.lines?.length ?? 0)
+        receivable_account_id: value.receivableAccountId ?? (value.invoice ? null : undefined),
+        lines: value.lines.filter((line) => savedIds.has(line.key)
           || line.description.trim() || line.amount.trim() || line.receiptRef?.trim())
           .map((line) => ({
+            id: savedIds.has(line.key) ? line.key : undefined,
             description: line.description, amount_minor: Number(decimalToUnits(line.amount.trim() || "0", digits)),
-            account_id: line.accountId,
+            account_id: line.accountId ?? (value.invoice ? null : undefined),
             receipt_ref: line.receiptRef?.trim() || null,
           })),
       };
-      const path = value.invoice ? `/invoices/${value.invoice.id}` : "/invoices";
+      const path = value.invoice ? `/invoices/${value.invoice.id}/edit` : "/invoices";
       const { invoice } = await api<{ invoice: Invoice }>(path, json(payload, value.invoice ? "PATCH" : "POST"), token);
-      await reloadAfterChange(invoice, "Draft saved.");
+      await reloadAfterChange(invoice, value.invoice ? "Invoice changes saved." : "Draft saved.");
+      if (invoice.postingTransactionId != null) await onPostingChanged();
     });
   }
 
@@ -348,9 +310,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const postingTransactionId = selected?.postingTransactionId;
   const dirty = Boolean(draft && (!draft.invoice || JSON.stringify(draft) !== JSON.stringify(invoiceDraft(draft.invoice))));
   const closeEditor = () => {
-    if (editingAccounts && selected) {
-      setEditingAccounts(false); setDraft(invoiceDraft(selected)); setError(""); return;
-    }
     setDraft(null); setSelected(null); setConfirm(null); setIssueDate(null); setApplyingPayment(false); setPaymentCredit(null); setError("");
   };
   return <section className="account-register invoice-workspace" aria-label="Invoices">
@@ -375,36 +334,31 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     {notice && <p role="status">{notice}</p>}
     {busy && <p role="status">Working…</p>}
     {draft && <InvoiceEditor key={draft.invoice?.id ?? "new"} draft={draft}
-      existingLineCount={draft.invoice ? draft.invoice.lines?.length ?? 0 : null}
+      creating={!draft.invoice}
       invoiceNumber={draft.invoice?.invoiceNumber}
-      accounts={accounts} mode={editingAccounts ? "accounts" : editorMode(draft.invoice)}
-      posted={draft.invoice?.postingTransactionId != null}
+      accounts={accounts} editLock={invoiceEditLock(draft.invoice)}
       receipts={receipts.objects} hasMoreReceipts={receipts.nextCursor != null}
       onMoreReceipts={() => void run(async () => {
         const next = await api<ReceiptPage>(`/invoice-receipts?cursor=${encodeURIComponent(receipts.nextCursor ?? "")}`, {}, token);
         setReceipts((current) => ({ nextCursor: next.nextCursor,
           objects: [...current.objects, ...next.objects.filter((file) => !current.objects.some((known) => known.sourceRef === file.sourceRef))] }));
       })}
-      onReceiptChange={(lineId, receiptRef) => void run(() => saveLineReceipt(draft, lineId, receiptRef))}
+      onReceiptChange={setLineReceipt}
       onUploadReceipt={(lineId, file) => void run(async () => {
         const { receipt } = await uploadInvoiceReceipt<{ receipt: InvoiceReceiptOption }>(file, token);
         setReceipts((current) => ({ ...current,
           objects: [receipt, ...current.objects.filter((entry) => entry.sourceRef !== receipt.sourceRef)] }));
-        await saveLineReceipt(draft, lineId, receipt.sourceRef);
+        setLineReceipt(lineId, receipt.sourceRef);
       })}
       paymentStatus={selected && statusLabel(selected.status) || undefined}
-      savedTotal={selected ? money(selected.amountMinor, selected.currency) : undefined}
       busy={busy} dirty={dirty} error={error} onChange={(fields) => setDraft({ ...fields, invoice: draft.invoice })}
-      onClose={closeEditor} onSave={(event) => saveDraft(event, draft)}
-      actions={selected && !editingAccounts && <>
-        {editorMode(selected) !== "draft" && (!selected.sendPending || postingTransactionId != null) &&
-          <button type="button" className="secondary" disabled={disabled || dirty}
-          onClick={() => { setEditingAccounts(true); setError(""); }}>Edit accounts and descriptions</button>}
+      onClose={closeEditor} onSave={(event) => saveInvoice(event, draft)}
+      actions={selected && <>
         <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => openInvoicePdf(selected, token, false))}>Preview PDF</button>
         <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => openInvoicePdf(selected, token, true))}>Download PDF</button>
-        {editorMode(selected) !== "draft" && !selected.sendPending && !selected.sendReviewRequired
+        {!canPostLocally(selected) && !selected.sendPending
           && selected.lines?.length && selected.lines.length <= 100
           && selected.lines.every((line) => line.amountMinor >= 0) ? <button type="button" className="secondary"
           disabled={disabled || dirty} onClick={() => {
@@ -412,25 +366,22 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
             setSelected(null);
             setError("");
           }}>Copy to new draft</button> : null}
-        {editorMode(selected) === "draft" && selected.amountMinor > 0 && selected.payerName && !confirm && issueDate === null &&
+        {canPostLocally(selected) && !selected.hasReconciledLines && selected.amountMinor > 0 && selected.payerName && !confirm && issueDate === null &&
           <button className="secondary" type="button" disabled={busy || dirty} onClick={() => {
             setIssueDate(selected.postingDate || localDate());
             setError("");
           }}>Post invoice</button>}
         {selected.status === "open" && selected.amountRemainingMinor > 0 && postingTransactionId != null
-          && !selected.stripeInvoiceId && !applyingPayment && <>
+          && !selected.stripeInvoiceId && !applyingPayment &&
           <button className="primary" type="button" disabled={disabled || dirty}
-            onClick={() => { setApplyingPayment(true); setError(""); }}>Apply payment</button>
-          <button className="secondary" type="button" disabled={disabled || dirty}
-            onClick={() => findPaymentInLedger(selected)}>Find payment in ledger</button>
-        </>}
+            onClick={() => { setApplyingPayment(true); setError(""); }}>Payments</button>}
         {connection?.configured && connection.stripeAccountId && !selected.sentAt && !selected.adoptedAt
           && !selected.sendReviewRequired && (selected.status === "draft" || selected.sendPending) && !confirm && issueDate === null &&
           <button className="primary" type="button" disabled={busy || dirty} onClick={() => void run(async () => {
             const result = await api<{ nextAction: Confirmation }>(`/invoices/${selected.id}/prepare-send`, json({}), token);
             setConfirm(result.nextAction);
           })}>{selected.sendPending ? "Resume sending" : "Send invoice"}</button>}
-        {selected.stripeInvoiceId && <button type="button" className="secondary" disabled={disabled}
+        {selected.stripeInvoiceId && <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => openInvoice(selected.id))}>Refresh Stripe status</button>}
         {postingTransactionId != null && <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => onOpenPosting(postingTransactionId))}>View ledger posting</button>}
@@ -438,7 +389,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         {selected.stripePdfUrl && <a href={selected.stripePdfUrl} target="_blank" rel="noreferrer">Stripe PDF</a>}
       </>}
       details={<>
-        {selected?.sendReviewRequired && <p className="error">Review the previous delivery attempt before editing or sending this invoice.</p>}
+        {selected?.sendReviewRequired && <p className="error">Review the previous delivery attempt before sending this invoice.</p>}
         {selected?.refreshFailed && <p className="error">Stripe could not be refreshed. Showing the last saved status.</p>}
         {selected?.payments && selected.payments.length > 0 && <div>
           <h3>Payments</h3>
@@ -458,8 +409,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
             </li>;
           })}</ul>
         </div>}
+        {selected?.stripeInvoiceId &&
+          <p className="muted">Edits apply to Accounting and new Accounting PDF exports. Stripe retains its own invoice and payment details.</p>}
         {selected && (selected.stripeInvoiceId || selected.postingTransactionId || Boolean(selected.payments?.length)) &&
-          <p className="invoice-outstanding"><strong>{money(selected.amountRemainingMinor, selected.currency)}</strong> outstanding</p>}
+          <p className="invoice-outstanding"><strong>{money(selected.amountRemainingMinor, selected.currency)}</strong>
+            {selected.stripeInvoiceId ? " outstanding in Stripe" : " outstanding"}</p>}
+        {selected && !selected.stripeInvoiceId && selected.amountPaidMinor > selected.amountMinor &&
+          <p className="muted">{money(selected.amountPaidMinor - selected.amountMinor, selected.currency)} paid above the current invoice total.</p>}
       </>}
       confirmation={applyingPayment && selected ? <InvoicePaymentForm key={paymentCredit?.lineItemId ?? "record"} currency={selected.currency}
         scale={scale(selected.currency)} remaining={selected.amountRemainingMinor} revision={selected.revision}

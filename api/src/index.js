@@ -191,6 +191,9 @@ app.patch("/api/invoices/:id", ...invoiceRoute(async (owner, req) => ({
     id: invoiceId.parse(req.params.id), revision: invoiceId.parse(req.body?.revision),
   }),
 })));
+app.patch("/api/invoices/:id/edit", ...invoiceRoute(async (owner, req) => ({
+  invoice: await invoices.saveEdits(owner, invoiceId.parse(req.params.id), req.body),
+})));
 app.patch("/api/invoices/:id/payer", ...invoiceRoute(async (owner, req) => {
   const { revision, ...payer } = req.body ?? {};
   return { invoice: await invoices.correctPaidPayer(owner, invoiceId.parse(req.params.id),
@@ -199,8 +202,8 @@ app.patch("/api/invoices/:id/payer", ...invoiceRoute(async (owner, req) => {
 app.patch("/api/invoices/:id/accounts", ...invoiceRoute(async (owner, req) => ({
   invoice: await invoices.assignAccounts(owner, invoiceId.parse(req.params.id), req.body),
 })));
-app.patch("/api/invoices/:id/posting-date", ...invoiceRoute(async (owner, req) => ({
-  invoice: await invoices.changePostingDate(owner, invoiceId.parse(req.params.id), req.body),
+app.patch("/api/invoices/:id/dates", ...invoiceRoute(async (owner, req) => ({
+  invoice: await invoices.changeDates(owner, invoiceId.parse(req.params.id), req.body),
 })));
 app.patch("/api/invoices/:id/receipts", ...invoiceRoute(async (owner, req) => ({
   invoice: await invoices.assignReceipts(owner, invoiceId.parse(req.params.id), req.body),

@@ -738,6 +738,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     sentAt: z.string().nullable(), adoptedAt: z.string().nullable(), refreshFailed: z.boolean(),
     postingTransactionId: z.number().int().positive().nullable().optional(),
     postingDate: z.iso.date().nullable().optional().describe("The ledger transaction date, planned for drafts and effective for posted invoices. Null when no ledger transaction exists."),
+    hasReconciledLines: z.boolean().optional().describe("Whether any line of the invoice's ledger transaction has been reconciled."),
     payments: z.array(paymentOutput).optional(),
     lines: z.array(z.object({
       id: invoiceId, sourceRef: z.string(), position: z.number().int(), description: z.string(),
@@ -783,7 +784,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   }, async (input) => ({ invoice: await invoices.saveDraft(personId, input) }));
   invoiceTool("update_invoice", {
     title: "Update invoice draft",
-    description: "Read the exact invoice first. Supply its revision and the complete desired draft. Preserve unspecified fields and existing lines in their original positions, including receipt references. New lines may be appended.",
+    description: "Read the exact invoice first. Supply its revision and the complete desired draft. Keep the saved currency and preserve unspecified fields and existing lines in their original positions, including receipt references. New lines may be appended.",
     inputSchema: { invoice_id: invoiceId, revision: z.uuid(), ...invoiceDraft.shape },
     outputSchema: invoiceResult, annotations: writesData, _meta: invoiceMeta(true, false, invoiceAccountPaths),
   }, async ({ invoice_id, revision, ...input }) => ({

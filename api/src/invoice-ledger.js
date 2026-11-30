@@ -4,7 +4,9 @@ import { invoiceMinorToLedgerUnits, ledgerUnitsToInvoiceMinor } from "./invoice-
 
 export async function invoiceTransaction(db, row, lock = false) {
   if (row.ledger_transaction_id == null) return null;
-  const [[transaction]] = await db.execute(`SELECT transaction_id, TransactionDate, TransactionState FROM transactions
+  const [[transaction]] = await db.execute(`SELECT transaction_id, TransactionDate, TransactionState,
+    EXISTS (SELECT 1 FROM line_items li WHERE li.transaction_id = transactions.transaction_id
+      AND li.reconciliation_state = 'reconciled') AS has_reconciled_lines FROM transactions
     WHERE owner_person_id = ? AND transaction_id = ?${lock ? " FOR UPDATE" : ""}`,
   [row.owner_person_id, row.ledger_transaction_id]);
   if (!transaction) throw new Error("Invoice ledger transaction is missing.");
@@ -56,6 +58,10 @@ export async function readInvoiceLines(db, row, transaction, lock = false) {
 }
 
 export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = [], postingDate) {
+  return saveInvoiceLedger(db, row, accounts, lines, existing, postingDate);
+}
+
+export async function saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, edit) {
   const owner = Number(row.owner_person_id);
   const units = (amount) => String(invoiceMinorToLedgerUnits(amount, row.currency, accounts.scale));
   const description = `Invoice #${row.invoice_number}${row.payer_name ? ` · ${row.payer_name}` : ""}`;
@@ -80,13 +86,17 @@ export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing 
     }
     return;
   }
-  const transaction = await invoiceTransaction(db, row, true);
-  if (transaction.TransactionState !== "draft") throw new Error("Only an invoice draft can replace its ledger lines.");
-  if (postingDate != null) await updateInvoiceLedgerDate(db, row, transaction, postingDate);
+  const transaction = edit?.transaction ?? await invoiceTransaction(db, row, true);
+  if (!edit && transaction.TransactionState !== "draft") throw new Error("Only an invoice draft can replace its ledger lines.");
+  if (!edit && postingDate != null) await updateInvoiceLedgerDate(db, row, transaction, postingDate);
+  const chargeFilter = edit ? "account_id = ?" : "source_id IS NULL";
   const [updated] = await db.execute(`UPDATE line_items SET account_id = ?, amount_units = ?, value_units = ?, memo = ?
-    WHERE transaction_id = ? AND source_id IS NULL`,
-  [arLine.accountId, arLine.amountUnits, arLine.amountUnits, arLine.memo, transactionId]);
-  if (updated.affectedRows !== 1) throw new Error("Invoice draft must have one receivable posting.");
+    WHERE transaction_id = ? AND ${chargeFilter}`,
+  [arLine.accountId, arLine.amountUnits, arLine.amountUnits, arLine.memo, transactionId, ...(edit ? [edit.previousReceivableId] : [])]);
+  if (updated.affectedRows !== 1) throw new Error("Invoice must have one receivable posting.");
+  for (const line of edit?.removed ?? []) {
+    await db.execute("DELETE FROM line_items WHERE line_item_id = ? AND transaction_id = ?", [line.line_item_id, transactionId]);
+  }
   for (const [index, line] of billingLines.entries()) {
     if (existing[index]) {
       await db.execute(`UPDATE line_items SET account_id = ?, amount_units = ?, value_units = ?, memo = ?, invoice_receipt_ref = ?
@@ -98,8 +108,10 @@ export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing 
         line.memo, line.sourceId, line.receiptRef]);
     }
   }
-  await db.execute(`UPDATE transactions SET description = ?, valuation_currency_id = ?, UpdatedAt = CURRENT_TIMESTAMP()
-    WHERE transaction_id = ? AND owner_person_id = ?`, [description, accounts.currencyId, transactionId, owner]);
+  const dateUpdate = edit && postingDate != null ? ", TransactionDate = ?" : "";
+  await db.execute(`UPDATE transactions SET description = ?, valuation_currency_id = ?${dateUpdate}, UpdatedAt = CURRENT_TIMESTAMP()
+    WHERE transaction_id = ? AND owner_person_id = ?`,
+  [description, accounts.currencyId, ...(dateUpdate ? [postingDate] : []), transactionId, owner]);
   await validateTransaction(db, Number(transactionId), owner, { lock: true });
 }
 
@@ -110,15 +122,24 @@ export async function updateInvoiceLedgerDate(db, row, transaction, postingDate)
       { code: "INVOICE_POSTING_DATE_LOCKED", status: 409 });
   }
   if (transaction.TransactionDate === postingDate) return false;
-  const [[reconciled]] = await db.execute(`SELECT line_item_id FROM line_items
-    WHERE transaction_id = ? AND reconciliation_state = 'reconciled' LIMIT 1 FOR UPDATE`, [transaction.transaction_id]);
-  if (reconciled) {
-    throw Object.assign(new Error("A transaction containing reconciled lines cannot change date."),
-      { code: "RECONCILED_LINE_IMMUTABLE", status: 409 });
-  }
+  await assertInvoiceLinesUnreconciled(db, transaction);
   await db.execute(`UPDATE transactions SET TransactionDate = ?, UpdatedAt = CURRENT_TIMESTAMP()
     WHERE transaction_id = ? AND owner_person_id = ?`, [postingDate, transaction.transaction_id, row.owner_person_id]);
   return true;
+}
+
+export async function assertInvoiceLinesUnreconciled(db, transaction, editingLines = false) {
+  const [lines] = await db.execute(`SELECT li.line_item_id, li.reconciliation_state${editingLines ? `,
+    EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = li.line_item_id) AS allocated_payment` : ""}
+    FROM line_items li WHERE li.transaction_id = ? ORDER BY li.line_item_id FOR UPDATE`, [transaction.transaction_id]);
+  if (lines.some((line) => line.reconciliation_state === "reconciled")) {
+    throw Object.assign(new Error("The invoice contains a reconciled ledger line. Undo its reconciliation before editing."),
+      { code: "RECONCILED_LINE_IMMUTABLE", status: 409 });
+  }
+  if (lines.some((line) => Number(line.allocated_payment))) {
+    throw Object.assign(new Error("This ledger transaction also funds another invoice payment. Resolve that allocation before editing."),
+      { code: "INVOICE_PAYMENT_LINE_LOCKED", status: 409 });
+  }
 }
 
 export async function postInvoiceLedger(db, row, transactionDate) {
