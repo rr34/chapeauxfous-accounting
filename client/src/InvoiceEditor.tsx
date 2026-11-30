@@ -134,10 +134,8 @@ export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock
         <label>Invoice description <small>Optional</small><textarea value={draft.description} maxLength={1000} readOnly={!editable}
           onChange={(event) => onChange({ ...draft, description: event.target.value })} placeholder="What this invoice covers" /></label>
         <div className="invoice-line-heading"><h3>Invoice lines</h3>
-          <div className="invoice-actions">
-            {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
-            {editable && <button className="secondary" type="button" disabled={draft.lines.length >= lineLimit} onClick={addLine}>Add line</button>}
-          </div></div>
+          {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
+        </div>
         <div className="invoice-line-list">{draft.lines.map((line, index) => <article className="invoice-line-card"
           key={line.key} id={`invoice-line-${line.key}`} tabIndex={-1}>
           <span className="invoice-line-number">{index + 1}.</span>
@@ -188,6 +186,9 @@ export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock
               }} /></label>}
           </div>}
         </article>)}</div>
+        {editable && <div className="invoice-actions">
+          <button className="secondary" type="button" disabled={draft.lines.length >= lineLimit} onClick={addLine}>Add line</button>
+        </div>}
       </fieldset>
       {creating && <p className="muted">You only need one line to start. Payer, due date, and prices can be filled in later.</p>}
       {editLock && <p className="muted">{editLock}</p>}
