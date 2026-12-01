@@ -111,6 +111,17 @@ test("the MCP exposes scoped tool and object contracts", async () => {
         mediaType: "text/plain", byteSize: 25 },
       download: { ...job.download, fileName: "pasted.txt", mediaType: "text/plain", byteSize: 25 } };
   };
+  const blockedStatementJobId = "5c777f66-2bed-4a58-9093-be4ffeab2093";
+  const { objectType, id, sourceRef, displayName, status, updatedAt } = statementJobFixture("processing");
+  const blockingJobs = [{ objectType, id, sourceRef, displayName, status, updatedAt }];
+  function checkStatementConflict(statementImportJobId) {
+    if (statementImportJobId === blockedStatementJobId) {
+      throw Object.assign(new Error("Finish or restart the listed jobs in Accounting."), {
+        code: "STATEMENT_PROCESSING_SERIAL_CONFLICT", status: 409, retryable: false,
+        details: { activeJobId: id, blockingJobs },
+      });
+    }
+  }
   const services = {
     async listStatementImportJobObjectsPage(_pool, _personId, options) {
       resolvedStatementJobOptions = options;
@@ -120,8 +131,14 @@ test("the MCP exposes scoped tool and object contracts", async () => {
       return { objects: [statementJobFixture().evidenceFile], nextCursor: null };
     },
     async getStatementImportJob() { return statementJobFixture(); },
-    async startStatementImportJob() { return { job: statementJobFixture("processing"), transitioned: true }; },
-    async startTransactionListImportJob() { return { job: textJobFixture("processing"), transitioned: false }; },
+    async startStatementImportJob({ statementImportJobId }) {
+      checkStatementConflict(statementImportJobId);
+      return { job: statementJobFixture("processing"), transitioned: true };
+    },
+    async startTransactionListImportJob({ statementImportJobId }) {
+      checkStatementConflict(statementImportJobId);
+      return { job: textJobFixture("processing"), transitioned: false };
+    },
     async readOneAccountImportEvidenceText() {
       return { statementImportJobId: textJobFixture().id, evidenceFileId: 81,
         sourceRef: "accounting://evidence-files/81", fileName: "pasted.txt",
@@ -1264,6 +1281,13 @@ test("the MCP exposes scoped tool and object contracts", async () => {
   assert.equal(startedTransactionListJob.structuredContent.extraction.signConvention.accountType, "asset");
   assert.match(startedTransactionListJob.structuredContent.extraction.rules.join(" "),
     /Do not negate a merchant purchase merely because it represents spending/);
+  for (const name of ["start_statement_import_job", "start_transaction_list_import_job"]) {
+    const blocked = await client.callTool({ name, arguments: { statement_import_job_id: blockedStatementJobId } });
+    assert.equal(blocked.isError, true);
+    assert.equal(blocked.structuredContent.code, "STATEMENT_PROCESSING_SERIAL_CONFLICT");
+    assert.equal(blocked.structuredContent.retry.retryable, false);
+    assert.deepEqual(blocked.structuredContent.details.blockingJobs, blockingJobs);
+  }
   const textEvidence = await client.callTool({
     name: "read_one_account_import_evidence_text", arguments: {
       statement_import_job_id: "728c67d8-37b6-4ef0-9c5a-16150fb1f1b3", offset: 0, max_characters: 20000,

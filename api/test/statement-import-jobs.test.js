@@ -51,16 +51,19 @@ function statementPool() {
         return [{ insertId: 0, affectedRows: 1 }];
       }
       if (sql.includes("FROM accounting_statement_import_jobs sij")) {
-        const [id, owner] = params;
-        const job = state.jobs.get(id);
-        if (!job || job.owner_person_id !== owner) return [[]];
-        const evidence = state.evidence.get(job.evidence_file_id);
-        return [[{ ...job, ...evidence, evidence_created_at: evidence.created_at,
-          account_currency_id: 1, AccountName: "Checking", AccountType: "asset",
-          CurrencyAbbreviation: "USD", scale: 2,
-          evidence_currency_id: evidence.currency_id,
-          evidence_currency_code: evidence.currency_id == null ? null : "USD",
-          evidence_currency_scale: evidence.currency_id == null ? null : 2 }]];
+        const jobs = sql.includes("sij.job_status = 'processing'")
+          ? [...state.jobs.values()].filter((job) => job.owner_person_id === params[0]
+            && job.job_status === "processing" && job.statement_import_job_id !== params[1])
+          : [state.jobs.get(params[0])].filter((job) => job?.owner_person_id === params[1]);
+        return [jobs.map((job) => {
+          const evidence = state.evidence.get(job.evidence_file_id);
+          return { ...job, ...evidence, evidence_created_at: evidence.created_at,
+            account_currency_id: 1, AccountName: "Checking", AccountType: "asset",
+            CurrencyAbbreviation: "USD", scale: 2,
+            evidence_currency_id: evidence.currency_id,
+            evidence_currency_code: evidence.currency_id == null ? null : "USD",
+            evidence_currency_scale: evidence.currency_id == null ? null : 2 };
+        })];
       }
       if (sql.trimStart().startsWith("SELECT") && sql.includes("FROM accounting_evidence_files")
           && !sql.includes("AS job_count")) {
@@ -69,12 +72,6 @@ function statementPool() {
         return [[evidence?.owner_person_id === owner ? evidence : undefined].filter(Boolean)];
       }
       if (sql.includes("SELECT person_id FROM people2_people")) return [[{ person_id: params[0] }]];
-      if (sql.includes("SELECT statement_import_job_id FROM accounting_statement_import_jobs")) {
-        const [owner, excludedId] = params;
-        return [[...state.jobs.values()].filter((job) => job.owner_person_id === owner
-          && job.job_status === "processing" && job.statement_import_job_id !== excludedId)
-          .map((job) => ({ statement_import_job_id: job.statement_import_job_id }))];
-      }
       if (sql.includes("SET job_status = 'processing'")) {
         const [id, owner] = params;
         const job = state.jobs.get(id);
@@ -181,15 +178,30 @@ test("statement processing is serial per owner", async (t) => {
   const evidenceRoot = await mkdtemp(path.join(os.tmpdir(), "accounting-evidence-"));
   t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
   const pool = statementPool();
-  const bytes = Buffer.from("%PDF-1.4\nstatement\n%%EOF", "ascii");
-  const first = await createStatementImportFromPdf({ pool, evidenceRoot, personId: 7, accountId: 34,
-    fileName: "first.pdf", mediaType: "application/pdf", bytes });
-  const second = await createStatementImportFromPdf({ pool, evidenceRoot, personId: 7, accountId: 34,
-    fileName: "second.pdf", mediaType: "application/pdf", bytes });
+  const createJob = (name, personId = 7, accountId = 34) => createStatementImportFromPdf({
+    pool, evidenceRoot, personId, accountId, fileName: `${name}.pdf`, mediaType: "application/pdf",
+    bytes: Buffer.from(`%PDF-1.4\n${name}\n%%EOF`, "ascii"),
+  });
+  const first = await createJob("first");
+  const second = await createJob("second");
+  const otherAccountJob = await createJob("other-account", 7, 35);
+  const otherOwnerJob = await createJob("other-owner", 8);
   await startStatementImportJob({ pool, personId: 7, statementImportJobId: first.id });
-  await assert.rejects(startStatementImportJob({ pool, personId: 7, statementImportJobId: second.id }),
-    (error) => error.code === "STATEMENT_PROCESSING_SERIAL_CONFLICT"
-      && error.details.activeJobId === first.id);
+  await startStatementImportJob({ pool, personId: 8, statementImportJobId: otherOwnerJob.id });
+  // Simulate pre-existing state with more than one unfinished job.
+  pool.state.jobs.get(otherAccountJob.id).job_status = "processing";
+  await assert.rejects(startTransactionListImportJob({ pool, personId: 7, statementImportJobId: second.id }),
+    (error) => {
+      assert.equal(error.code, "STATEMENT_PROCESSING_SERIAL_CONFLICT");
+      assert.equal(error.retryable, false);
+      assert.deepEqual(error.details.blockingJobs.map(({ id, sourceRef, displayName, status }) =>
+        ({ id, sourceRef, displayName, status })), [first, otherAccountJob].map((job) => ({
+        id: job.id, sourceRef: job.sourceRef,
+        displayName: job.displayName.replace(/ready$/, "processing"), status: "processing",
+      })));
+      return true;
+    });
+  assert.equal(pool.state.jobs.get(second.id).job_status, "ready");
 });
 
 test("plain copied transaction evidence creates a transaction-list handoff without requiring statement facts", async (t) => {

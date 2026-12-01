@@ -347,7 +347,7 @@ async function safeToolResult(work, defaultStatus = "success") {
       details: error?.details ?? null,
       recoverable: Number(error?.status) < 500,
       retry: Number(error?.status) < 500
-        ? makeRetryDescriptor(error?.code ?? "accounting_validation_failed")
+        ? makeRetryDescriptor(error?.code ?? "accounting_validation_failed", { retryable: error?.retryable })
         : null,
     });
   }
@@ -1493,6 +1493,18 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     nextTool: z.literal("submit_statement_import_job_artifact"),
     inlineNextTool: z.literal("import_single_account_statement"),
   };
+  const statementProcessingConflictSchema = structuredErrorSchema.extend({
+    code: z.literal("STATEMENT_PROCESSING_SERIAL_CONFLICT"),
+    details: z.object({
+      activeJobId: z.string().uuid(),
+      blockingJobs: z.array(statementImportJobSchema.pick({
+        objectType: true, id: true, sourceRef: true, displayName: true, updatedAt: true,
+      }).extend({ status: z.literal("processing") })).min(1),
+    }),
+    retry: retryDescriptorSchema.extend({ retryable: z.literal(false) }),
+  });
+  const statementStartErrorSchema = z.union([statementProcessingConflictSchema, structuredErrorSchema]);
+  const statementConflictGuidance = "On STATEMENT_PROCESSING_SERIAL_CONFLICT, report the blocking jobs in details.blockingJobs using their display names and stable references. Do not retry until the user has finished or restarted the listed jobs in Accounting.";
   const statementImportJobStartOutput = successOutputSchema({
     job: statementImportJobSchema,
     download: statementDownloadSchema.nullable(),
@@ -1503,7 +1515,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     }).nullable(),
     extraction: z.object(statementJobGuideShape),
     effectReceipt: effectReceiptSchema,
-  });
+  }, ["success"], statementStartErrorSchema);
   const transactionListDownloadSchema = statementDownloadSchema.extend({
     transportId: z.literal("transaction_list_evidence_download"),
   });
@@ -1524,7 +1536,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       rules: z.array(z.string().min(1)),
     }),
     effectReceipt: effectReceiptSchema,
-  });
+  }, ["success"], statementStartErrorSchema);
   const evidenceFileObjectOutput = successOutputSchema({
     objects: z.array(evidenceFileObjectSchema), resultMetadata: resultMetadataSchema,
   });
@@ -3301,7 +3313,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
 
   registerTool("start_statement_import_job", {
     title: "Start statement import job",
-    description: "Atomically start one ready statement job in the owner's serial workflow and return the complete immutable original-evidence download contract plus the current extraction requirements. Evidence may be PDF, image, TXT, or CSV. PDF/images become high-detail model inputs; TXT/CSV should become one source-qualified native file for deterministic processing, with bounded textAccess retained only as fallback. Retrieve and process the complete source directly; do not substitute filename or server metadata for inspection. An exact replay of the same processing job is safe. This does not create a preview or post ledger data.",
+    description: "Atomically start one ready statement job in the owner's serial workflow and return the complete immutable original-evidence download contract plus the current extraction requirements. Evidence may be PDF, image, TXT, or CSV. PDF/images become high-detail model inputs; TXT/CSV should become one source-qualified native file for deterministic processing, with bounded textAccess retained only as fallback. Retrieve and process the complete source directly; do not substitute filename or server metadata for inspection. An exact replay of the same processing job is safe. This does not create a preview or post ledger data. " + statementConflictGuidance,
     inputSchema: { statement_import_job_id: z.string().trim().uuid() },
     outputSchema: statementImportJobStartOutput,
     annotations: idempotentWrite,
@@ -3329,7 +3341,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
 
   registerTool("start_transaction_list_import_job", {
     title: "Start transaction-list import job",
-    description: "Start or idempotently continue one saved transaction-list job from PDF, image, TXT, or CSV evidence. Return the authenticated complete-original download and canonical one-account movement schema. For TXT/CSV, preserve the Accounting evidence identity while materializing one native file for deterministic inspection and transformation; never reuse its evidence ID as a files.file ID. Extract only supported dated movements for the already-bound account. Evidence may be noisy: discard irrelevant headings, categories, formatting, navigation, summaries, and unrelated text; retain useful merchant or transaction text when available. This does not create a preview or post ledger data.",
+    description: "Start or idempotently continue one saved transaction-list job from PDF, image, TXT, or CSV evidence. Return the authenticated complete-original download and canonical one-account movement schema. For TXT/CSV, preserve the Accounting evidence identity while materializing one native file for deterministic inspection and transformation; never reuse its evidence ID as a files.file ID. Extract only supported dated movements for the already-bound account. Evidence may be noisy: discard irrelevant headings, categories, formatting, navigation, summaries, and unrelated text; retain useful merchant or transaction text when available. This does not create a preview or post ledger data. " + statementConflictGuidance,
     inputSchema: { statement_import_job_id: z.string().trim().uuid() },
     outputSchema: transactionListImportJobStartOutput,
     annotations: idempotentWrite,

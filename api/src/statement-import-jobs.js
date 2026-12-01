@@ -472,13 +472,22 @@ export async function startStatementImportJob({ pool, personId, statementImportJ
     let transitioned = false;
     if (row.job_status === "ready") {
       const [active] = await connection.query(
-        `SELECT statement_import_job_id FROM accounting_statement_import_jobs
-          WHERE owner_person_id = ? AND job_status = 'processing'
-            AND statement_import_job_id <> ? LIMIT 1 FOR UPDATE`,
+        `${statementJobSelect}
+          WHERE sij.owner_person_id = ? AND sij.job_status = 'processing'
+            AND sij.statement_import_job_id <> ?
+          ORDER BY sij.updated_at, sij.statement_import_job_id FOR UPDATE`,
         [ownerId(personId), row.statement_import_job_id],
       );
-      if (active.length) throw statementError("Another statement is already being processed. Finish or restart it first.",
-        "STATEMENT_PROCESSING_SERIAL_CONFLICT", { activeJobId: String(active[0].statement_import_job_id) }, 409);
+      if (active.length) {
+        const blockingJobs = active.map((activeRow) => {
+          const { objectType, id, sourceRef, displayName, status, updatedAt } = statementJobValue(activeRow);
+          return { objectType, id, sourceRef, displayName, status, updatedAt };
+        });
+        throw Object.assign(statementError(
+          "Other imports are marked as processing. Finish or restart the listed jobs in Accounting before trying again.",
+          "STATEMENT_PROCESSING_SERIAL_CONFLICT", { activeJobId: blockingJobs[0].id, blockingJobs }, 409,
+        ), { retryable: false });
+      }
       await connection.query(
         `UPDATE accounting_statement_import_jobs
             SET job_status = 'processing', updated_at = UTC_TIMESTAMP(6)

@@ -71,14 +71,14 @@ export const structuredErrorSchema = z.object({
   requiredAction: z.string().min(1).optional(),
 });
 
-export function successOutputSchema(shape, statuses = ["success"]) {
+export function successOutputSchema(shape, statuses = ["success"], errorSchema = structuredErrorSchema) {
   return z.union([
     z.object({
       contractVersion: z.literal(MCP_CONTRACT_VERSION),
       status: z.enum(statuses),
       ...shape,
     }),
-    structuredErrorSchema,
+    errorSchema,
   ]);
 }
 
