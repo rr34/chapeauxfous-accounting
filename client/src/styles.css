@@ -168,7 +168,15 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .transaction-tag button + button { flex-shrink: 0; border-left: 1px solid #d9e6d5; }
 .transaction-line-question small { display: block; overflow-wrap: anywhere; }
 .tagged-transactions { display: grid; gap: .75rem; }
-.tagged-transactions article { min-width: 0; border: 1px solid #e0e4dd; border-radius: 8px; overflow: hidden; }
+.transaction-group { display: grid; gap: .75rem; }
+.transaction-group .register-table-wrap { margin: 0; }
+.transaction-group .transaction-group-table { min-width: 34rem; }
+.register-table.transaction-group-table th { padding: .65rem .7rem; }
+.register-table.transaction-group-table th:last-child { text-align: left; }
+.register-table.transaction-group-table .group-amount-heading { text-align: right; }
+.register-table.transaction-group-table .register-projected-row td { background: #edf0ed; color: #4b554e; }
+.transaction-group-table .register-description .detail-actions { justify-content: flex-start; margin-top: .2rem; flex-wrap: wrap; }
+.transaction-group-table .register-description .link-button { padding-left: 0; }
 .tagged-transactions-actions { display: flex; justify-content: flex-end; }
 .tagged-transactions > button { justify-self: start; }
 .recurrence-form-fields { display: flex; flex-wrap: wrap; gap: .7rem 1rem; align-items: end; }
@@ -176,23 +184,13 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .recurrence-setup .recurrence-form-fields > label:nth-child(1),
 .recurrence-setup .recurrence-form-fields > label:nth-child(4) { flex-basis: 14rem; }
 .recurrence-form-fields > p { margin: 0; padding: .6rem 0; }
-.recurrence-history-heading, .recurrence-candidate-heading, .recurrence-actions, .recurrence-manage > div {
+.recurrence-history-heading, .recurrence-actions, .recurrence-manage > div {
   display: flex; align-items: center; gap: .7rem; justify-content: space-between; flex-wrap: wrap;
 }
 .recurrence-history-heading { margin: 1rem 0 .3rem; }
 .recurrence-history-heading h3 { margin: 0; }
-.recurrence-candidate { border-top: 1px solid #dfe5dc; }
-.recurrence-candidate-heading { padding: .5rem 0; }
-.recurrence-candidate-heading label { display: flex; align-items: center; gap: .6rem; margin: 0; }
-.recurrence-candidate-heading input { width: auto; }
-.recurrence-candidate-heading small { display: block; color: #58635b; }
 .recurrence-actions { margin-top: 1rem; justify-content: flex-end; }
-.look-ahead-rows { display: grid; gap: .7rem; margin: 1rem 0; }
-.transaction-detail.transaction-projection {
-  background: #edf0ed; color: #4b554e; border: 1px solid #d7dcd7; border-radius: 8px;
-}
-.transaction-projection .detail-title p, .transaction-projection .detail-line small { color: #505d53; }
-.transaction-projection .detail-line { border-color: #d9ded9; }
+.look-ahead .transaction-group { margin: 1rem 0; }
 .projection-balances { display: flex; flex-wrap: wrap; gap: .4rem 1rem; padding: .35rem 0; }
 .recurrence-manage { margin: 1rem 0 0; }
 .recurrence-manage > div { padding: .45rem 0; border-bottom: 1px solid #dfe5dc; }

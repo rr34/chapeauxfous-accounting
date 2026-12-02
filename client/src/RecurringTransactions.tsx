@@ -4,14 +4,17 @@ import { addDays, recurrenceCadences, recurrenceDates, recurrenceDate, suggestRe
 import { api } from "./api";
 import { descriptionFamily } from "./description-family";
 import { debitIncreasesAccount, unitsToDecimal } from "./money";
-import TransactionDetailView, { type DisplayTransaction } from "./TransactionDetailView";
+import { GroupedLedgerTransaction } from "./LedgerTransactionRows";
+import type { DisplayTransaction } from "./TransactionDetailView";
+import TransactionGroupView from "./TransactionGroupView";
 import type { Account, LedgerTag, TransactionDetail } from "./types";
 
 export type RecurrenceRequest = { transaction: TransactionDetail; label: string }
   | { tagId: number; transaction?: TransactionDetail } | { sourceTag: LedgerTag; transaction?: TransactionDetail };
-type Occurrence = Pick<TransactionDetail, "id" | "date" | "description" | "state"> & { alreadyRecurring?: boolean };
 type Posting = Pick<TransactionDetail["lineItems"][number], "accountId" | "amountUnits" | "valueUnits">;
-type Candidate = Omit<Occurrence, "state"> & { valuationCurrencyId: number; postings: Posting[] };
+type Occurrence = Pick<TransactionDetail, "id" | "date" | "description" | "state">
+  & { alreadyRecurring?: boolean; postings?: Posting[] };
+type Candidate = Pick<Occurrence, "id" | "date" | "description"> & { valuationCurrencyId: number; postings: Posting[] };
 type Series = { tagId: number; label: string; anchorDate: string; cadence: RecurrenceCadence;
   templateTransactionId: number | null; active: boolean };
 type Forecast = { series: Series[]; through: string; projected: Array<{
@@ -55,12 +58,13 @@ function similarOccurrences(source: TransactionDetail, candidates: Candidate[]):
     const samePostings = sameAmount && sharedAccounts > 0 && sharedAccounts === sourcePositions.size && sharedAccounts === accounts.size;
     if (!exact && !similar && !(samePostings && interval)) return [];
     const score = (exact ? 12 : similarity * 7) + Math.min(sharedAccounts, 4) * 2 + (sameAmount ? 2 : 0) + interval;
-    return [{ id: candidate.id, date: candidate.date, description: candidate.description, state: "posted", score }];
+    return [{ id: candidate.id, date: candidate.date, description: candidate.description, state: "posted", postings: candidate.postings, score }];
   }).sort((left, right) => right.score - left.score || dateOrder(left, right)).slice(0, 24);
 }
 
-function OccurrenceReview({ occurrence, detail, token, checked, eligible, onToggle }: {
-  occurrence: Occurrence; detail?: TransactionDetail; token: string; checked: boolean; eligible: boolean; onToggle: () => void;
+function OccurrenceReview({ occurrence, detail, token, account, accounts, checked, eligible, onToggle }: {
+  occurrence: Occurrence; detail?: TransactionDetail; token: string; account?: Account; accounts: Account[];
+  checked: boolean; eligible: boolean; onToggle: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [loaded, setLoaded] = useState<TransactionDetail | null>(null);
@@ -75,21 +79,28 @@ function OccurrenceReview({ occurrence, detail, token, checked, eligible, onTogg
       .catch((nextError) => { if (!controller.signal.aborted) setError(errorText(nextError)); });
     return () => controller.abort();
   }, [expanded, occurrence.id, token, transaction]);
-  return <div className="recurrence-candidate">
-    <div className="recurrence-candidate-heading"><label>
-      <input type="checkbox" checked={checked} disabled={!eligible} onChange={onToggle} />
-      <span><strong>{occurrence.description || "Untitled transaction"}</strong>
-        <small>{occurrence.date}{!eligible && ` · ${occurrence.alreadyRecurring ? "In another series"
-          : occurrence.state === "posted" ? "Future dated" : occurrence.state}`}</small></span>
-    </label><button type="button" className="link-button" aria-expanded={expanded}
-      onClick={() => setExpanded((current) => !current)}>{expanded ? "Hide transaction" : "View transaction"}</button></div>
-    {expanded && (transaction ? <TransactionDetailView transaction={transaction} />
-      : error ? <p className="error" role="alert">{error}</p> : <p role="status">Loading transaction…</p>)}
-  </div>;
+  const previewLines = transaction ? [] : occurrence.postings?.flatMap((posting, index) => {
+    const splitAccount = accounts.find(({ id }) => id === posting.accountId);
+    return splitAccount ? [{ ...posting, id: index, memo: null, accountName: splitAccount.name,
+      scale: splitAccount.scale, currencyCode: splitAccount.currencyCode }] : [];
+  }) ?? [];
+  return <GroupedLedgerTransaction transaction={transaction ?? { ...occurrence, lineItems: previewLines }} account={account}
+    accounts={accounts} expanded={expanded}
+    selection={<input type="checkbox" checked={checked} disabled={!eligible} onChange={onToggle}
+      aria-label={`Select ${occurrence.description || "untitled transaction"} on ${occurrence.date}`} />}
+    descriptionDetails={<>
+      {!eligible && <small>{occurrence.alreadyRecurring ? "In another series"
+        : occurrence.state === "posted" ? "Future dated" : occurrence.state}</small>}
+      <button type="button" className="link-button" aria-expanded={expanded}
+        onClick={() => setExpanded((current) => !current)}>{expanded ? "Hide transaction" : "View transaction"}</button>
+      {expanded && !transaction && (error ? <small className="error" role="alert">{error}</small>
+        : <small role="status">Loading transaction…</small>)}
+    </>} />;
 }
 
-export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
+export function RecurrenceSetup({ request, token, account, accounts, onSaved, onCancel }: {
   request: RecurrenceRequest; token: string; onSaved: (tagId: number, label: string) => void; onCancel: () => void;
+  account?: Account; accounts: Account[];
 }) {
   const [asOf] = useState(localDate);
   const [source, setSource] = useState<TransactionDetail | null>(request.transaction ?? null);
@@ -158,7 +169,9 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
   }, [request, existingTagId, sourceTagId, asOf, token]);
 
   const rows = [...history, ...suggestions.filter((entry) => !history.some((existing) => existing.id === entry.id))];
-  const confirmed = rows.filter((entry) => chosen.includes(entry.id) && eligibleOccurrence(entry, asOf)).sort(dateOrder);
+  const eligible = rows.filter((entry) => eligibleOccurrence(entry, asOf));
+  const confirmed = eligible.filter((entry) => chosen.includes(entry.id)).sort(dateOrder);
+  const allSelected = eligible.length > 0 && confirmed.length === eligible.length;
   const suggestedCadence = suggestRecurrenceCadence(confirmed.map((entry) => entry.date));
   const frequency = cadence || suggestedCadence || "";
   const last = confirmed[0];
@@ -215,16 +228,22 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
       </select></label>
     </div>
     <div className="recurrence-history-heading"><h3>Past occurrences</h3>
-      {!frequency && previewFrequency && <small>Possible frequency from matches: {recurrenceCadences[previewFrequency]}</small>}</div>
+      {!frequency && previewFrequency && <small>Possible frequency from matches: {recurrenceCadences[previewFrequency]}</small>}
+      {eligible.length > 0 && <button type="button" className="secondary" disabled={loading || busy}
+        onClick={() => setChosen(allSelected ? [] : eligible.map(({ id }) => id))}>
+        {allSelected ? "Clear all" : "Select all"}
+      </button>}</div>
     {loading && <p role="status">Looking for similar transactions…</p>}
     {sourceTagId != null && history.length > 0 && <p>Only checked transactions will keep this tag and join the recurring series.</p>}
     {suggestionsError && <p className="error" role="alert">Couldn’t load matches. {suggestionsError}</p>}
     {!loading && !suggestions.length && rows.length <= 1 && <p className="muted">{series && rows.length === 0
       ? "Open a posted transaction and add it to this series to restore its template."
       : "You can set a schedule using a single past transaction."}</p>}
-    {rows.map((entry) => <OccurrenceReview key={entry.id} occurrence={entry} detail={source?.id === entry.id ? source : undefined}
-      token={token} checked={chosen.includes(entry.id)} eligible={eligibleOccurrence(entry, asOf)} onToggle={() => setChosen((current) =>
-        current.includes(entry.id) ? current.filter((id) => id !== entry.id) : [...current, entry.id])} />)}
+    <TransactionGroupView transactions={rows} transactionKey={(entry) => entry.id} showAccountAmount={Boolean(account)}
+      renderTransaction={(entry) => <OccurrenceReview occurrence={entry} detail={source?.id === entry.id ? source : undefined}
+        token={token} account={account} accounts={accounts}
+        checked={chosen.includes(entry.id)} eligible={eligibleOccurrence(entry, asOf)} onToggle={() => setChosen((current) =>
+          current.includes(entry.id) ? current.filter((id) => id !== entry.id) : [...current, entry.id])} />} />
     {error && <p className="error" role="alert">{error}</p>}
     <div className="recurrence-actions">
       {series && <button type="button" className="secondary" disabled={busy} onClick={() => void changeActive()}>
@@ -279,18 +298,15 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       </select></label>
       {account && <p>Current ledger balance <strong>{unitsToDecimal(account.balanceUnits, account.scale)} {account.currencyCode}</strong></p>}
     </div>
-    {loading && <p role="status">Loading projections…</p>}
-    {error && <p className="error" role="alert">{error}</p>}
-    {!loading && forecast && <div className="look-ahead-rows">
-      {rows.length === 0 && <p className="muted">No projected transactions in this view.</p>}
-      {rows.map((entry) => <article key={`${entry.tagId}:${entry.date}`}>
-        <TransactionDetailView transaction={{ ...entry.transaction, date: entry.date }} projected
-          headerContent={account && <div className="projection-balances">
-            <span>Account change <strong>{unitsToDecimal(entry.movement, account.scale)} {account.currencyCode}</strong></span>
-            <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
-          </div>} />
-      </article>)}
-    </div>}
+    <TransactionGroupView transactions={loading ? [] : rows} transactionKey={(entry) => `${entry.tagId}:${entry.date}`}
+      showAccountAmount={Boolean(account)}
+      loadingMessage={loading ? "Loading projections…" : undefined} error={error}
+      emptyMessage="No projected transactions in this view."
+      renderTransaction={(entry) => <GroupedLedgerTransaction transaction={{ ...entry.transaction, date: entry.date }} projected
+        account={account} accounts={accounts} descriptionDetails={account && <div className="projection-balances">
+          <span>Account change <strong>{unitsToDecimal(entry.movement, account.scale)} {account.currencyCode}</strong></span>
+          <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
+        </div>} />} />
     {Boolean(forecast?.series.length) && <details className="recurrence-manage">
       <summary>Manage recurring series</summary>
       {forecast?.series.map((series) => <div key={series.tagId}>

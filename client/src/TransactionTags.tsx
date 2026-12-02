@@ -1,12 +1,56 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { api } from "./api";
 import type { RecurrenceRequest } from "./RecurringTransactions";
+import TransactionGroupView from "./TransactionGroupView";
 import type { LedgerTag, TransactionDetail, TransactionTagAssignment } from "./types";
 
 const recurrenceKey = "accounting.recurrence";
 
 export function tagName(tag: LedgerTag) {
   return tag.key === "label" || tag.key === recurrenceKey ? tag.value : `${tag.key}: ${tag.value}`;
+}
+
+type TaggedPage = { tag: LedgerTag; transactions: TransactionDetail[]; nextCursor: string | null };
+
+export function TaggedTransactionGroup({ tagId, token, renderTransaction, onRecurrence, showAccountAmount }: {
+  tagId: number; token: string; renderTransaction: (transaction: TransactionDetail) => ReactNode;
+  onRecurrence: (tag: LedgerTag) => void; showAccountAmount: boolean;
+}) {
+  const [page, setPage] = useState<TaggedPage | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = cursor == null ? "" : `?${new URLSearchParams({ cursor })}`;
+    setLoading(true); setError("");
+    void api<TaggedPage>(`/transaction-tags/${tagId}/transactions${query}`, { signal: controller.signal }, token)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setPage((previous) => ({
+          ...result,
+          transactions: cursor && previous
+            ? [...previous.transactions, ...result.transactions.filter((row) => !previous.transactions.some(({ id }) => id === row.id))]
+            : result.transactions,
+        }));
+      })
+      .catch((error) => { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [tagId, cursor, token]);
+
+  return <div className="tagged-transactions">
+    {page && (page.tag.key === recurrenceKey || (page.tag.key === "label" && page.transactions.length > 0)) &&
+      <div className="tagged-transactions-actions"><button type="button" className="secondary" onClick={() => onRecurrence(page.tag)}>
+        {page.tag.key === recurrenceKey ? "Edit recurrence" : "Set up recurrence"}
+      </button></div>}
+    <TransactionGroupView transactions={page?.transactions ?? []} transactionKey={(transaction) => transaction.id} showAccountAmount={showAccountAmount}
+      renderTransaction={renderTransaction} loadingMessage={loading ? "Loading tagged transactions…" : undefined}
+      emptyMessage="No transactions have this tag." error={error} />
+    {page?.nextCursor && <button type="button" className="secondary" disabled={loading}
+      onClick={() => setCursor(page.nextCursor)}>More transactions</button>}
+  </div>;
 }
 
 type TagChange = { action: "add"; label: string } | { action: "add" | "remove"; tagId: number };

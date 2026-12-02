@@ -8,18 +8,27 @@ export type DisplayLine = Pick<DetailLine, "id" | "accountId" | "accountName" | 
 export type DisplayTransaction = Pick<TransactionDetail, "date" | "description">
   & Partial<Pick<TransactionDetail, "state" | "transactionAt" | "mergedTransactions">> & { lineItems: DisplayLine[] };
 
-export default function TransactionDetailView({ transaction, projected = false, headerActions, headerContent, lineDetails, lineActions }: {
-  transaction: DisplayTransaction; projected?: boolean; headerActions?: ReactNode; headerContent?: ReactNode;
+export function TransactionLineQuestion({ line }: { line: DisplayLine }) {
+  const questionTags = line.tags?.filter((tag) => tag.key.startsWith("accounting.question.")) ?? [];
+  if (questionTags.length === 0) return null;
+  return <details className="transaction-line-question"><summary>Accounting question</summary>
+    {questionTags.map((tag) => <small key={`${tag.key}:${tag.value}`}>
+      {tag.key.replace("accounting.question.", "")}: {tag.value}</small>)}
+  </details>;
+}
+
+export default function TransactionDetailView({ transaction, headerActions, headerContent, lineDetails, lineActions }: {
+  transaction: DisplayTransaction; headerActions?: ReactNode; headerContent?: ReactNode;
   lineDetails?: (line: DisplayLine) => ReactNode; lineActions?: (line: DisplayLine) => ReactNode;
 }) {
-  return <div className={`transaction-detail${projected ? " transaction-projection" : ""}`}>
+  return <div className="transaction-detail">
     <div className="detail-title"><div>
       <h3>{transaction.description || "Untitled transaction"}</h3>
-      <p>{transaction.date}{projected ? " · Projected" : transaction.state ? ` · ${transaction.state}` : ""}</p>
-      {!projected && transaction.transactionAt && <p>Source time (UTC): {transaction.transactionAt}</p>}
-    </div>{!projected && headerActions}</div>
+      <p>{transaction.date}{transaction.state ? ` · ${transaction.state}` : ""}</p>
+      {transaction.transactionAt && <p>Source time (UTC): {transaction.transactionAt}</p>}
+    </div>{headerActions}</div>
     {headerContent}
-    {!projected && Boolean(transaction.mergedTransactions?.length) && <details className="transaction-merge-provenance">
+    {Boolean(transaction.mergedTransactions?.length) && <details className="transaction-merge-provenance">
       <summary>Merged transfer source{transaction.mergedTransactions?.length === 1 ? "" : "s"}</summary>
       {transaction.mergedTransactions?.map((merged) => <p key={merged.absorbedTransactionId}>
         Absorbed transaction #{merged.absorbedTransactionId} · original date {merged.originalDate}
@@ -27,19 +36,13 @@ export default function TransactionDetailView({ transaction, projected = false, 
         {merged.sourceSystem && merged.sourceId ? ` · ${merged.sourceSystem}:${merged.sourceId}` : ""}
       </p>)}
     </details>}
-    {transaction.lineItems.map((line) => {
-      const questionTags = projected ? [] : line.tags?.filter((tag) => tag.key.startsWith("accounting.question.")) ?? [];
-      return <div className="detail-line" key={line.id}>
+    {transaction.lineItems.map((line) => <div className="detail-line" key={line.id}>
         <div><strong>{line.accountName}</strong><small>{line.memo}</small>
-          {!projected && lineDetails?.(line)}
-          {questionTags.length > 0 && <details className="transaction-line-question"><summary>Accounting question</summary>
-            {questionTags.map((tag) => <small key={`${tag.key}:${tag.value}`}>
-              {tag.key.replace("accounting.question.", "")}: {tag.value}</small>)}
-          </details>}
+          {lineDetails?.(line)}
+          <TransactionLineQuestion line={line} />
         </div>
         <div><b>{unitsToDecimal(line.amountUnits, line.scale)} {line.currencyCode}</b>
-          {!projected && lineActions?.(line)}</div>
-      </div>;
-    })}
+          {lineActions?.(line)}</div>
+      </div>)}
   </div>;
 }

@@ -10,9 +10,10 @@ import LedgerInvoicePaymentPicker, { isInvoiceDeposit } from "./LedgerInvoicePay
 import type { InvoicePaymentCredit, InvoicePaymentReturn, InvoicePaymentTarget } from "./InvoicePaymentForm";
 import AccountCombobox from "./AccountCombobox";
 import { accountFullNames } from "./account-names";
-import { tagName, TransactionTags, useTransactionTags } from "./TransactionTags";
-import TransactionDetailView from "./TransactionDetailView";
-import TaggedTransactions from "./TaggedTransactions";
+import { TaggedTransactionGroup, tagName, TransactionTags, useTransactionTags } from "./TransactionTags";
+import TransactionDetailView, { type DisplayLine } from "./TransactionDetailView";
+import { formatRegisterDate, GroupedLedgerTransaction, LedgerPostingRow, LedgerTransactionRow,
+  movementEffectClass, signedAccountMovement } from "./LedgerTransactionRows";
 import { LookAhead, RecurrenceSetup, type RecurrenceRequest } from "./RecurringTransactions";
 import type {
   Account, AccountLedgerEntry, ApiTokenCredential, BalanceAssertion, CreatedApiToken, Currency,
@@ -591,17 +592,6 @@ function accountMovementInput(amount: string, accountType: Account["type"]) {
 
 function postingAmountFromMovement(movement: string, accountType: Account["type"]) {
   return debitIncreasesAccount(accountType) ? movement : reversePostingSign(movement);
-}
-
-function signedAccountMovement(amountUnits: string, account: Pick<Account, "type" | "scale" | "currencyCode">) {
-  const movementUnits = BigInt(amountUnits) * (debitIncreasesAccount(account.type) ? 1n : -1n);
-  const amount = unitsToDecimal(movementUnits.toString(), account.scale);
-  return `${movementUnits > 0n ? "+" : ""}${amount} ${account.currencyCode}`;
-}
-
-function movementEffectClass(amountUnits: string, accountType: Account["type"]) {
-  const movementUnits = BigInt(amountUnits) * (debitIncreasesAccount(accountType) ? 1n : -1n);
-  return movementUnits > 0n ? "increase-effect" : movementUnits < 0n ? "decrease-effect" : "";
 }
 
 type DecimalParts = { units: bigint; scale: number };
@@ -2059,31 +2049,35 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
 }
 
 function LedgerTransactionDetail({ transaction: selected, accounts, token, paymentPicker, onOpenInvoiceLinks,
-  onOpenInRegister, onDelete, onBrowseTag, matchedTagId, onTagsChanged, onRecurrence }: {
+  onOpenInRegister, onDelete, onBrowseTag, matchedTagId, onTagsChanged, onRecurrence, group }: {
   transaction: TransactionDetail; accounts: Account[]; token: string; paymentPicker: OpenPaymentPicker | null;
   onOpenInvoiceLinks: (links: LedgerInvoiceLink[]) => void;
   onOpenInRegister: (transaction: TransactionDetail) => void; onDelete: (id: number) => void;
   onBrowseTag: (tag: LedgerTag) => void; matchedTagId: number | null; onTagsChanged: () => void;
   onRecurrence: (request: RecurrenceRequest) => void;
+  group?: { account?: Account };
 }) {
   const tagEditor = useTransactionTags(selected, token, onTagsChanged);
   const invoiceLinks = selected.invoiceLinks ?? [];
   const invoicePosting = invoiceLinks.find((link) => link.kind === "posting");
-  return <TransactionDetailView transaction={selected}
-    headerActions={<div className="detail-actions"><span>#{selected.id}</span>
+  const headerActions = <div className="detail-actions"><span>#{selected.id}</span>
       {invoicePosting ? <InvoiceLinksButton links={[invoicePosting]} onOpen={onOpenInvoiceLinks} />
         : <button type="button" className="secondary" onClick={() => onOpenInRegister(selected)}>Open in register</button>}
       {!invoiceLinks.length && <button type="button" className="danger-link"
-        onClick={() => onDelete(selected.id)}>Delete transaction</button>}</div>}
-    headerContent={<TransactionTags editor={tagEditor} token={token} onBrowse={onBrowseTag} matchedTagId={matchedTagId}
-      transaction={selected} onRecurrence={onRecurrence} />}
-    lineDetails={(line) => <>
+        onClick={() => onDelete(selected.id)}>Delete transaction</button>}</div>;
+  const headerTags = <TransactionTags editor={tagEditor} token={token} onBrowse={onBrowseTag} matchedTagId={matchedTagId}
+    transaction={selected} onRecurrence={onRecurrence} />;
+  const lineDetails = (line: DisplayLine) => <>
       <InvoiceLinksButton links={invoiceLinks.filter((link) => link.lineItemId === line.id)} onOpen={onOpenInvoiceLinks} />
       <TransactionTags editor={tagEditor} lineItemId={line.id} token={token} onBrowse={onBrowseTag} matchedTagId={matchedTagId} />
-    </>}
-    lineActions={(line) => paymentPicker && selected.state === "posted"
+    </>;
+  const lineActions = (line: DisplayLine) => paymentPicker && selected.state === "posted"
       && isInvoiceDeposit(paymentPicker.target, accounts.find((account) => account.id === line.accountId), line.amountUnits)
-      && <LedgerInvoicePaymentPicker {...paymentPicker} lineItemId={line.id} token={token} />} />;
+      && <LedgerInvoicePaymentPicker {...paymentPicker} lineItemId={line.id} token={token} />;
+  if (group) return <GroupedLedgerTransaction transaction={selected} account={group.account} accounts={accounts}
+    descriptionDetails={<>{headerTags}{headerActions}</>} lineDetails={lineDetails} lineActions={lineActions} />;
+  return <TransactionDetailView transaction={selected} headerActions={headerActions} headerContent={headerTags}
+    lineDetails={lineDetails} lineActions={lineActions} />;
 }
 
 type AccountRegisterRow =
@@ -2263,13 +2257,6 @@ function RegisterSortHeader({ label, sortKey, sort, onSort, action }: {
           {active ? sort.direction === "asc" ? "↑" : "↓" : "↕"}</span>
       </button>{action}</div>
   </th>;
-}
-
-function formatRegisterDate(value: string) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!match) return value;
-  const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(match[2]) - 1];
-  return month ? `${match[3]} ${month} ${match[1]}` : value;
 }
 
 function importReviewDateRange(review: TransactionImportReview) {
@@ -3518,21 +3505,16 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           return <Fragment key={entry.lineItemId}>
             {suspenseGroupHeader}
             {newRowsAtTop && rowBalanceForm}
-            <tr className={`register-entry-row ${bulkEditing ? "" : "selectable"} ${expanded ? "expanded" : ""} ${view === "journal" ? "register-journal-header" : ""}`}
-              tabIndex={bulkEditing ? undefined : 0}
-              onClick={() => void activateTransaction(entry)}
-              onKeyDown={(event) => {
-                if (!bulkEditing && (event.key === "Enter" || event.key === " ")) {
-                  event.preventDefault(); void activateTransaction(entry);
-                }
-              }}>
-              <td><button type="button" className="register-date-edit"
+            <LedgerTransactionRow date={entry.date} dateControl={<button type="button" className="register-date-edit"
                 aria-label={`Edit date for transaction ${entry.transactionId}`}
                 disabled={bulkEditing}
                 onClick={(event) => { event.stopPropagation(); void activateTransaction(entry, true); }}
-                onKeyDown={(event) => event.stopPropagation()}>{formatRegisterDate(entry.date)}</button></td>
-              <td className="register-description"><div className="register-description-main">
-                {bulkEditing && <input type="checkbox"
+                onKeyDown={(event) => event.stopPropagation()}>{formatRegisterDate(entry.date)}</button>}
+              onActivate={bulkEditing ? undefined : () => void activateTransaction(entry)}
+              expanded={expanded} journal={view === "journal"}
+              descriptionTitle={entry.memo || entry.description || "Untitled transaction"}
+              description={suspenseReviewOpen && entry.memo ? entry.memo : entry.description || "Untitled transaction"}
+              selection={<>{bulkEditing && <input type="checkbox"
                   aria-label={`Select transaction ${entry.transactionId}: ${entry.description || "Untitled transaction"}`}
                   checked={bulkSelected.has(entry.transactionId)} disabled={bulkBusy}
                   onClick={(event) => event.stopPropagation()}
@@ -3541,10 +3523,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   aria-label={`Select suspense line ${entry.lineItemId}: ${entry.memo || entry.description || "Untitled transaction"}`}
                   checked={selectedSuspenseLineIds.has(entry.lineItemId)} disabled={Boolean(suspenseReviewBusy)}
                   onClick={(event) => event.stopPropagation()}
-                  onChange={() => toggleSuspenseLine(entry.lineItemId)} />}
-                <strong title={entry.memo || entry.description || "Untitled transaction"}>
-                  {suspenseReviewOpen && entry.memo ? entry.memo : entry.description || "Untitled transaction"}</strong></div>
-                {suspenseReviewOpen && entry.memo && entry.description && <small>Original charge: {entry.description}</small>}
+                  onChange={() => toggleSuspenseLine(entry.lineItemId)} />}</>}
+              descriptionDetails={<>{suspenseReviewOpen && entry.memo && entry.description && <small>Original charge: {entry.description}</small>}
                 {entry.purchaseEvidence && <small className="register-purchase-evidence">
                   Receipt evidence · pre-tax {unitsToDecimal(entry.purchaseEvidence.preTaxAmountUnits, account.scale)}
                   {BigInt(entry.purchaseEvidence.allocatedTaxAmountUnits) !== 0n
@@ -3555,48 +3535,30 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   {entry.purchaseEvidence.sourceNames.length
                     ? ` · ${entry.purchaseEvidence.sourceNames.join(" + ")}` : ""}
                 </small>}
-                {selectingTransactionId === entry.transactionId && <small>Opening transaction…</small>}</td>
-              <td className={`amount ${movementEffectClass(row.totalAmountUnits, account.type)}`}>
-                {signedAccountMovement(row.totalAmountUnits, account)}
+                {selectingTransactionId === entry.transactionId && <small>Opening transaction…</small>}</>}
+              accountAmountClass={movementEffectClass(row.totalAmountUnits, account.type)}
+              accountAmount={<>{signedAccountMovement(row.totalAmountUnits, account)}
                 {paymentPicker && view !== "journal" && entry.splits.filter((line) => line.accountId === account.id
                   && isInvoiceDeposit(paymentPicker.target, account, line.amountUnits)).map((line) =>
                   <LedgerInvoicePaymentPicker key={line.lineItemId} {...paymentPicker} lineItemId={line.lineItemId}
                     label={row.currentAccountLineCount > 1 ? signedAccountMovement(line.amountUnits, account) : undefined}
-                    token={token} />)}
-              </td>
-              <td />
-              <td className={view === "journal" ? undefined : "register-other-account-summary"}
-                title={view === "journal" ? undefined : counterpartTitle || undefined}>
-                {view === "journal" ? <span className="register-transaction-label">Transaction</span>
-                  : counterpartLabel}</td>
-              <td className="amount balance">{unitsToDecimal(row.projectedBalanceUnits, account.scale)}</td>
-              <td className="amount known-balance">{knownBalanceAction}</td>
-            </tr>
+                    token={token} />)}</>}
+              splitAccounts={counterpartLabel} splitAccountsTitle={counterpartTitle || undefined}
+              trailingCells={<><td className="amount balance">{unitsToDecimal(row.projectedBalanceUnits, account.scale)}</td>
+                <td className="amount known-balance">{knownBalanceAction}</td></>} />
             {(view !== "basic" || (paymentPicker && selectedTransaction?.id === entry.transactionId)) && entry.splits
               .filter((split) => view === "journal" || split.accountId !== account.id)
               .map((split) => {
                 const splitAccount = accountById.get(split.accountId);
                 const isThisAccount = split.accountId === account.id;
-                return <tr className={`register-line-item-row${bulkEditing ? "" : " selectable"}`}
-                  key={split.lineItemId} tabIndex={bulkEditing ? undefined : 0}
-                  onClick={() => void activateTransaction(entry, false, split.lineItemId)}
-                  onKeyDown={(event) => {
-                    if (!bulkEditing && (event.key === "Enter" || event.key === " ")) {
-                      event.preventDefault(); void activateTransaction(entry, false, split.lineItemId);
-                    }
-                  }}>
-                  <td></td><td>{split.memo && <small>{split.memo}</small>}</td>
-                  <td className={`amount ${splitAccount && isThisAccount
-                    ? movementEffectClass(split.amountUnits, splitAccount.type) : ""}`}>
-                    {isThisAccount && splitAccount && signedAccountMovement(split.amountUnits, splitAccount)}</td>
-                  <td className={`amount ${splitAccount && !isThisAccount
-                    ? movementEffectClass(split.amountUnits, splitAccount.type) : ""}`}>
-                    {!isThisAccount && splitAccount && signedAccountMovement(split.amountUnits, splitAccount)}</td>
-                  <td title={fullAccountNames.get(split.accountId) ?? split.accountName}><strong>{split.accountName}</strong>
-                    {paymentPicker && isInvoiceDeposit(paymentPicker.target, splitAccount, split.amountUnits)
-                      && <LedgerInvoicePaymentPicker {...paymentPicker} lineItemId={split.lineItemId} token={token} />}
-                  </td><td></td><td></td>
-                </tr>;
+                return <LedgerPostingRow key={split.lineItemId} memo={split.memo} accountName={split.accountName}
+                  accountTitle={fullAccountNames.get(split.accountId) ?? split.accountName} isThisAccount={isThisAccount}
+                  amount={splitAccount && signedAccountMovement(split.amountUnits, splitAccount)}
+                  amountClass={splitAccount && movementEffectClass(split.amountUnits, splitAccount.type)}
+                  onActivate={bulkEditing ? undefined : () => void activateTransaction(entry, false, split.lineItemId)}
+                  lineActions={paymentPicker && isInvoiceDeposit(paymentPicker.target, splitAccount, split.amountUnits)
+                    && <LedgerInvoicePaymentPicker {...paymentPicker} lineItemId={split.lineItemId} token={token} />}
+                  trailingCells={<><td /><td /></>} />;
               })}
             {!newRowsAtTop && rowBalanceForm}
           </Fragment>;
@@ -4360,6 +4322,7 @@ export default function App() {
   if (loading) return <div className="loading">Loading accounting…</div>;
   if (!token || !user) return <AuthScreen onAuthenticated={authenticated} />;
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null;
+  const groupAccount = workspaceView === "account" ? selectedAccount ?? undefined : undefined;
   const recentAccounts = (recentAccountState.personId === user.personId ? recentAccountState.ids : [])
     .map((id) => accounts.find((account) => account.id === id)).filter((account): account is Account => account != null);
   const currentAccount = selectedAccount ?? recentAccounts[0] ?? null;
@@ -4435,9 +4398,11 @@ export default function App() {
               onVerify={() => void verify()} verification={verification} />}</div></main>
     {taggedGroup && <div hidden={recurrenceReview != null || deletionRequest != null}><TransactionEditorModal
       eyebrow="Tagged transactions" title={tagName(taggedGroup)} onClose={() => setTaggedGroup(null)}>
-      <TaggedTransactions key={`${taggedGroup.id}:${recurrenceRevision}`} tagId={taggedGroup.id} token={token}
+      <TaggedTransactionGroup key={`${taggedGroup.id}:${recurrenceRevision}`} tagId={taggedGroup.id} token={token}
+        showAccountAmount={Boolean(groupAccount)}
         onRecurrence={(tag) => setRecurrenceReview(tag.key === "accounting.recurrence" ? { tagId: tag.id } : { sourceTag: tag })}
         renderTransaction={(transaction) => <LedgerTransactionDetail transaction={transaction} accounts={accounts} token={token}
+          group={{ account: groupAccount }}
           paymentPicker={paymentPicker} onBrowseTag={setTaggedGroup} matchedTagId={taggedGroup.id} onRecurrence={setRecurrenceReview}
           onOpenInRegister={(entry) => { setTaggedGroup(null); openTransactionInRegister(entry); }}
           onOpenInvoiceLinks={(links) => { setTaggedGroup(null); openLedgerInvoiceLinks(links); }}
@@ -4455,7 +4420,8 @@ export default function App() {
     </TransactionEditorModal></div>}
     {recurrenceReview && <TransactionEditorModal eyebrow="Recurring transactions"
       title={"tagId" in recurrenceReview ? "Edit recurring series" : "Set up recurrence"} onClose={() => setRecurrenceReview(null)}>
-      <RecurrenceSetup request={recurrenceReview} token={token} onCancel={() => setRecurrenceReview(null)}
+      <RecurrenceSetup request={recurrenceReview} token={token} account={groupAccount} accounts={accounts}
+        onCancel={() => setRecurrenceReview(null)}
         onSaved={(tagId, label) => {
           setRecurrenceReview(null);
           setRecurrenceRevision((revision) => revision + 1);
