@@ -6,7 +6,40 @@ process.env.MYSQL_HOST = "127.0.0.1";
 process.env.MYSQL_USER = "test";
 process.env.MYSQL_DATABASE = "accounting_test";
 
-const { forecastRecurrences, saveRecurrence, setRecurrenceActive } = await import("../src/transaction-recurrences.js");
+const { forecastRecurrences, recurrenceCandidates, saveRecurrence, setRecurrenceActive } = await import("../src/transaction-recurrences.js");
+
+test("candidate search includes older merchant matches across bank wording, account, and amount changes", async () => {
+  const seedDescription = "RECURRING PURCHASE AT HOSTWINDS.COM, SEATTLE, WA ON 111726 FROM CARD";
+  const posting = (id, date, description, accountId, amount) => ({
+    transaction_id: id, TransactionDate: date, description, valuation_currency_id: 1,
+    account_id: accountId, amount_units: amount, value_units: amount, account_currency_id: 1,
+  });
+  const pool = { async query(sql, params) {
+    if (sql.includes("FROM transactions t WHERE")) {
+      assert.deepEqual(params, [30, 7]);
+      return [[{ ...posting(30, "2026-11-17", seedDescription, 11, "1400"), TransactionState: "posted" }]];
+    }
+    if (sql.includes("FROM line_items li JOIN accounts")) return [[{
+      line_item_id: 5, account_id: 11, amount_units: "1400", value_units: "1400",
+      account_currency_id: 1, CurrencyAbbreviation: "USD", scale: 2,
+    }]];
+    if (sql.startsWith("WITH eligible")) {
+      assert.match(sql, /LIMIT 2500\s+\), selected AS \(/);
+      assert.match(sql, /UNION DISTINCT\s+SELECT transaction_id FROM eligible WHERE \? <> '' AND LOCATE/);
+      assert.deepEqual(params, [7, "2026-12-02", 30, "accounting.recurrence", null, null, "2026-12-02", "hostwinds", "hostwinds"]);
+      return [[
+        posting(29, "2026-10-17", "RECURRING PURCHASE AT ADOBE PREMIERE", 11, "1400"),
+        posting(28, "2026-10-17", "PRE AUTHORIZATION DEBIT AT HOSTWINDS", 42, "1300"),
+        posting(18, "2024-02-17", "HOSTWINDS.COM SEATTLE WA", 43, "1200"),
+        posting(12, "2020-12-17", "TO PAY HOSTWINDS", 44, "900"),
+      ]];
+    }
+    return [[]];
+  } };
+  const matches = await recurrenceCandidates(pool, 7, "2026-12-02", 30);
+  assert.deepEqual(matches.map(({ id }) => id), [18, 28, 12]);
+  assert.ok(matches.every(({ state, postings }) => state === "posted" && postings.length === 1));
+});
 
 test("calendar recurrence repeats on the anchor day where possible", () => {
   assert.deepEqual(recurrenceDates("2026-01-31", "monthly", "2026-02-01", "2026-04-30"), [

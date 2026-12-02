@@ -2,7 +2,6 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 import { addDays, recurrenceCadences, recurrenceDate, suggestRecurrenceCadence,
   type RecurrenceCadence } from "../../shared/recurrence-calendar.mjs";
 import { api } from "./api";
-import { descriptionFamily } from "./description-family";
 import { debitIncreasesAccount, unitsToDecimal } from "./money";
 import { formatRegisterDate, GroupedLedgerTransaction } from "./LedgerTransactionRows";
 import type { DisplayTransaction } from "./TransactionDetailView";
@@ -14,7 +13,6 @@ export type RecurrenceRequest = { transaction: TransactionDetail; label: string 
 type Posting = Pick<TransactionDetail["lineItems"][number], "accountId" | "amountUnits" | "valueUnits">;
 type Occurrence = Pick<TransactionDetail, "id" | "date" | "description" | "state">
   & { alreadyRecurring?: boolean; postings?: Posting[] };
-type Candidate = Pick<Occurrence, "id" | "date" | "description"> & { valuationCurrencyId: number; postings: Posting[] };
 type Series = { tagId: number; label: string; anchorDate: string; cadence: RecurrenceCadence;
   templateTransactionId: number | null; active: boolean };
 type Forecast = { series: Series[]; through: string; projected: Array<{
@@ -30,36 +28,6 @@ const eligibleOccurrence = (entry: Occurrence, asOf: string) =>
 function localDate() {
   const now = new Date();
   return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
-}
-
-function similarOccurrences(source: TransactionDetail, candidates: Candidate[]): Occurrence[] {
-  const sourceDescription = descriptionFamily(source.description ?? "").key;
-  const tokens = new Set(sourceDescription.split(" ").filter(Boolean));
-  const position = (line: Posting) => `${line.accountId}:${BigInt(line.amountUnits) < 0n ? "-" : "+"}`;
-  const sourcePositions = new Set(source.lineItems.map(position));
-  const totalValue = (postings: Posting[]) => postings.reduce((total, line) => {
-    const value = BigInt(line.valueUnits ?? 0);
-    return total + (value > 0n ? value : 0n);
-  }, 0n);
-  const sourceAmount = totalValue(source.lineItems.map((line) => ({ ...line,
-    valueUnits: line.valueUnits ?? (line.currencyId === source.valuationCurrencyId ? line.amountUnits : null) })));
-  return candidates.flatMap((candidate) => {
-    const family = descriptionFamily(candidate.description ?? "").key;
-    const exact = Boolean(sourceDescription) && family === sourceDescription;
-    const words = new Set(family.split(" ").filter(Boolean));
-    const shared = [...words].filter((word) => tokens.has(word)).length;
-    const similarity = shared / Math.max(words.size, tokens.size, 1);
-    const accounts = new Set(candidate.postings.map(position));
-    const sharedAccounts = [...accounts].filter((account) => sourcePositions.has(account)).length;
-    const sameAmount = source.valuationCurrencyId === candidate.valuationCurrencyId && sourceAmount > 0n
-      && totalValue(candidate.postings) === sourceAmount;
-    const interval = suggestRecurrenceCadence([source.date, candidate.date]) ? 1 : 0;
-    const similar = similarity >= 0.5 && (sharedAccounts > 0 || sameAmount);
-    const samePostings = sameAmount && sharedAccounts > 0 && sharedAccounts === sourcePositions.size && sharedAccounts === accounts.size;
-    if (!exact && !similar && !(samePostings && interval)) return [];
-    const score = (exact ? 12 : similarity * 7) + Math.min(sharedAccounts, 4) * 2 + (sameAmount ? 2 : 0) + interval;
-    return [{ id: candidate.id, date: candidate.date, description: candidate.description, state: "posted", postings: candidate.postings, score }];
-  }).sort((left, right) => right.score - left.score || dateOrder(left, right)).slice(0, 24);
 }
 
 function OccurrenceReview({ occurrence, detail, token, account, accounts, checked, eligible, onToggle }: {
@@ -108,6 +76,7 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
   const [series, setSeries] = useState<Series | null>(null);
   const [history, setHistory] = useState<Occurrence[]>(request.transaction ? [request.transaction] : []);
   const [suggestions, setSuggestions] = useState<Occurrence[]>([]);
+  const [visibleSuggestions, setVisibleSuggestions] = useState(24);
   const [chosen, setChosen] = useState<number[]>(request.transaction ? [request.transaction.id] : []);
   const [cadence, setCadence] = useState<RecurrenceCadence | "">("");
   const [date, setDate] = useState<string | null>(null);
@@ -156,10 +125,10 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
       if (existingTagId != null) params.set("tagId", String(existingTagId));
       if (seed) {
         try {
-          const { candidates } = await api<{ candidates: Candidate[] }>(
+          const { candidates } = await api<{ candidates: Occurrence[] }>(
             `/transaction-recurrences/candidates?${params}`, options, token);
           if (controller.signal.aborted) return;
-          setSuggestions(similarOccurrences(seed, candidates));
+          setSuggestions(candidates);
         } catch (error) { if (!controller.signal.aborted) setSuggestionsError(errorText(error)); }
       }
     }
@@ -168,7 +137,9 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
     return () => controller.abort();
   }, [request, existingTagId, sourceTagId, asOf, token]);
 
-  const rows = [...history, ...suggestions.filter((entry) => !history.some((existing) => existing.id === entry.id))];
+  const historyIds = new Set(history.map(({ id }) => id));
+  const otherSuggestions = suggestions.filter(({ id }) => !historyIds.has(id));
+  const rows = [...history, ...otherSuggestions.slice(0, visibleSuggestions)];
   const eligible = rows.filter((entry) => eligibleOccurrence(entry, asOf));
   const confirmed = eligible.filter((entry) => chosen.includes(entry.id)).sort(dateOrder);
   const allSelected = eligible.length > 0 && confirmed.length === eligible.length;
@@ -244,6 +215,8 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
         token={token} account={account} accounts={accounts}
         checked={chosen.includes(entry.id)} eligible={eligibleOccurrence(entry, asOf)} onToggle={() => setChosen((current) =>
           current.includes(entry.id) ? current.filter((id) => id !== entry.id) : [...current, entry.id])} />} />
+    {otherSuggestions.length > visibleSuggestions && <button type="button" className="secondary"
+      onClick={() => setVisibleSuggestions((current) => current + 24)}>Show more matches</button>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="recurrence-actions">
       {series && <button type="button" className="secondary" disabled={busy} onClick={() => void changeActive()}>

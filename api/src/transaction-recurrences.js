@@ -1,6 +1,7 @@
 import { addDays, recurrenceCadences, recurrenceDate, recurrenceDates, validRecurrenceDate } from "../../shared/recurrence-calendar.mjs";
 import { getTransaction, listTransactionsPage } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
+import { rankRecurrenceCandidates, recurrenceMerchantSearchTerm } from "./recurrence-matching.js";
 import { getTransactionTag, recurrenceScheduleSql, recurrenceTagKey, tagIdentifier } from "./transaction-tags.js";
 
 function recurrenceError(message, status = 400, code = "INVALID_RECURRENCE") {
@@ -90,26 +91,37 @@ export async function recurrenceCandidates(pool, personId, asOf, seedId, rawTagI
   const date = requireDate(asOf, "Today");
   const seed = tagIdentifier(seedId, "Source transaction ID");
   const tagId = rawTagId == null ? null : (await requireSeries(pool, personId, tagIdentifier(rawTagId))).tagId;
+  const source = await getTransaction(pool, personId, seed);
+  const searchTerm = recurrenceMerchantSearchTerm(source.description);
   const [rows] = await pool.query(
-    `SELECT recent.transaction_id, recent.TransactionDate, recent.description, recent.valuation_currency_id,
-            line.account_id, line.amount_units, line.value_units, account.account_currency_id
-       FROM (
-         SELECT t.transaction_id, t.TransactionDate, t.description, t.valuation_currency_id
+    `WITH eligible AS (
+         SELECT t.transaction_id, t.TransactionDate, t.description
            FROM transactions t
           WHERE t.owner_person_id = ? AND t.TransactionState = 'posted'
-            AND t.TransactionDate BETWEEN DATE_SUB(?, INTERVAL 5 YEAR) AND ? AND t.transaction_id <> ?
+            AND t.TransactionDate <= ? AND t.transaction_id <> ?
             AND NOT EXISTS (
               SELECT 1 FROM transactions_tags_join assignment
                 JOIN tags tag ON tag.tag_id = assignment.tag_id AND tag.owner_person_id = t.owner_person_id
                WHERE assignment.tagged_transaction_id = t.transaction_id
                  AND tag.tag_key = ? AND ${recurrenceScheduleSql}
                  AND (? IS NULL OR assignment.tag_id <> ?))
-          ORDER BY t.TransactionDate DESC, t.transaction_id DESC LIMIT 2500
-       ) recent
-       JOIN line_items line ON line.transaction_id = recent.transaction_id
-       JOIN accounts account ON account.account_id = line.account_id
-      ORDER BY recent.TransactionDate DESC, recent.transaction_id DESC, line.line_item_id`,
-    [personId, date, date, seed, recurrenceTagKey, tagId, tagId],
+       ), recent AS (
+         SELECT transaction_id FROM eligible
+          WHERE TransactionDate >= DATE_SUB(?, INTERVAL 5 YEAR)
+          ORDER BY TransactionDate DESC, transaction_id DESC LIMIT 2500
+       ), selected AS (
+         SELECT transaction_id FROM recent
+         UNION DISTINCT
+         SELECT transaction_id FROM eligible WHERE ? <> '' AND LOCATE(?, LOWER(description)) > 0
+       )
+       SELECT t.transaction_id, t.TransactionDate, t.description, t.valuation_currency_id,
+              line.account_id, line.amount_units, line.value_units, account.account_currency_id
+         FROM selected
+         JOIN transactions t ON t.transaction_id = selected.transaction_id
+         JOIN line_items line ON line.transaction_id = t.transaction_id
+         JOIN accounts account ON account.account_id = line.account_id
+        ORDER BY t.TransactionDate DESC, t.transaction_id DESC, line.line_item_id`,
+    [personId, date, seed, recurrenceTagKey, tagId, tagId, date, searchTerm, searchTerm],
   );
   const candidates = new Map();
   for (const row of rows) {
@@ -125,7 +137,7 @@ export async function recurrenceCandidates(pool, personId, asOf, seedId, rawTagI
         : String(row.value_units),
     });
   }
-  return [...candidates.values()];
+  return rankRecurrenceCandidates(source, [...candidates.values()]);
 }
 
 export async function saveRecurrence({ pool, personId, tagId: rawTagId, sourceTagId: rawSourceTagId, label, cadence, anchorDate,
