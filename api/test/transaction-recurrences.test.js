@@ -171,3 +171,17 @@ test("forecast keeps overdue rent visible until the series includes the posted p
   const paidLate = await forecastRecurrences(forecastFixture(rent, "2026-12-06"), 7, "2026-12-06", 30);
   assert.deepEqual(paidLate.projected.map(({ date, overdue }) => [date, overdue]), [["2027-01-01", false]]);
 });
+
+test("forecast recovers a missed cycle skipped by older setup when the saved date follows the same schedule", async () => {
+  const rent = { ...recurrenceTag, tag_value: "Rent", recurrence_cadence: "monthly", recurrence_anchor_date: "2026-12-28" };
+  const pending = await forecastRecurrences(forecastFixture(rent, "2026-10-28"), 7, "2026-12-02", 30);
+  assert.deepEqual(pending.projected.map(({ date, overdue }) => [date, overdue]), [
+    ["2026-11-28", true], ["2026-12-28", false],
+  ]);
+  const paid = await forecastRecurrences(forecastFixture(rent, "2026-11-28"), 7, "2026-12-02", 30);
+  assert.deepEqual(paid.projected.map(({ date, overdue }) => [date, overdue]), [["2026-12-28", false]]);
+
+  const changedSchedule = { ...rent, recurrence_anchor_date: "2026-12-15" };
+  const forecast = await forecastRecurrences(forecastFixture(changedSchedule, "2026-10-28"), 7, "2026-12-02", 30);
+  assert.deepEqual(forecast.projected.map(({ date, overdue }) => [date, overdue]), [["2026-12-15", false]]);
+});

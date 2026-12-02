@@ -1,4 +1,4 @@
-import { addDays, recurrenceCadences, recurrenceDates, validRecurrenceDate } from "../../shared/recurrence-calendar.mjs";
+import { addDays, recurrenceCadences, recurrenceDate, recurrenceDates, validRecurrenceDate } from "../../shared/recurrence-calendar.mjs";
 import { getTransaction, listTransactionsPage } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
 import { getTransactionTag, recurrenceScheduleSql, recurrenceTagKey, tagIdentifier } from "./transaction-tags.js";
@@ -246,8 +246,14 @@ export async function forecastRecurrences(pool, personId, start, range) {
   const projected = await Promise.all(series.map(async (rule) => {
     const history = historyByTag.get(rule.tagId) ?? [];
     const template = history.find((occurrence) => occurrence.id === rule.templateTransactionId) ?? history[0];
-    const dates = rule.active && template
-      ? recurrenceDates(rule.anchorDate, rule.cadence, addDays(history[0].date, 1), through) : [];
+    if (!rule.active || !template) return [];
+    const lastConfirmed = history[0].date;
+    const nextFromHistory = recurrenceDate(lastConfirmed, rule.cadence, 1);
+    // Older setup could advance the saved date by whole cycles past the first expected payment.
+    const savedDateIsLaterCycle = nextFromHistory < rule.anchorDate
+      && recurrenceDates(nextFromHistory, rule.cadence, rule.anchorDate, rule.anchorDate).length > 0;
+    const anchor = savedDateIsLaterCycle ? nextFromHistory : rule.anchorDate;
+    const dates = recurrenceDates(anchor, rule.cadence, addDays(lastConfirmed, 1), through);
     if (dates.length === 0) return [];
     try {
       const { description, lineItems, state } = await getTransaction(pool, personId, template.id);
