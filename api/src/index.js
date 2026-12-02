@@ -522,7 +522,12 @@ app.get("/api/transactions", requireAuth, async (req, res, next) => {
     const text = z.string().trim().min(1).max(255).optional().parse(req.query.text);
     if (!text) return res.json({ transactions: await listTransactions(pool, req.auth.personId, req.query.limit) });
     const cursor = z.string().max(2000).optional().parse(req.query.cursor);
-    const { transactions, nextCursor } = await searchTransactionsPage(pool, req.auth.personId, { text, cursor });
+    const personId = req.auth.personId;
+    const grouped = req.query.view === "group";
+    const { transactions, nextCursor } = await searchTransactionsPage(pool, personId, {
+      text, cursor, limit: grouped ? 10 : undefined,
+    });
+    if (grouped) return res.json({ nextCursor, transactions: await readClientTransactionGroup(personId, transactions) });
     res.json({ nextCursor, transactions: transactions.map(({ id, date, description, state, lineItems }) => ({
       id, date, description, state, lineItemCount: lineItems.length,
     })) });
@@ -544,6 +549,17 @@ async function readClientTransaction(personId, transactionId) {
   return { ...transaction, invoiceLinks, tagAssignments };
 }
 
+async function readClientTransactionGroup(personId, summaries) {
+  const transactions = await Promise.all(summaries.map(async ({ id }) => {
+    try { return await readClientTransaction(personId, id); }
+    catch (error) {
+      if (error?.code === "TRANSACTION_NOT_FOUND") return null;
+      throw error;
+    }
+  }));
+  return transactions.filter(Boolean);
+}
+
 app.get("/api/transaction-tags/:tagId/transactions", requireAuth, async (req, res, next) => {
   try {
     const personId = req.auth.personId;
@@ -551,14 +567,8 @@ app.get("/api/transaction-tags/:tagId/transactions", requireAuth, async (req, re
     const beforeTransactionId = req.query.cursor == null ? null : tagIdentifier(req.query.cursor, "Transaction cursor");
     const tag = await getTransactionTag(pool, personId, tagId);
     const page = await listTransactionsPage(pool, personId, { tagId, beforeTransactionId, limit: 10 });
-    const transactions = await Promise.all(page.transactions.map(async ({ id }) => {
-      try { return await readClientTransaction(personId, id); }
-      catch (error) {
-        if (error?.code === "TRANSACTION_NOT_FOUND") return null;
-        throw error;
-      }
-    }));
-    res.json({ tag, transactions: transactions.filter(Boolean), nextCursor: page.nextCursor });
+    const transactions = await readClientTransactionGroup(personId, page.transactions);
+    res.json({ tag, transactions, nextCursor: page.nextCursor });
   } catch (error) { next(error); }
 });
 

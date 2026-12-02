@@ -14,6 +14,7 @@ import { TaggedTransactionGroup, tagName, TransactionTags, useTransactionTags } 
 import TransactionDetailView, { type DisplayLine } from "./TransactionDetailView";
 import { formatRegisterDate, GroupedLedgerTransaction, LedgerPostingRow, LedgerTransactionRow,
   movementEffectClass, signedAccountMovement } from "./LedgerTransactionRows";
+import TransactionGroupView from "./TransactionGroupView";
 import { LookAhead, RecurrenceSetup, type RecurrenceRequest } from "./RecurringTransactions";
 import type {
   Account, AccountLedgerEntry, ApiTokenCredential, BalanceAssertion, CreatedApiToken, Currency,
@@ -610,6 +611,14 @@ function decimalParts(value: string | null | undefined): DecimalParts | null {
   return { units: match[1] === "-" ? -magnitude : magnitude, scale: fraction.length };
 }
 
+function sameDecimalInput(left: string, right: string) {
+  if (left === right) return true;
+  const leftParts = decimalParts(left);
+  const rightParts = decimalParts(right);
+  return leftParts != null && rightParts != null
+    && formattedDecimal(leftParts.units, leftParts.scale) === formattedDecimal(rightParts.units, rightParts.scale);
+}
+
 function powerOfTen(exponent: number) {
   return 10n ** BigInt(exponent);
 }
@@ -948,6 +957,20 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const activeLines = isRegisterEdit && lines.at(-1)?.autoBalance
     && !lines.at(-1)?.accountId && !lines.at(-1)?.amount && !lines.at(-1)?.value && !lines.at(-1)?.memo
     ? lines.slice(0, -1) : lines;
+  const [savedDraft, setSavedDraft] = useState(() => ({ description, date, transactionAt,
+    valuationCurrencyId, lines: activeLines }));
+  const dirty = isRegisterEdit && (description !== savedDraft.description || date !== savedDraft.date
+    || transactionAt.trim() !== savedDraft.transactionAt.trim()
+    || valuationCurrencyId !== savedDraft.valuationCurrencyId || activeLines.length !== savedDraft.lines.length
+    || activeLines.some((line, index) => {
+      const saved = savedDraft.lines[index];
+      if (line.id !== saved.id || line.accountId !== saved.accountId || line.memo !== saved.memo
+        || !sameDecimalInput(line.amount, saved.amount) || !sameDecimalInput(line.value, saved.value)) return true;
+      if (line.rateSource !== "edited") return false;
+      const savedRate = line.rateDirection === saved.rateDirection
+        ? saved.rateDecimal : decimalRatio("1", saved.rateDecimal);
+      return !sameDecimalInput(line.rateDecimal, savedRate);
+    }));
   const valueTotal = sumDecimals(activeLines.map((line) => line.value));
   const firstIncompleteLine = activeLines.findIndex((line) => !accountMap.has(Number(line.accountId))
     || !decimalParts(line.amount) || !decimalParts(line.value));
@@ -1034,6 +1057,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           blankLine(initialAccountId == null ? "" : String(initialAccountId)),
         ]);
       }
+      if (isRegisterEdit) setSavedDraft({ description, date, transactionAt, valuationCurrencyId, lines: activeLines });
       setShowValuationDetails(false); await onSaved({ transactionId: saved.transactionId,
         lineItems: payloadLines.map((line) => ({ id: line.id, accountId: line.accountId })) });
     } catch (nextError) { setError(errorMessage(nextError)); }
@@ -1169,9 +1193,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}
           {onDelete && <button type="button" className="danger-button" disabled={busy} onClick={onDelete}>
             Delete transaction</button>}
-          <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
           <div className="register-inline-save">
             <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
+            <button type="button" className="secondary" onClick={onCancel}>{dirty ? "Cancel" : "Close"}</button>
             <button type="button" className="primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
               {busy ? "Saving…" : "Save changes"}</button>
           </div>
@@ -1975,16 +1999,16 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
   onLookAhead: () => void;
   recurrenceRevision: number;
 }) {
-  type SearchPage = { transactions: Pick<TransactionSummary, "id" | "date" | "description" | "lineItemCount" | "state">[];
-    nextCursor: string | null };
+  type SearchPage = { transactions: TransactionDetail[]; nextCursor: string | null };
   const [text, setText] = useState("");
-  const [search, setSearch] = useState<(SearchPage & { text: string }) | null>(null);
+  const [query, setQuery] = useState<{ text: string } | null>(null);
+  const [search, setSearch] = useState<SearchPage | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [catalog, setCatalog] = useState<LedgerTag[]>([]);
   const [tagsRevision, setTagsRevision] = useState(0);
   const [tagError, setTagError] = useState("");
-  const searchRequest = useRef(0);
+  const searchController = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     setTagError("");
@@ -1993,34 +2017,60 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
       .catch((error) => { if (!controller.signal.aborted) setTagError(errorMessage(error)); });
     return () => controller.abort();
   }, [token, tagsRevision, recurrenceRevision]);
-  async function findTransactions(query: string, cursor?: string) {
-    const request = ++searchRequest.current;
+  async function findTransactions(text: string, signal: AbortSignal, cursor?: string) {
     setSearchError("");
-    if (!cursor) onClearSelection();
-    if (!query) { setSearch(null); return; }
     setSearchBusy(true);
     try {
-      const params = new URLSearchParams({ text: query });
+      const params = new URLSearchParams({ text, view: "group" });
       if (cursor) params.set("cursor", cursor);
-      const result = await api<SearchPage>(`/transactions?${params}`, {}, token);
-      if (request !== searchRequest.current) return;
-      setSearch((current) => ({ ...result, text: query, transactions: cursor && current?.text === query
-        ? [...current.transactions, ...result.transactions] : result.transactions }));
-    } catch (error) { if (request === searchRequest.current) setSearchError(errorMessage(error)); }
-    finally { if (request === searchRequest.current) setSearchBusy(false); }
+      const result = await api<SearchPage>(`/transactions?${params}`, { signal }, token);
+      if (signal.aborted) return;
+      setSearch((current) => {
+        if (!cursor || !current) return result;
+        const displayedIds = new Set(current.transactions.map(({ id }) => id));
+        return { ...result, transactions: [...current.transactions,
+          ...result.transactions.filter(({ id }) => !displayedIds.has(id))] };
+      });
+    } catch (error) { if (!signal.aborted) setSearchError(errorMessage(error)); }
+    finally { if (!signal.aborted) setSearchBusy(false); }
   }
-  return <section className="ledger card"><div className="section-heading"><div><p className="eyebrow">Activity</p><h2>Ledger</h2></div>
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    searchController.current = controller;
+    setSearch(null);
+    void findTransactions(query.text, controller.signal);
+    return () => { controller.abort(); searchController.current = null; };
+  }, [query, token, transactions, recurrenceRevision]);
+
+  function submitSearch(text: string) {
+    searchController.current?.abort();
+    onClearSelection();
+    setSearch(null);
+    setSearchError("");
+    setSearchBusy(Boolean(text));
+    setQuery(text ? { text } : null);
+  }
+
+  function renderTransaction(transaction: TransactionDetail, grouped = false) {
+    return <LedgerTransactionDetail key={transaction.id} transaction={transaction} accounts={accounts} token={token}
+      group={grouped ? {} : undefined} paymentPicker={paymentPicker} onOpenInvoiceLinks={onOpenInvoiceLinks}
+      onOpenInRegister={onOpenInRegister} onDelete={onDelete} onBrowseTag={onBrowseTag} matchedTagId={null}
+      onRecurrence={onRecurrence} onTagsChanged={() => setTagsRevision((revision) => revision + 1)} />;
+  }
+  return <section className="ledger card"><div className="section-heading"><div><p className="eyebrow">Ledger</p><h2>Transactions</h2></div>
     <div className="invoice-actions">
       <button type="button" className="secondary" onClick={onLookAhead}>Look ahead</button>
       <button className="secondary" onClick={onVerify}>Verify ledger</button>
     </div></div>{verification && <p className="verification">{verification}</p>}
     <div className="ledger-search-controls">
-    <form className="invoice-inline-form" onSubmit={(event) => { event.preventDefault(); void findTransactions(text.trim()); }}>
-      <label>Search transactions<input type="search" value={text} maxLength={255} disabled={searchBusy}
+    <form className="invoice-inline-form" onSubmit={(event) => { event.preventDefault(); submitSearch(text.trim()); }}>
+      <label>Search all transactions<input type="search" value={text} maxLength={255}
+        placeholder="Description or line-item memo"
         onChange={(event) => setText(event.target.value)} /></label>
-      <button type="submit" className="secondary" disabled={searchBusy}>Search</button>
-      {search && <button type="button" className="secondary" disabled={searchBusy}
-        onClick={() => { setText(""); void findTransactions(""); }}>Clear search</button>}
+      <button type="submit" className="secondary" disabled={!text.trim() && !query}>Search</button>
+      {query && <button type="button" className="secondary"
+        onClick={() => { setText(""); submitSearch(""); }}>Clear search</button>}
     </form>
     <label>Browse tag<select value="" onChange={(event) => {
       const tag = catalog.find((entry) => entry.id === Number(event.target.value));
@@ -2030,21 +2080,25 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
       {catalog.map((tag) => <option key={tag.id} value={tag.id}>{tagName(tag)}</option>)}
     </select></label></div>
     {tagError && <p className="error" role="alert">{tagError}</p>}
-    {searchError && <p className="error" role="alert">{searchError}</p>}
-    <div className="ledger-layout"><div className="transaction-list" aria-busy={searchBusy}>{(search?.transactions ?? transactions).map((transaction) => <button key={transaction.id}
-      className={`transaction-row ${selected?.id === transaction.id ? "selected" : ""}`} onClick={() => onSelect(transaction.id)}>
-      <span>{transaction.date}</span><strong>{transaction.description || "Untitled transaction"}</strong><small>{transaction.lineItemCount} lines · {transaction.state}</small>
-    </button>)}
-      {search?.transactions.length === 0 && <p className="empty-state">No matching transactions.</p>}
+    {query ? <>
+      <TransactionGroupView transactions={search?.transactions ?? []} transactionKey={(transaction) => transaction.id}
+        renderTransaction={(transaction) => renderTransaction(transaction, true)}
+        loadingMessage={searchBusy ? "Searching transactions…" : undefined}
+        emptyMessage="No matching transactions." error={searchError} />
       {search?.nextCursor && <button type="button" className="secondary" disabled={searchBusy}
-        onClick={() => void findTransactions(search.text, search.nextCursor ?? undefined)}>More results</button>}
-    </div>
-      {selected ? <LedgerTransactionDetail key={selected.id} transaction={selected} accounts={accounts} token={token}
-        paymentPicker={paymentPicker} onOpenInvoiceLinks={onOpenInvoiceLinks} onOpenInRegister={onOpenInRegister}
-        onDelete={onDelete} onBrowseTag={onBrowseTag} matchedTagId={null}
-        onRecurrence={onRecurrence} onTagsChanged={() => setTagsRevision((revision) => revision + 1)} />
+        onClick={() => {
+          if (searchController.current && search.nextCursor) {
+            void findTransactions(query.text, searchController.current.signal, search.nextCursor);
+          }
+        }}>More results</button>}
+    </> : <div className="ledger-layout">
+      <div className="transaction-list">{transactions.map((transaction) => <button key={transaction.id}
+        className={`transaction-row ${selected?.id === transaction.id ? "selected" : ""}`} onClick={() => onSelect(transaction.id)}>
+        <span>{transaction.date}</span><strong>{transaction.description || "Untitled transaction"}</strong><small>{transaction.lineItemCount} lines · {transaction.state}</small>
+      </button>)}</div>
+      {selected ? renderTransaction(selected)
         : <div className="transaction-detail"><p className="empty-state">Select a transaction to see its complete balanced entry.</p></div>}
-    </div>
+    </div>}
   </section>;
 }
 
@@ -4344,7 +4398,7 @@ export default function App() {
         <button className={workspaceView === "statements" ? "active" : ""} aria-pressed={workspaceView === "statements"}
           onClick={() => selectWorkspaceView("statements")}>Import</button>
         <button className={workspaceView === "activity" ? "active" : ""} aria-pressed={workspaceView === "activity"}
-          onClick={() => selectWorkspaceView("activity")}>All activity</button>
+          onClick={() => selectWorkspaceView("activity")}>Transactions</button>
         <button className={workspaceView === "invoices" ? "active" : ""} aria-pressed={workspaceView === "invoices"}
           onClick={() => pendingInvoicePayment ? finishPaymentBrowse() : selectWorkspaceView("invoices")}>Invoices</button>
         <button className={workspaceView === "misfits" ? "active" : ""} aria-pressed={workspaceView === "misfits"}
