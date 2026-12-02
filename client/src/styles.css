@@ -172,6 +172,10 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .transaction-group .register-table-wrap { margin: 0; }
 .transaction-group .transaction-group-table { min-width: 34rem; }
 .register-table.transaction-group-table th { padding: .65rem .7rem; }
+.register-table.transaction-group-table .group-date-sort { padding: 0; }
+.register-table.transaction-group-table .transaction-group-divider td { padding: .35rem .7rem; border-bottom: 0; }
+.transaction-group-divider td > div { display: flex; align-items: center; gap: .55rem; color: #315d3b; font-weight: 750; }
+.transaction-group-divider td > div::before, .transaction-group-divider td > div::after { content: ""; flex: 1; border-top: 2px solid #69876c; }
 .transaction-group-description-heading { display: flex; align-items: center; gap: .65rem; }
 .transaction-group-description-heading .link-button { padding: 0; }
 .register-table.transaction-group-table th:last-child { text-align: left; }

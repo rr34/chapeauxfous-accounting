@@ -4,7 +4,7 @@ import { addDays, recurrenceCadences, recurrenceDate, suggestRecurrenceCadence,
 import { api } from "./api";
 import { descriptionFamily } from "./description-family";
 import { debitIncreasesAccount, unitsToDecimal } from "./money";
-import { GroupedLedgerTransaction } from "./LedgerTransactionRows";
+import { formatRegisterDate, GroupedLedgerTransaction } from "./LedgerTransactionRows";
 import type { DisplayTransaction } from "./TransactionDetailView";
 import TransactionGroupView from "./TransactionGroupView";
 import type { Account, LedgerTag, TransactionDetail } from "./types";
@@ -258,9 +258,10 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
 export function LookAhead({ token, accounts, initialAccountId, onManage, revision }: {
   token: string; accounts: Account[]; initialAccountId: number | null; revision: number; onManage: (tagId: number) => void;
 }) {
-  const [from] = useState(localDate);
+  const [asOf] = useState(localDate);
   const [accountId, setAccountId] = useState(initialAccountId);
   const [days, setDays] = useState(30);
+  const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
   const [forecast, setForecast] = useState<Forecast | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -268,12 +269,12 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError("");
-    void api<Forecast>(`/transaction-recurrences?from=${from}&days=${days}`, { signal: controller.signal }, token)
+    void api<Forecast>(`/transaction-recurrences?from=${asOf}&days=${days}`, { signal: controller.signal }, token)
       .then((result) => { if (!controller.signal.aborted) setForecast(result); })
       .catch((error) => { if (!controller.signal.aborted) { setForecast(null); setError(errorText(error)); } })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [days, from, token, revision]);
+  }, [days, asOf, token, revision]);
 
   const rows = useMemo(() => {
     let balance = BigInt(account?.balanceUnits ?? 0);
@@ -286,6 +287,9 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       return [{ ...entry, movement: movement.toString(), balance: balance.toString() }];
     });
   }, [account, forecast]);
+  const displayedRows = sortDirection === "asc" ? rows : [...rows].reverse();
+  const pastCount = rows.filter((entry) => entry.date < asOf).length;
+  const todayIndex = sortDirection === "asc" ? pastCount : rows.length - pastCount;
 
   return <div className="look-ahead">
     <div className="recurrence-form-fields">
@@ -298,8 +302,10 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       </select></label>
       {account && <p>Current ledger balance <strong>{unitsToDecimal(account.balanceUnits, account.scale)} {account.currencyCode}</strong></p>}
     </div>
-    <TransactionGroupView transactions={loading ? [] : rows} transactionKey={(entry) => `${entry.tagId}:${entry.date}`}
+    <TransactionGroupView transactions={loading ? [] : displayedRows} transactionKey={(entry) => `${entry.tagId}:${entry.date}`}
       showAccountAmount={Boolean(account)}
+      dateSort={{ direction: sortDirection, onToggle: () => setSortDirection((direction) => direction === "asc" ? "desc" : "asc") }}
+      divider={{ index: todayIndex, label: `Today · ${formatRegisterDate(asOf)}` }}
       loadingMessage={loading ? "Loading projections…" : undefined} error={error}
       emptyMessage="No projected transactions in this view."
       renderTransaction={(entry) => <GroupedLedgerTransaction transaction={{ ...entry.transaction, date: entry.date }} projected

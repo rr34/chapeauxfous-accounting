@@ -1,7 +1,7 @@
 import { Fragment, type Key, type ReactNode } from "react";
 
 export default function TransactionGroupView<Transaction>({ transactions, transactionKey, renderTransaction,
-  loadingMessage, emptyMessage, error, showAccountAmount = false, descriptionHeaderControl }: {
+  loadingMessage, emptyMessage, error, showAccountAmount = false, descriptionHeaderControl, dateSort, divider }: {
   transactions: readonly Transaction[];
   transactionKey: (transaction: Transaction) => Key;
   renderTransaction: (transaction: Transaction) => ReactNode;
@@ -10,19 +10,35 @@ export default function TransactionGroupView<Transaction>({ transactions, transa
   error?: string;
   showAccountAmount?: boolean;
   descriptionHeaderControl?: ReactNode;
+  dateSort?: { direction: "asc" | "desc"; onToggle: () => void };
+  divider?: { index: number; label: string };
 }) {
+  const dividerRow = divider && <tr className="transaction-group-divider">
+    <td colSpan={showAccountAmount ? 5 : 4}><div>{divider.label}</div></td>
+  </tr>;
   return <div className="transaction-group">
     {transactions.length > 0 && <div className="register-table-wrap">
       <table className="register-table transaction-group-table" aria-label="Transactions">
-        <thead><tr><th scope="col">Date</th><th scope="col">
+        <thead><tr>{dateSort
+          ? <th scope="col" className="group-date-sort" aria-sort={dateSort.direction === "asc" ? "ascending" : "descending"}>
+            <button type="button" className="register-sort-button" onClick={dateSort.onToggle}
+              title={dateSort.direction === "asc" ? "Show latest dates first" : "Show earliest dates first"}>
+              <span>Date</span><span aria-hidden="true" className="register-sort-indicator active">
+                {dateSort.direction === "asc" ? "↑" : "↓"}
+              </span>
+            </button>
+          </th> : <th scope="col">Date</th>}<th scope="col">
           <div className="transaction-group-description-heading">{descriptionHeaderControl}Description</div>
         </th>
           {showAccountAmount && <th scope="col">This account</th>}
           <th scope="col" className="group-amount-heading">{showAccountAmount ? "Other accounts" : "Amount"}</th>
           <th scope="col">Split account(s)</th>
         </tr></thead>
-        <tbody>{transactions.map((transaction) =>
-          <Fragment key={transactionKey(transaction)}>{renderTransaction(transaction)}</Fragment>)}</tbody>
+        <tbody>{transactions.map((transaction, index) => <Fragment key={transactionKey(transaction)}>
+          {divider?.index === index && dividerRow}{renderTransaction(transaction)}
+        </Fragment>)}
+          {divider?.index === transactions.length && dividerRow}
+        </tbody>
       </table>
     </div>}
     {loadingMessage && <p role="status">{loadingMessage}</p>}
