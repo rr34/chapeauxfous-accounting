@@ -167,6 +167,10 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .transaction-tag button { border: 0; background: transparent; color: #2f5739; padding: .2rem .45rem; overflow-wrap: anywhere; min-width: 0; text-align: left; }
 .transaction-tag button + button { flex-shrink: 0; border-left: 1px solid #d9e6d5; }
 .transaction-line-question small { display: block; overflow-wrap: anywhere; }
+.tagged-transactions { display: grid; gap: .75rem; }
+.tagged-transactions article { min-width: 0; border: 1px solid #e0e4dd; border-radius: 8px; overflow: hidden; }
+.tagged-transactions-actions { display: flex; justify-content: flex-end; }
+.tagged-transactions > button { justify-self: start; }
 .recurrence-form-fields { display: flex; flex-wrap: wrap; gap: .7rem 1rem; align-items: end; }
 .recurrence-form-fields > label { flex: 1 1 10rem; min-width: 0; }
 .recurrence-setup .recurrence-form-fields > label:nth-child(1),

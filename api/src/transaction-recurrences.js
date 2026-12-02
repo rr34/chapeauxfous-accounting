@@ -1,7 +1,7 @@
 import { addDays, recurrenceCadences, recurrenceDates, validRecurrenceDate } from "../../shared/recurrence-calendar.mjs";
-import { getTransaction } from "./accounting.js";
+import { getTransaction, listTransactionsPage } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
-import { recurrenceScheduleSql, recurrenceTagKey, tagIdentifier } from "./transaction-tags.js";
+import { getTransactionTag, recurrenceScheduleSql, recurrenceTagKey, tagIdentifier } from "./transaction-tags.js";
 
 function recurrenceError(message, status = 400, code = "INVALID_RECURRENCE") {
   return Object.assign(new Error(message), { status, code });
@@ -60,6 +60,32 @@ export async function getRecurrence(pool, personId, rawTagId) {
   return { series, occurrences: await readOccurrences(pool, personId, tagId) };
 }
 
+async function requireConvertibleTag(pool, personId, tagId, lock = false) {
+  const tag = await getTransactionTag(pool, personId, tagId, { lock });
+  if (tag.key !== "label") throw recurrenceError("Choose a regular tag to make recurring.", 409);
+  const [splitTags] = await pool.query("SELECT tag_id FROM lineitems_tags_join WHERE tag_id = ? LIMIT 1", [tagId]);
+  if (splitTags.length) {
+    throw recurrenceError("This tag is used on splits. Remove those assignments or use a new tag for the recurring series.", 409);
+  }
+  return tag;
+}
+
+export async function previewTagRecurrence(pool, personId, rawTagId) {
+  const tagId = tagIdentifier(rawTagId);
+  const tag = await requireConvertibleTag(pool, personId, tagId);
+  const { transactions, nextCursor } = await listTransactionsPage(pool, personId, { tagId, limit: 500 });
+  if (nextCursor) throw recurrenceError("A recurring series can have up to 500 past transactions. Use a tag with fewer assignments.", 409);
+  const [claimed] = await pool.query(
+    `SELECT series.tagged_transaction_id FROM transactions_tags_join current_tag
+       JOIN transactions_tags_join series ON series.tagged_transaction_id = current_tag.tagged_transaction_id
+       JOIN tags tag ON tag.tag_id = series.tag_id
+      WHERE current_tag.tag_id = ? AND tag.owner_person_id = ? AND tag.tag_key = ? AND ${recurrenceScheduleSql}`,
+    [tagId, personId, recurrenceTagKey],
+  );
+  const claimedIds = new Set(claimed.map((row) => Number(row.tagged_transaction_id)));
+  return { tag, transactions: transactions.map((entry) => ({ ...entry, alreadyRecurring: claimedIds.has(entry.id) })) };
+}
+
 export async function recurrenceCandidates(pool, personId, asOf, seedId, rawTagId) {
   const date = requireDate(asOf, "Today");
   const seed = tagIdentifier(seedId, "Source transaction ID");
@@ -102,9 +128,11 @@ export async function recurrenceCandidates(pool, personId, asOf, seedId, rawTagI
   return [...candidates.values()];
 }
 
-export async function saveRecurrence({ pool, personId, tagId: rawTagId, label, cadence, anchorDate,
-  asOf, templateTransactionId, transactionIds }) {
+export async function saveRecurrence({ pool, personId, tagId: rawTagId, sourceTagId: rawSourceTagId, label, cadence, anchorDate,
+  asOf, templateTransactionId, transactionIds, reviewedTagTransactionIds }) {
   const tagId = rawTagId == null ? null : tagIdentifier(rawTagId);
+  const sourceTagId = rawSourceTagId == null ? null : tagIdentifier(rawSourceTagId);
+  if (tagId != null && sourceTagId != null) throw recurrenceError("Choose one tag for this series.");
   const name = typeof label === "string" ? label.trim() : "";
   if (!name || [...name].length > 80) throw recurrenceError("Enter a series name of 1 to 80 characters.");
   if (typeof cadence !== "string" || !Object.hasOwn(recurrenceCadences, cadence)) {
@@ -117,6 +145,13 @@ export async function saveRecurrence({ pool, personId, tagId: rawTagId, label, c
     throw recurrenceError("Choose between 1 and 500 past transactions.");
   }
   const ids = [...new Set(transactionIds.map((id) => tagIdentifier(id, "Transaction ID")))].sort((a, b) => a - b);
+  let reviewed;
+  if (sourceTagId != null) {
+    if (!Array.isArray(reviewedTagTransactionIds) || reviewedTagTransactionIds.length > 500) {
+      throw recurrenceError("Review the existing tag assignments before confirming.");
+    }
+    reviewed = new Set(reviewedTagTransactionIds.map((id) => tagIdentifier(id, "Transaction ID")));
+  }
   const template = tagIdentifier(templateTransactionId, "Template transaction ID");
   if (!ids.includes(template)) throw recurrenceError("Choose a template from the selected transactions.");
   const placeholders = ids.map(() => "?").join(", ");
@@ -134,6 +169,15 @@ export async function saveRecurrence({ pool, personId, tagId: rawTagId, label, c
     if (tagId == null && transactions.some((row) => row.TransactionDate >= anchor)) {
       throw recurrenceError("The first expected date must follow the selected transactions.");
     }
+    if (sourceTagId != null) {
+      await requireConvertibleTag(connection, personId, sourceTagId, true);
+      const [assignments] = await connection.query(
+        "SELECT tagged_transaction_id FROM transactions_tags_join WHERE tag_id = ?", [sourceTagId],
+      );
+      if (assignments.length !== reviewed.size || assignments.some((row) => !reviewed.has(Number(row.tagged_transaction_id)))) {
+        throw recurrenceError("The tag assignments changed. Reopen recurrence setup to review them.", 409);
+      }
+    }
     const [claimed] = await connection.query(
       `SELECT assignment.tagged_transaction_id FROM transactions_tags_join assignment
          JOIN tags tag ON tag.tag_id = assignment.tag_id
@@ -143,13 +187,15 @@ export async function saveRecurrence({ pool, personId, tagId: rawTagId, label, c
     );
     if (claimed.length) throw recurrenceError("A selected transaction already belongs to another recurrence series.", 409);
     try {
-      let id = tagId;
+      let id = tagId ?? sourceTagId;
       if (id != null) {
+        const configureSeries = sourceTagId == null ? "" : ", tag_key = ?, recurrence_active = 1";
+        const typeParams = sourceTagId == null ? [] : [recurrenceTagKey];
         await connection.query(
           `UPDATE tags
-              SET tag_value = ?, recurrence_cadence = ?, recurrence_anchor_date = ?, recurrence_template_transaction_id = ?
+              SET tag_value = ?, recurrence_cadence = ?, recurrence_anchor_date = ?, recurrence_template_transaction_id = ?${configureSeries}
             WHERE tag_id = ? AND owner_person_id = ?`,
-          [name, cadence, anchor, template, id, personId],
+          [name, cadence, anchor, template, ...typeParams, id, personId],
         );
         await connection.query(
           `DELETE FROM transactions_tags_join WHERE tag_id = ? AND tagged_transaction_id NOT IN (${placeholders})`,

@@ -31,6 +31,16 @@ export async function listTransactionTagCatalog(pool, personId) {
   return rows.map(mapTag);
 }
 
+export async function getTransactionTag(pool, personId, tagId, { lock = false } = {}) {
+  const [rows] = await pool.query(
+    `SELECT tag.tag_id, tag.tag_key, tag.tag_value FROM tags tag
+      WHERE tag.tag_id = ? AND tag.owner_person_id = ? AND ${editableTag} AND ${recurrenceSeriesTag}${lock ? " FOR UPDATE" : ""}`,
+    [tagId, personId],
+  );
+  if (!rows.length) throw tagError("Tag not found.", 404, "TAG_NOT_FOUND");
+  return mapTag(rows[0]);
+}
+
 export async function readTransactionTags(pool, personId, transactionId) {
   const [rows] = await pool.query(
     `SELECT tag.tag_id, tag.tag_key, tag.tag_value, NULL AS line_item_id
@@ -78,7 +88,7 @@ export async function changeTransactionTag({ pool, personId, transactionId, line
       const [tags] = await connection.query(
         `SELECT tag.tag_id FROM tags tag
           WHERE tag.tag_id = ? AND tag.owner_person_id = ? AND ${editableTag}
-            AND tag.tag_key <> '${recurrenceTagKey}'`,
+            AND tag.tag_key <> '${recurrenceTagKey}' FOR UPDATE`,
         [existingTagId, personId],
       );
       if (!tags.length) throw tagError("Tag not found.", 404, "TAG_NOT_FOUND");

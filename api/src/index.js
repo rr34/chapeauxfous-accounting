@@ -11,8 +11,8 @@ import { invoicePdfFilename, renderInvoicePdf } from "./invoice-pdf.js";
 import { invoicePaymentInput } from "./invoice-payments.js";
 import { readLedgerInvoiceLinks } from "./invoice-ledger.js";
 import { searchTransactionsPage } from "./transaction-search.js";
-import { changeTransactionTag, listTransactionTagCatalog, readTransactionTags, tagIdentifier } from "./transaction-tags.js";
-import { forecastRecurrences, getRecurrence, recurrenceCandidates, saveRecurrence, setRecurrenceActive } from "./transaction-recurrences.js";
+import { changeTransactionTag, getTransactionTag, listTransactionTagCatalog, readTransactionTags, tagIdentifier } from "./transaction-tags.js";
+import { forecastRecurrences, getRecurrence, previewTagRecurrence, recurrenceCandidates, saveRecurrence, setRecurrenceActive } from "./transaction-recurrences.js";
 import { replacePostingAccount } from "./posting-account-replacement.js";
 import { appendInvoiceReceipts, invoiceReceiptMaximumBytes, invoiceReceiptMediaTypes, listInvoiceReceipts,
   loadInvoiceReceipts, uploadInvoiceReceipt } from "./invoice-receipts.js";
@@ -535,6 +535,33 @@ app.get("/api/transaction-tags", requireAuth, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+async function readClientTransaction(personId, transactionId) {
+  const transaction = await getTransaction(pool, personId, transactionId);
+  const [invoiceLinks, tagAssignments] = await Promise.all([
+    readLedgerInvoiceLinks(pool, personId, transaction.id),
+    readTransactionTags(pool, personId, transaction.id),
+  ]);
+  return { ...transaction, invoiceLinks, tagAssignments };
+}
+
+app.get("/api/transaction-tags/:tagId/transactions", requireAuth, async (req, res, next) => {
+  try {
+    const personId = req.auth.personId;
+    const tagId = tagIdentifier(req.params.tagId);
+    const beforeTransactionId = req.query.cursor == null ? null : tagIdentifier(req.query.cursor, "Transaction cursor");
+    const tag = await getTransactionTag(pool, personId, tagId);
+    const page = await listTransactionsPage(pool, personId, { tagId, beforeTransactionId, limit: 10 });
+    const transactions = await Promise.all(page.transactions.map(async ({ id }) => {
+      try { return await readClientTransaction(personId, id); }
+      catch (error) {
+        if (error?.code === "TRANSACTION_NOT_FOUND") return null;
+        throw error;
+      }
+    }));
+    res.json({ tag, transactions: transactions.filter(Boolean), nextCursor: page.nextCursor });
+  } catch (error) { next(error); }
+});
+
 app.get("/api/transaction-recurrences", requireAuth, async (req, res, next) => {
   try { res.json(await forecastRecurrences(pool, req.auth.personId, req.query.from, req.query.days)); }
   catch (error) { next(error); }
@@ -542,6 +569,11 @@ app.get("/api/transaction-recurrences", requireAuth, async (req, res, next) => {
 
 app.get("/api/transaction-recurrences/candidates", requireAuth, async (req, res, next) => {
   try { res.json({ candidates: await recurrenceCandidates(pool, req.auth.personId, req.query.asOf, req.query.seedId, req.query.tagId) }); }
+  catch (error) { next(error); }
+});
+
+app.get("/api/transaction-recurrences/from-tag/:tagId", requireAuth, async (req, res, next) => {
+  try { res.json(await previewTagRecurrence(pool, req.auth.personId, req.params.tagId)); }
   catch (error) { next(error); }
 });
 
@@ -567,13 +599,7 @@ app.patch("/api/transaction-recurrences/:tagId", requireAuth, async (req, res, n
 
 app.get("/api/transactions/:transactionId", requireAuth, async (req, res, next) => {
   try {
-    const owner = req.auth.personId;
-    const transaction = await getTransaction(pool, owner, Number(req.params.transactionId));
-    const [invoiceLinks, tagAssignments] = await Promise.all([
-      readLedgerInvoiceLinks(pool, owner, transaction.id),
-      readTransactionTags(pool, owner, transaction.id),
-    ]);
-    res.json({ transaction: { ...transaction, invoiceLinks, tagAssignments } });
+    res.json({ transaction: await readClientTransaction(req.auth.personId, Number(req.params.transactionId)) });
   } catch (error) { next(error); }
 });
 

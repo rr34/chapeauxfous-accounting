@@ -5,10 +5,11 @@ import { api } from "./api";
 import { descriptionFamily } from "./description-family";
 import { debitIncreasesAccount, unitsToDecimal } from "./money";
 import TransactionDetailView, { type DisplayTransaction } from "./TransactionDetailView";
-import type { Account, TransactionDetail } from "./types";
+import type { Account, LedgerTag, TransactionDetail } from "./types";
 
-export type RecurrenceRequest = { transaction: TransactionDetail; label: string } | { tagId: number; transaction?: TransactionDetail };
-type Occurrence = Pick<TransactionDetail, "id" | "date" | "description" | "state">;
+export type RecurrenceRequest = { transaction: TransactionDetail; label: string }
+  | { tagId: number; transaction?: TransactionDetail } | { sourceTag: LedgerTag; transaction?: TransactionDetail };
+type Occurrence = Pick<TransactionDetail, "id" | "date" | "description" | "state"> & { alreadyRecurring?: boolean };
 type Posting = Pick<TransactionDetail["lineItems"][number], "accountId" | "amountUnits" | "valueUnits">;
 type Candidate = Omit<Occurrence, "state"> & { valuationCurrencyId: number; postings: Posting[] };
 type Series = { tagId: number; label: string; anchorDate: string; cadence: RecurrenceCadence;
@@ -19,6 +20,9 @@ type Forecast = { series: Series[]; through: string; projected: Array<{
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const dateOrder = (left: Occurrence, right: Occurrence) => right.date.localeCompare(left.date) || right.id - left.id;
+
+const eligibleOccurrence = (entry: Occurrence, asOf: string) =>
+  entry.state === "posted" && entry.date <= asOf && !entry.alreadyRecurring;
 
 function localDate() {
   const now = new Date();
@@ -55,8 +59,8 @@ function similarOccurrences(source: TransactionDetail, candidates: Candidate[]):
   }).sort((left, right) => right.score - left.score || dateOrder(left, right)).slice(0, 24);
 }
 
-function OccurrenceReview({ occurrence, detail, token, checked, onToggle }: {
-  occurrence: Occurrence; detail?: TransactionDetail; token: string; checked: boolean; onToggle: () => void;
+function OccurrenceReview({ occurrence, detail, token, checked, eligible, onToggle }: {
+  occurrence: Occurrence; detail?: TransactionDetail; token: string; checked: boolean; eligible: boolean; onToggle: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [loaded, setLoaded] = useState<TransactionDetail | null>(null);
@@ -73,8 +77,10 @@ function OccurrenceReview({ occurrence, detail, token, checked, onToggle }: {
   }, [expanded, occurrence.id, token, transaction]);
   return <div className="recurrence-candidate">
     <div className="recurrence-candidate-heading"><label>
-      <input type="checkbox" checked={checked} disabled={occurrence.state !== "posted"} onChange={onToggle} />
-      <span><strong>{occurrence.description || "Untitled transaction"}</strong><small>{occurrence.date}</small></span>
+      <input type="checkbox" checked={checked} disabled={!eligible} onChange={onToggle} />
+      <span><strong>{occurrence.description || "Untitled transaction"}</strong>
+        <small>{occurrence.date}{!eligible && ` · ${occurrence.alreadyRecurring ? "In another series"
+          : occurrence.state === "posted" ? "Future dated" : occurrence.state}`}</small></span>
     </label><button type="button" className="link-button" aria-expanded={expanded}
       onClick={() => setExpanded((current) => !current)}>{expanded ? "Hide transaction" : "View transaction"}</button></div>
     {expanded && (transaction ? <TransactionDetailView transaction={transaction} />
@@ -83,11 +89,11 @@ function OccurrenceReview({ occurrence, detail, token, checked, onToggle }: {
 }
 
 export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
-  request: RecurrenceRequest; token: string; onSaved: (tagId: number) => void; onCancel: () => void;
+  request: RecurrenceRequest; token: string; onSaved: (tagId: number, label: string) => void; onCancel: () => void;
 }) {
   const [asOf] = useState(localDate);
   const [source, setSource] = useState<TransactionDetail | null>(request.transaction ?? null);
-  const [label, setLabel] = useState("label" in request ? request.label : "");
+  const [label, setLabel] = useState("label" in request ? request.label : "sourceTag" in request ? request.sourceTag.value : "");
   const [series, setSeries] = useState<Series | null>(null);
   const [history, setHistory] = useState<Occurrence[]>(request.transaction ? [request.transaction] : []);
   const [suggestions, setSuggestions] = useState<Occurrence[]>([]);
@@ -100,17 +106,29 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const existingTagId = "tagId" in request ? request.tagId : null;
+  const sourceTagId = "sourceTag" in request ? request.sourceTag.id : null;
 
   useEffect(() => {
     const controller = new AbortController();
     const options = { signal: controller.signal };
     async function load() {
       let seed = request.transaction ?? null;
+      if (sourceTagId != null) {
+        const { tag, transactions } = await api<{ tag: LedgerTag; transactions: Occurrence[] }>(
+          `/transaction-recurrences/from-tag/${sourceTagId}`, options, token);
+        if (controller.signal.aborted) return;
+        const eligible = transactions.filter((entry) => eligibleOccurrence(entry, asOf));
+        setLabel(tag.value); setHistory(transactions); setChosen(eligible.map((entry) => entry.id));
+        if (!seed && eligible[0]) {
+          seed = (await api<{ transaction: TransactionDetail }>(`/transactions/${eligible[0].id}`, options, token)).transaction;
+          if (!controller.signal.aborted) setSource(seed);
+        }
+      }
       if ("tagId" in request) {
         const result = await api<{ series: Series; occurrences: Occurrence[] }>(
           `/transaction-recurrences/${request.tagId}`, options, token);
         if (controller.signal.aborted) return;
-        const confirmed = result.occurrences.filter((entry) => entry.state === "posted" && entry.date <= asOf);
+        const confirmed = result.occurrences.filter((entry) => eligibleOccurrence(entry, asOf));
         const template = confirmed.find((entry) => entry.id === result.series.templateTransactionId) ?? confirmed[0];
         if (request.transaction && !confirmed.some((entry) => entry.id === request.transaction?.id)) {
           confirmed.unshift(request.transaction);
@@ -137,10 +155,10 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
     void load().catch((error) => { if (!controller.signal.aborted) setError(errorText(error)); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [request, existingTagId, asOf, token]);
+  }, [request, existingTagId, sourceTagId, asOf, token]);
 
   const rows = [...history, ...suggestions.filter((entry) => !history.some((existing) => existing.id === entry.id))];
-  const confirmed = rows.filter((entry) => chosen.includes(entry.id)).sort(dateOrder);
+  const confirmed = rows.filter((entry) => chosen.includes(entry.id) && eligibleOccurrence(entry, asOf)).sort(dateOrder);
   const suggestedCadence = suggestRecurrenceCadence(confirmed.map((entry) => entry.date));
   const frequency = cadence || suggestedCadence || "";
   const last = confirmed[0];
@@ -158,9 +176,10 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
         : `/transaction-recurrences/${existingTagId}`, {
         method: existingTagId == null ? "POST" : "PUT",
         body: JSON.stringify({ label, cadence: frequency, anchorDate: expectedDate, asOf,
-          templateTransactionId: templateId, transactionIds: confirmed.map((entry) => entry.id) }),
+          templateTransactionId: templateId, transactionIds: confirmed.map((entry) => entry.id),
+          sourceTagId, reviewedTagTransactionIds: sourceTagId == null ? undefined : history.map((entry) => entry.id) }),
       }, token);
-      onSaved(result.tagId);
+      onSaved(result.tagId, label.trim());
     } catch (error) { setError(errorText(error)); }
     finally { setBusy(false); }
   }
@@ -172,7 +191,7 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
       await api(`/transaction-recurrences/${series.tagId}`, {
         method: "PATCH", body: JSON.stringify({ active: !series.active }),
       }, token);
-      onSaved(series.tagId);
+      onSaved(series.tagId, series.label);
     } catch (error) { setError(errorText(error)); }
     finally { setBusy(false); }
   }
@@ -198,12 +217,13 @@ export function RecurrenceSetup({ request, token, onSaved, onCancel }: {
     <div className="recurrence-history-heading"><h3>Past occurrences</h3>
       {!frequency && previewFrequency && <small>Possible frequency from matches: {recurrenceCadences[previewFrequency]}</small>}</div>
     {loading && <p role="status">Looking for similar transactions…</p>}
+    {sourceTagId != null && history.length > 0 && <p>Only checked transactions will keep this tag and join the recurring series.</p>}
     {suggestionsError && <p className="error" role="alert">Couldn’t load matches. {suggestionsError}</p>}
     {!loading && !suggestions.length && rows.length <= 1 && <p className="muted">{series && rows.length === 0
       ? "Open a posted transaction and add it to this series to restore its template."
       : "You can set a schedule using a single past transaction."}</p>}
     {rows.map((entry) => <OccurrenceReview key={entry.id} occurrence={entry} detail={source?.id === entry.id ? source : undefined}
-      token={token} checked={chosen.includes(entry.id)} onToggle={() => setChosen((current) =>
+      token={token} checked={chosen.includes(entry.id)} eligible={eligibleOccurrence(entry, asOf)} onToggle={() => setChosen((current) =>
         current.includes(entry.id) ? current.filter((id) => id !== entry.id) : [...current, entry.id])} />)}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="recurrence-actions">

@@ -25,7 +25,7 @@ test("cadence suggestion uses the dates of the selected occurrences", () => {
   assert.equal(suggestRecurrenceCadence(["2026-05-05", "2026-05-22"]), null);
 });
 
-function saveFixture(transactions, matchingSeries = []) {
+function saveFixture(transactions, matchingSeries = [], ordinaryTag = null) {
   const calls = [];
   const connection = {
     async beginTransaction() { calls.push("begin"); },
@@ -34,6 +34,13 @@ function saveFixture(transactions, matchingSeries = []) {
     release() { calls.push("release"); },
     async query(sql, params) {
       calls.push({ sql, params });
+      if (ordinaryTag && sql.includes("SELECT tag.tag_id, tag.tag_key")) {
+        return [[{ tag_id: 15, tag_key: "label", tag_value: "Internet" }]];
+      }
+      if (ordinaryTag && sql.includes("FROM lineitems_tags_join")) return [ordinaryTag.lines ?? []];
+      if (ordinaryTag && sql.startsWith("SELECT tagged_transaction_id FROM transactions_tags_join")) {
+        return [ordinaryTag.ids.map((tagged_transaction_id) => ({ tagged_transaction_id }))];
+      }
       if (sql.includes("SELECT tag.tag_id, tag.tag_value")) return [[recurrenceTag]];
       if (sql.includes("FROM transactions_tags_join")) return [matchingSeries];
       if (sql.includes("FROM transactions")) return [transactions];
@@ -76,6 +83,32 @@ test("editing and stopping a series update its owned tag", async () => {
   await setRecurrenceActive(pool, 7, 20, false);
   assert.match(calls.at(-3).sql, /UPDATE tags SET recurrence_active = \?/);
   assert.deepEqual(calls.at(-3).params, [false, 20, 7]);
+});
+
+test("making a saved tag recurring preserves its ID and applies the reviewed membership", async () => {
+  const { pool, calls } = saveFixture(pastTransactions, [], { ids: [1, 3] });
+  const result = await saveRecurrence({ ...savedSeries, pool, sourceTagId: 15, reviewedTagTransactionIds: [1, 3] });
+  assert.deepEqual(result, { tagId: 15 });
+  const lookup = calls.find((call) => call.sql?.includes("SELECT tag.tag_id, tag.tag_key"));
+  assert.deepEqual(lookup.params, [15, 7]);
+  assert.match(lookup.sql, /FOR UPDATE/);
+  const update = calls.find((call) => call.sql?.startsWith("UPDATE tags"));
+  assert.match(update.sql, /tag_key = \?, recurrence_active = 1/);
+  assert.deepEqual(update.params, ["Internet", "quarterly", "2026-12-15", 2, "accounting.recurrence", 15, 7]);
+  assert.deepEqual(calls.find((call) => call.sql?.startsWith("DELETE FROM transactions_tags_join")).params, [15, 1, 2]);
+  assert.ok(!calls.some((call) => call.sql?.startsWith("INSERT INTO tags")));
+});
+
+test("a saved tag can only be converted after its assignments have been safely reviewed", async () => {
+  const input = { ...savedSeries, sourceTagId: 15, reviewedTagTransactionIds: [1, 3] };
+  const changed = saveFixture(pastTransactions, [], { ids: [1, 4] });
+  await assert.rejects(saveRecurrence({ ...input, pool: changed.pool }), /assignments changed/);
+  const split = saveFixture(pastTransactions, [], { ids: [1, 3], lines: [{ tag_id: 15 }] });
+  await assert.rejects(saveRecurrence({ ...input, pool: split.pool }), /used on splits/);
+  for (const { calls } of [changed, split]) {
+    assert.ok(!calls.some((call) => call.sql?.startsWith("UPDATE tags")));
+    assert.deepEqual(calls.slice(-2), ["rollback", "release"]);
+  }
 });
 
 test("a transaction must be owned, posted, and available for the series", async () => {
