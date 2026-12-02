@@ -41,7 +41,7 @@ function mergeFixture() {
   const queryCalls = [];
   const responses = [
     [selected], [[]], [originalLines], [[]], [[]],
-    [{ insertId: 1 }], [{ affectedRows: 0 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
+    [{ insertId: 1 }], [{ affectedRows: 0 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
     [{ affectedRows: 2 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
     [[{ transaction_id: "81", owner_person_id: "7", valuation_currency_id: "1", TransactionState: "posted" }]],
     [mergedLines], [[]],
@@ -105,6 +105,9 @@ test("merges exact opposite suspense imports into the user-selected transaction"
   assert.equal(fixture.responses.length, 0);
   assert.equal(fixture.readResponses.length, 0);
   assert.ok(fixture.writes.some((sql) => sql.includes("UPDATE accounting_transaction_import_items")));
+  const copyTags = fixture.queryCalls.find((call) => call.sql.startsWith("INSERT INTO transactions_tags_join"));
+  assert.deepEqual(copyTags?.params, [81, 82, 7]);
+  assert.match(copyTags.sql, /ON DUPLICATE KEY UPDATE/);
   assert.deepEqual(fixture.queryCalls.find((call) =>
     call.sql.startsWith("UPDATE line_items SET transaction_id = ?, memo = ?"))?.params,
   [81, "Imported checking memo\nCAPITAL ONE PAYMENT", 904]);

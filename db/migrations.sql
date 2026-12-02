@@ -7,6 +7,18 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0034: transaction-tags
+CREATE TABLE IF NOT EXISTS transactions_tags_join (
+  tagged_transaction_id BIGINT NOT NULL COMMENT 'Transaction that carries the tag.',
+  tag_id INT NOT NULL COMMENT 'Tag from the shared Accounting catalog.',
+  PRIMARY KEY (tag_id, tagged_transaction_id),
+  KEY transactions_tags_join_transaction (tagged_transaction_id),
+  FOREIGN KEY (tagged_transaction_id) REFERENCES transactions (transaction_id) ON DELETE CASCADE,
+  FOREIGN KEY (tag_id) REFERENCES tags (tag_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  COMMENT='Assignments of shared tags to whole transactions.';
+-- end migration 0034
+
 -- migration 0033: ledger-backed-invoice-lines
 -- Stop Accounting writers. The migration runner moves and verifies invoice lines
 -- before dropping the old table. Recovery after a drop requires a verified backup.

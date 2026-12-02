@@ -182,6 +182,14 @@ export async function mergeSuspenseTransferPair({
       "UPDATE accounting_transaction_import_items SET ledger_transaction_id = ? WHERE ledger_transaction_id = ?",
       [retainedId, absorbedId],
     );
+    await connection.query(
+      `INSERT INTO transactions_tags_join (tagged_transaction_id, tag_id)
+       SELECT ?, assignment.tag_id FROM transactions_tags_join assignment
+         JOIN tags tag ON tag.tag_id = assignment.tag_id
+        WHERE assignment.tagged_transaction_id = ? AND tag.owner_person_id = ?
+       ON DUPLICATE KEY UPDATE tagged_transaction_id = VALUES(tagged_transaction_id)`,
+      [retainedId, absorbedId, ownerId],
+    );
     const movedLineMemo = appendAbsorbedHeaderToMemo(absorbedOther.memo, absorbedSelected.description);
     await connection.query("UPDATE line_items SET transaction_id = ?, memo = ? WHERE line_item_id = ?",
       [retainedId, movedLineMemo, Number(absorbedOther.line_item_id)]);

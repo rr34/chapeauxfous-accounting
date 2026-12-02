@@ -212,6 +212,9 @@ export type LedgerInvoiceLink = { invoiceId: string; invoiceNumber: number; line
   { kind: "payment"; paymentId: string; amountMinor: number; currency: string }
 );
 
+export type LedgerTag = { id: number; key: string; value: string };
+export type TransactionTagAssignment = LedgerTag & { lineItemId: number | null };
+
 export type TransactionDetail = {
   id: number;
   date: string;
@@ -220,6 +223,7 @@ export type TransactionDetail = {
   state: string;
   valuationCurrencyId: number;
   invoiceLinks?: LedgerInvoiceLink[];
+  tagAssignments?: TransactionTagAssignment[];
   lineItems: Array<{
     id: number;
     amountUnits: string;

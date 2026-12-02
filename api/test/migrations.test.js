@@ -17,8 +17,12 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 33 }, (_, index) => index + 1));
-  const invoiceLinesMigration = migrations.at(-1);
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 34 }, (_, index) => index + 1));
+  const transactionTagsMigration = migrations.at(-1);
+  assert.match(transactionTagsMigration.sql, /CREATE TABLE IF NOT EXISTS transactions_tags_join/);
+  assert.match(transactionTagsMigration.sql, /FOREIGN KEY \(tagged_transaction_id\) REFERENCES transactions \(transaction_id\) ON DELETE CASCADE/);
+  assert.match(transactionTagsMigration.sql, /FOREIGN KEY \(tag_id\) REFERENCES tags \(tag_id\) ON DELETE CASCADE/);
+  const invoiceLinesMigration = migrations.find((migration) => migration.version === 33);
   const invoiceStatements = splitMariaDbStatements(invoiceLinesMigration.sql, invoiceLinesMigration.label);
   assert.match(invoiceStatements[0], /ledger_transaction_id BIGINT NULL/);
   assert.match(invoiceStatements[1], /invoice_receipt_ref VARCHAR\(512\) NULL/);

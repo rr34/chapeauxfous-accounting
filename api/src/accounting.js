@@ -543,20 +543,25 @@ export async function deleteAccount({ personId, accountId }, runInTransaction = 
   });
 }
 
+export async function findOrCreateTag(connection, personId, key, value) {
+  const [result] = await connection.query(
+    `INSERT INTO tags (owner_person_id, tag_key, tag_value)
+     VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE tag_id = LAST_INSERT_ID(tag_id)`,
+    [personId, key, value],
+  );
+  return Number(result.insertId);
+}
+
 export async function attachTags(connection, personId, lineItemId, tags) {
   for (const input of Array.isArray(tags) ? tags : []) {
     const key = String(input?.key ?? "").trim().toLowerCase();
     const value = String(input?.value ?? "").trim();
     if (!key || !value || key.length > 50) throw applicationError("Tags require a key and value; keys are limited to 50 characters.");
-    const [result] = await connection.query(
-      `INSERT INTO tags (owner_person_id, tag_key, tag_value)
-       VALUES (?, ?, ?)
-       ON DUPLICATE KEY UPDATE tag_id = LAST_INSERT_ID(tag_id)`,
-      [personId, key, value],
-    );
+    const tagId = await findOrCreateTag(connection, personId, key, value);
     await connection.query(
       "INSERT INTO lineitems_tags_join (tagged_line_item_id, tag_id) VALUES (?, ?)",
-      [lineItemId, Number(result.insertId)],
+      [lineItemId, tagId],
     );
   }
 }
@@ -909,7 +914,7 @@ export async function updateTransaction({ personId, transactionId, description, 
   });
 }
 
-export async function listTransactionsPage(pool, personId, { limit = 100, beforeTransactionId = null } = {}) {
+export async function listTransactionsPage(pool, personId, { limit = 100, beforeTransactionId = null, tagId = null } = {}) {
   const resolvedLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
   const cursor = beforeTransactionId == null ? null : Number(beforeTransactionId);
   if (cursor != null && (!Number.isInteger(cursor) || cursor <= 0)) {
@@ -919,9 +924,19 @@ export async function listTransactionsPage(pool, personId, { limit = 100, before
         t.TransactionDate < (SELECT TransactionDate FROM transactions WHERE transaction_id = ? AND owner_person_id = ?)
         OR (t.TransactionDate = (SELECT TransactionDate FROM transactions WHERE transaction_id = ? AND owner_person_id = ?)
             AND t.transaction_id < ?))`;
-  const params = cursor == null
-    ? [personId, resolvedLimit + 1]
-    : [personId, cursor, personId, cursor, personId, cursor, resolvedLimit + 1];
+  const tagSql = tagId == null ? "" : ` AND EXISTS (
+        SELECT 1 FROM tags tag
+         WHERE tag.tag_id = ? AND tag.owner_person_id = t.owner_person_id
+           AND tag.tag_key NOT LIKE 'accounting.question.%'
+           AND (EXISTS (SELECT 1 FROM transactions_tags_join assignment
+                         WHERE assignment.tag_id = tag.tag_id AND assignment.tagged_transaction_id = t.transaction_id)
+             OR EXISTS (SELECT 1 FROM line_items posting
+                         JOIN lineitems_tags_join assignment ON assignment.tagged_line_item_id = posting.line_item_id
+                        WHERE posting.transaction_id = t.transaction_id AND assignment.tag_id = tag.tag_id)))`;
+  const params = [personId];
+  if (tagId != null) params.push(tagId);
+  if (cursor != null) params.push(cursor, personId, cursor, personId, cursor);
+  params.push(resolvedLimit + 1);
   const [rows] = await pool.query(
     `SELECT t.transaction_id, t.TransactionDate, t.TransactionAtUtc, t.description, t.TransactionState,
             t.valuation_currency_id, c.CurrencyAbbreviation, c.scale,
@@ -929,7 +944,7 @@ export async function listTransactionsPage(pool, personId, { limit = 100, before
        FROM transactions t
        JOIN currencies c ON c.currency_id = t.valuation_currency_id
        LEFT JOIN line_items li ON li.transaction_id = t.transaction_id
-      WHERE t.owner_person_id = ?${cursorSql}
+      WHERE t.owner_person_id = ?${tagSql}${cursorSql}
       GROUP BY t.transaction_id, t.TransactionDate, t.TransactionAtUtc, t.description, t.TransactionState,
                t.valuation_currency_id, c.CurrencyAbbreviation, c.scale
       ORDER BY t.TransactionDate DESC, t.transaction_id DESC

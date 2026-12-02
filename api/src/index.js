@@ -11,6 +11,7 @@ import { invoicePdfFilename, renderInvoicePdf } from "./invoice-pdf.js";
 import { invoicePaymentInput } from "./invoice-payments.js";
 import { readLedgerInvoiceLinks } from "./invoice-ledger.js";
 import { searchTransactionsPage } from "./transaction-search.js";
+import { changeTransactionTag, listTransactionTagCatalog, readTransactionTags, tagIdentifier } from "./transaction-tags.js";
 import { replacePostingAccount } from "./posting-account-replacement.js";
 import { appendInvoiceReceipts, invoiceReceiptMaximumBytes, invoiceReceiptMediaTypes, listInvoiceReceipts,
   loadInvoiceReceipts, uploadInvoiceReceipt } from "./invoice-receipts.js";
@@ -18,7 +19,7 @@ import { getUser, loginUser, registerUser } from "./users.js";
 import { deleteBalanceAssertion, listBalanceAssertions, saveBalanceAssertion } from "./balance-assertions.js";
 import {
   createAccount, createTransaction, getTransaction, listAccountLedger, listAccounts,
-  listTransactions, recordAccountView, updateAccount, updateTransaction, verifyAllPostedTransactions,
+  listTransactions, listTransactionsPage, recordAccountView, updateAccount, updateTransaction, verifyAllPostedTransactions,
 } from "./accounting.js";
 import { createCurrency, listCurrencies, updateCurrency } from "./currencies.js";
 import { commitAccountDeletion, previewAccountDeletion } from "./account-delete.js";
@@ -512,6 +513,11 @@ app.post("/api/purchase-evidence-jobs/:purchaseEvidenceJobId/restart", requireAu
 
 app.get("/api/transactions", requireAuth, async (req, res, next) => {
   try {
+    if (req.query.tagId != null) {
+      const tagId = tagIdentifier(req.query.tagId);
+      const beforeTransactionId = req.query.cursor == null ? null : tagIdentifier(req.query.cursor, "Transaction cursor");
+      return res.json(await listTransactionsPage(pool, req.auth.personId, { tagId, beforeTransactionId }));
+    }
     const text = z.string().trim().min(1).max(255).optional().parse(req.query.text);
     if (!text) return res.json({ transactions: await listTransactions(pool, req.auth.personId, req.query.limit) });
     const cursor = z.string().max(2000).optional().parse(req.query.cursor);
@@ -522,12 +528,31 @@ app.get("/api/transactions", requireAuth, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+app.get("/api/transaction-tags", requireAuth, async (req, res, next) => {
+  try {
+    res.json({ tags: await listTransactionTagCatalog(pool, req.auth.personId) });
+  } catch (error) { next(error); }
+});
+
 app.get("/api/transactions/:transactionId", requireAuth, async (req, res, next) => {
   try {
     const owner = req.auth.personId;
     const transaction = await getTransaction(pool, owner, Number(req.params.transactionId));
-    const invoiceLinks = await readLedgerInvoiceLinks(pool, owner, transaction.id);
-    res.json({ transaction: { ...transaction, invoiceLinks } });
+    const [invoiceLinks, tagAssignments] = await Promise.all([
+      readLedgerInvoiceLinks(pool, owner, transaction.id),
+      readTransactionTags(pool, owner, transaction.id),
+    ]);
+    res.json({ transaction: { ...transaction, invoiceLinks, tagAssignments } });
+  } catch (error) { next(error); }
+});
+
+app.patch("/api/transactions/:transactionId/tags", requireAuth, async (req, res, next) => {
+  try {
+    const { action, lineItemId, tagId, label } = req.body ?? {};
+    const tagAssignments = await changeTransactionTag({
+      pool, personId: req.auth.personId, transactionId: req.params.transactionId, action, lineItemId, tagId, label,
+    });
+    res.json({ tagAssignments });
   } catch (error) { next(error); }
 });
 

@@ -10,9 +10,10 @@ import LedgerInvoicePaymentPicker, { isInvoiceDeposit } from "./LedgerInvoicePay
 import type { InvoicePaymentCredit, InvoicePaymentReturn, InvoicePaymentTarget } from "./InvoicePaymentForm";
 import AccountCombobox from "./AccountCombobox";
 import { accountFullNames } from "./account-names";
+import { tagName, TransactionTags, useTransactionTags } from "./TransactionTags";
 import type {
   Account, AccountLedgerEntry, ApiTokenCredential, BalanceAssertion, CreatedApiToken, Currency,
-  CanonicalImportRecord, CurrencyType, EvidenceFile, LedgerInvoiceLink, TransactionDetail, TransactionImportException,
+  CanonicalImportRecord, CurrencyType, EvidenceFile, LedgerInvoiceLink, LedgerTag, TransactionDetail, TransactionImportException,
   TransactionImportJob, TransactionImportReview, TransactionSummary, User,
 } from "./types";
 
@@ -769,7 +770,7 @@ function TransactionEditorModal({ eyebrow, title, onClose, children }: {
 function TransactionCard({ accounts, currencies, initialAccountId, initialTransaction = null,
   initialLineItemId = null, initialDateEditorOpen = false,
   knownBalanceAction = null, evidenceFiles = [],
-  layout = "standard", token, onSaved, onCancel, onDelete, onOpenInvoiceLinks }: {
+  layout = "standard", token, onSaved, onCancel, onDelete, onOpenInvoiceLinks, onBrowseTag }: {
   accounts: Account[]; currencies: Currency[]; initialAccountId: number | null;
   initialTransaction?: TransactionDetail | null; initialLineItemId?: number | null;
   initialDateEditorOpen?: boolean;
@@ -779,7 +780,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   onSaved: (saved: TransactionCardSave) => Promise<void>; onCancel?: () => void;
   onDelete?: () => void;
   onOpenInvoiceLinks?: (links: LedgerInvoiceLink[]) => void;
+  onBrowseTag?: (tag: LedgerTag) => void;
 }) {
+  const tagEditor = useTransactionTags(initialTransaction, token);
   const accountMap = useMemo(() => new Map(accounts.map((account) => [account.id, account])), [accounts]);
   const currencyMap = useMemo(() => new Map(currencies.map((currency) => [currency.id, currency])), [currencies]);
   const fullNames = useMemo(() => accountFullNames(accounts), [accounts]);
@@ -1081,6 +1084,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           {formatRegisterDate(date)} <span aria-hidden="true">✎</span></button></td>
         <td className="register-description"><textarea aria-label="Transaction description" value={description}
           onChange={(event) => setDescription(event.target.value)} rows={2} />
+          {onBrowseTag && <TransactionTags editor={tagEditor} token={token} onBrowse={onBrowseTag} />}
           {evidenceFiles.map((evidence) => <button type="button" className="register-evidence-link"
             key={evidence.id} onClick={() => void downloadEvidenceFile(evidence.downloadPath
               ?? `/api/evidence-files/${evidence.id}/content`, evidence.fileName, token)
@@ -1107,7 +1111,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         const links = paymentLinks.filter((link) => link.lineItemId === line.id);
         if (links.length) return <tr className="register-inline-line register-transaction-card-line" key={line.id}>
           <td><span className="register-line-marker" aria-hidden="true">↳</span></td>
-          <td>{line.memo}</td>
+          <td>{line.memo}
+            {onBrowseTag && line.id != null && <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
+              onBrowse={onBrowseTag} />}</td>
           <td className="amount">{isThisAccount ? line.amount : ""}</td>
           <td className="amount">{isThisAccount ? "" : line.amount}</td>
           <td title={fullNames.get(Number(line.accountId))}>{fullNames.get(Number(line.accountId))}
@@ -1119,7 +1125,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <td><span className="register-line-marker" aria-hidden="true">↳</span></td>
             <td><input aria-label={`Memo for line ${index + 1}`} value={line.memo}
               onChange={(event) => updateLine(index, { memo: event.target.value })}
-              placeholder={line.autoBalance ? "New line or balancing line" : isSelectedAccountLine ? "Memo for this account line" : "Memo"} /></td>
+              placeholder={line.autoBalance ? "New line or balancing line" : isSelectedAccountLine ? "Memo for this account line" : "Memo"} />
+              {onBrowseTag && line.id != null && <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
+                onBrowse={onBrowseTag} />}</td>
             <td>{isThisAccount && registerMovementInput(line, index)}</td>
             <td>{!isThisAccount && registerMovementInput(line, index)}</td>
             <td><div className="split-account-field">
@@ -1953,13 +1961,15 @@ function InvoiceLinksButton({ links, onOpen }: {
 }
 
 function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, onOpenInRegister, onVerify, onDelete, verification,
-  token, paymentPicker, onOpenInvoiceLinks }: {
+  token, paymentPicker, onOpenInvoiceLinks, activeTag, onBrowseTag }: {
   accounts: Account[];
   transactions: TransactionSummary[]; selected: TransactionDetail | null; onSelect: (id: number) => void; onClearSelection: () => void;
   onOpenInRegister: (transaction: TransactionDetail) => void; onVerify: () => void;
   onDelete: (id: number) => void; verification: string;
   token: string; paymentPicker: OpenPaymentPicker | null;
   onOpenInvoiceLinks: (links: LedgerInvoiceLink[]) => void;
+  activeTag: LedgerTag | null;
+  onBrowseTag: (tag: LedgerTag | null) => void;
 }) {
   type SearchPage = { transactions: Pick<TransactionSummary, "id" | "date" | "description" | "lineItemCount" | "state">[];
     nextCursor: string | null };
@@ -1967,33 +1977,66 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
   const [search, setSearch] = useState<(SearchPage & { text: string }) | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState("");
-  const invoiceLinks = selected?.invoiceLinks ?? [];
-  const invoicePosting = invoiceLinks.find((link) => link.kind === "posting");
+  const [catalog, setCatalog] = useState<LedgerTag[]>([]);
+  const [tagsRevision, setTagsRevision] = useState(0);
+  const [tagError, setTagError] = useState("");
+  const activeTagId = activeTag?.id;
+  const searchRequest = useRef(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setTagError("");
+    void api<{ tags: LedgerTag[] }>("/transaction-tags", { signal: controller.signal }, token)
+      .then((result) => setCatalog(result.tags))
+      .catch((error) => { if (!controller.signal.aborted) setTagError(errorMessage(error)); });
+    return () => controller.abort();
+  }, [token, tagsRevision]);
+  useEffect(() => {
+    if (activeTagId == null) return;
+    const controller = new AbortController();
+    const request = ++searchRequest.current;
+    setSearchBusy(true);
+    setSearchError("");
+    void api<SearchPage>(`/transactions?tagId=${activeTagId}`, { signal: controller.signal }, token)
+      .then((result) => { if (!controller.signal.aborted && request === searchRequest.current) setSearch({ ...result, text: "" }); })
+      .catch((error) => { if (!controller.signal.aborted && request === searchRequest.current) setSearchError(errorMessage(error)); })
+      .finally(() => { if (!controller.signal.aborted && request === searchRequest.current) setSearchBusy(false); });
+    return () => controller.abort();
+  }, [activeTagId, token, tagsRevision]);
   async function findTransactions(query: string, cursor?: string) {
+    const request = ++searchRequest.current;
     setSearchError("");
     if (!cursor) onClearSelection();
-    if (!query) { setSearch(null); return; }
+    if (!query && activeTagId == null) { setSearch(null); return; }
     setSearchBusy(true);
     try {
-      const params = new URLSearchParams({ text: query });
+      const params = new URLSearchParams(activeTagId == null ? { text: query } : { tagId: String(activeTagId) });
       if (cursor) params.set("cursor", cursor);
       const result = await api<SearchPage>(`/transactions?${params}`, {}, token);
+      if (request !== searchRequest.current) return;
       setSearch((current) => ({ ...result, text: query, transactions: cursor && current?.text === query
         ? [...current.transactions, ...result.transactions] : result.transactions }));
-    } catch (error) { setSearchError(errorMessage(error)); }
-    finally { setSearchBusy(false); }
+    } catch (error) { if (request === searchRequest.current) setSearchError(errorMessage(error)); }
+    finally { if (request === searchRequest.current) setSearchBusy(false); }
   }
   return <section className="ledger card"><div className="section-heading"><div><p className="eyebrow">Activity</p><h2>Ledger</h2></div>
     <button className="secondary" onClick={onVerify}>Verify ledger</button></div>{verification && <p className="verification">{verification}</p>}
-    <form className="invoice-inline-form" onSubmit={(event) => { event.preventDefault(); void findTransactions(text.trim()); }}>
+    <div className="ledger-search-controls">
+    {!activeTag && <form className="invoice-inline-form" onSubmit={(event) => { event.preventDefault(); void findTransactions(text.trim()); }}>
       <label>Search transactions<input type="search" value={text} maxLength={255} disabled={searchBusy}
         onChange={(event) => setText(event.target.value)} /></label>
       <button type="submit" className="secondary" disabled={searchBusy}>Search</button>
       {search && <button type="button" className="secondary" disabled={searchBusy}
         onClick={() => { setText(""); void findTransactions(""); }}>Clear search</button>}
-    </form>
+    </form>}
+    <label>Filter by tag<select value={activeTag?.id ?? ""} onChange={(event) =>
+      onBrowseTag(catalog.find((tag) => tag.id === Number(event.target.value)) ?? null)}>
+      <option value="">All transactions</option>
+      {activeTag && !catalog.some((tag) => tag.id === activeTag.id) && <option value={activeTag.id}>{tagName(activeTag)}</option>}
+      {catalog.map((tag) => <option key={tag.id} value={tag.id}>{tagName(tag)}</option>)}
+    </select></label></div>
+    {tagError && <p className="error" role="alert">{tagError}</p>}
     {searchError && <p className="error" role="alert">{searchError}</p>}
-    <div className="ledger-layout"><div className="transaction-list">{(search?.transactions ?? transactions).map((transaction) => <button key={transaction.id}
+    <div className="ledger-layout"><div className="transaction-list" aria-busy={searchBusy}>{(search?.transactions ?? (activeTag ? [] : transactions)).map((transaction) => <button key={transaction.id}
       className={`transaction-row ${selected?.id === transaction.id ? "selected" : ""}`} onClick={() => onSelect(transaction.id)}>
       <span>{transaction.date}</span><strong>{transaction.description || "Untitled transaction"}</strong><small>{transaction.lineItemCount} lines · {transaction.state}</small>
     </button>)}
@@ -2001,13 +2044,33 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
       {search?.nextCursor && <button type="button" className="secondary" disabled={searchBusy}
         onClick={() => void findTransactions(search.text, search.nextCursor ?? undefined)}>More results</button>}
     </div>
-      <div className="transaction-detail">{selected ? <><div className="detail-title"><div><h3>{selected.description || "Untitled transaction"}</h3><p>{selected.date} · {selected.state}</p>
+      {selected ? <TransactionDetailView key={selected.id} transaction={selected} accounts={accounts} token={token}
+        paymentPicker={paymentPicker} onOpenInvoiceLinks={onOpenInvoiceLinks} onOpenInRegister={onOpenInRegister}
+        onDelete={onDelete} onBrowseTag={onBrowseTag} matchedTagId={activeTagId ?? null}
+        onTagsChanged={() => setTagsRevision((revision) => revision + 1)} />
+        : <div className="transaction-detail"><p className="empty-state">Select a transaction to see its complete balanced entry.</p></div>}
+    </div>
+  </section>;
+}
+
+function TransactionDetailView({ transaction: selected, accounts, token, paymentPicker, onOpenInvoiceLinks,
+  onOpenInRegister, onDelete, onBrowseTag, matchedTagId, onTagsChanged }: {
+  transaction: TransactionDetail; accounts: Account[]; token: string; paymentPicker: OpenPaymentPicker | null;
+  onOpenInvoiceLinks: (links: LedgerInvoiceLink[]) => void;
+  onOpenInRegister: (transaction: TransactionDetail) => void; onDelete: (id: number) => void;
+  onBrowseTag: (tag: LedgerTag) => void; matchedTagId: number | null; onTagsChanged: () => void;
+}) {
+  const tagEditor = useTransactionTags(selected, token, onTagsChanged);
+  const invoiceLinks = selected.invoiceLinks ?? [];
+  const invoicePosting = invoiceLinks.find((link) => link.kind === "posting");
+  return <div className="transaction-detail"><div className="detail-title"><div><h3>{selected.description || "Untitled transaction"}</h3><p>{selected.date} · {selected.state}</p>
         {selected.transactionAt && <p>Source time (UTC): {selected.transactionAt}</p>}</div>
       <div className="detail-actions"><span>#{selected.id}</span>
         {invoicePosting ? <InvoiceLinksButton links={[invoicePosting]} onOpen={onOpenInvoiceLinks} />
           : <button type="button" className="secondary" onClick={() => onOpenInRegister(selected)}>Open in register</button>}
         {!invoiceLinks.length && <button type="button" className="danger-link"
           onClick={() => onDelete(selected.id)}>Delete transaction</button>}</div></div>
+      <TransactionTags editor={tagEditor} token={token} onBrowse={onBrowseTag} matchedTagId={matchedTagId} />
       {selected.mergedTransactions && selected.mergedTransactions.length > 0 && <details className="transaction-merge-provenance">
         <summary>Merged transfer source{selected.mergedTransactions.length === 1 ? "" : "s"}</summary>
         {selected.mergedTransactions.map((merged) => <p key={merged.absorbedTransactionId}>
@@ -2018,13 +2081,18 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
       </details>}
       {selected.lineItems.map((line) => <div className="detail-line" key={line.id}><div><strong>{line.accountName}</strong><small>{line.memo}</small>
         <InvoiceLinksButton links={invoiceLinks.filter((link) => link.lineItemId === line.id)} onOpen={onOpenInvoiceLinks} />
-        {line.tags.length > 0 && <div className="tag-list">{line.tags.map((tag) => <span key={`${tag.key}:${tag.value}`}>{tag.key}:{tag.value}</span>)}</div>}</div>
+        <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
+          onBrowse={onBrowseTag} matchedTagId={matchedTagId} />
+        {line.tags.some((tag) => tag.key.startsWith("accounting.question.")) &&
+          <details className="transaction-line-question"><summary>Accounting question</summary>
+            {line.tags.filter((tag) => tag.key.startsWith("accounting.question.")).map((tag) =>
+              <small key={`${tag.key}:${tag.value}`}>{tag.key.replace("accounting.question.", "")}: {tag.value}</small>)}
+          </details>}</div>
         <div><b>{unitsToDecimal(line.amountUnits, line.scale)} {line.currencyCode}</b>
           {paymentPicker && selected.state === "posted"
             && isInvoiceDeposit(paymentPicker.target, accounts.find((account) => account.id === line.accountId), line.amountUnits)
             && <LedgerInvoicePaymentPicker {...paymentPicker} lineItemId={line.id} token={token} />}
-        </div></div>)}</> : <p className="empty-state">Select a transaction to see its complete balanced entry.</p>}</div></div>
-  </section>;
+        </div></div>)}</div>;
 }
 
 type AccountRegisterRow =
@@ -2244,7 +2312,7 @@ type PostingAccountReview = {
 };
 
 function AccountRegister({ account, accounts, currencies, entries, assertions, loading, error, token,
-  openTransaction, onOpenTransactionHandled, onTransactionCreated, onChanged, paymentPicker, onOpenInvoiceLinks }: {
+  openTransaction, onOpenTransactionHandled, onTransactionCreated, onChanged, paymentPicker, onOpenInvoiceLinks, onBrowseTag }: {
   account: Account; accounts: Account[]; currencies: Currency[]; entries: AccountLedgerEntry[];
   assertions: BalanceAssertion[]; loading: boolean; error: string; token: string;
   openTransaction: { transactionId: number; lineItemId: number } | null;
@@ -2252,6 +2320,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   onTransactionCreated: () => Promise<void>; onChanged: () => Promise<void>;
   paymentPicker: OpenPaymentPicker | null;
   onOpenInvoiceLinks: (links: LedgerInvoiceLink[]) => void;
+  onBrowseTag: (tag: LedgerTag) => void;
 }) {
   const [view, setView] = useState<"basic" | "auto-split" | "journal">("basic");
   const [registerSort, setRegisterSort] = useState<RegisterSort>({ key: "date", direction: "desc" });
@@ -3429,6 +3498,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                 knownBalanceAction={knownBalanceAction} layout="register-edit" token={token}
                 onDelete={selectedTransaction.invoiceLinks?.length ? undefined : () => setDeletingTransactionId(entry.transactionId)}
                 onOpenInvoiceLinks={onOpenInvoiceLinks}
+                onBrowseTag={onBrowseTag}
                 onCancel={closeSelectedTransaction} onSaved={(saved) =>
                   finishTransactionCardSave(saved, rowSuspenseGroup, entry)} />
               {!newRowsAtTop && rowBalanceForm}
@@ -4009,6 +4079,8 @@ export default function App() {
   const [transactions, setTransactions] = useState<TransactionSummary[]>([]);
   const [importJobs, setImportJobs] = useState<TransactionImportJob[]>([]);
   const [selected, setSelected] = useState<TransactionDetail | null>(null);
+  const [ledgerTag, setLedgerTag] = useState<LedgerTag | null>(null);
+  const ledgerSelectionRequest = useRef(0);
   const [selectedAccountId, setSelectedAccountId] = useState<number | null>(null);
   const [recentAccountState, setRecentAccountState] = useState<{ personId: number | null; ids: number[] }>({
     personId: null, ids: [],
@@ -4117,6 +4189,12 @@ export default function App() {
     revealMainContent();
   }
 
+  function browseLedgerTag(tag: LedgerTag | null) {
+    if (ledgerTag?.id !== tag?.id || workspaceView !== "activity") clearLedgerSelection();
+    setLedgerTag(tag);
+    selectWorkspaceView("activity");
+  }
+
   function beginPaymentBrowse(target: InvoicePaymentTarget) {
     setPendingInvoicePayment(target);
     setPaymentReturn(null);
@@ -4221,7 +4299,7 @@ export default function App() {
   function logout() {
     localStorage.removeItem(tokenKey); setToken(null); setUser(null); setSelectedAccountId(null);
     setRecentAccountState({ personId: null, ids: [] });
-    setImportJobs([]); setTransactions([]); setSelected(null); setWorkspaceView("chart");
+    setImportJobs([]); setTransactions([]); setSelected(null); setLedgerTag(null); setWorkspaceView("chart");
     setShowAppMenu(false); setShowAgentAccess(false); setShowAccountData(false); setDeletionRequest(null);
     setOpenRegisterTransaction(null);
     setPendingInvoicePayment(null); setPaymentReturn(null); setInvoiceLinkChoices([]);
@@ -4238,10 +4316,13 @@ export default function App() {
   }
   async function selectTransaction(id: number) {
     if (!token) return;
+    const request = ++ledgerSelectionRequest.current;
     const { transaction } = await api<{ transaction: TransactionDetail }>(`/transactions/${id}`, {}, token);
-    const charge = transaction.invoiceLinks?.find((link) => link.kind === "posting");
-    if (charge && !pendingInvoicePayment) openLedgerInvoice(charge);
-    else setSelected(transaction);
+    if (request === ledgerSelectionRequest.current) setSelected(transaction);
+  }
+  function clearLedgerSelection() {
+    ledgerSelectionRequest.current += 1;
+    setSelected(null);
   }
   function openTransactionInRegister(transaction: TransactionDetail) {
     const linkedLineIds = new Set(transaction.invoiceLinks?.map((link) => link.lineItemId));
@@ -4326,12 +4407,14 @@ export default function App() {
               entries={accountLedgerEntries} assertions={assertions}
               loading={accountLedgerLoading} error={accountLedgerError} token={token} paymentPicker={paymentPicker}
               onOpenInvoiceLinks={openLedgerInvoiceLinks}
+              onBrowseTag={browseLedgerTag}
               openTransaction={openRegisterTransaction}
               onOpenTransactionHandled={() => setOpenRegisterTransaction(null)}
               onTransactionCreated={refreshAfterTransaction}
               onChanged={refreshAfterTransaction} />
-          : <Ledger accounts={accounts} transactions={transactions} selected={selected} onSelect={(id) => void selectTransaction(id)}
-              token={token} paymentPicker={paymentPicker} onClearSelection={() => setSelected(null)}
+          : <Ledger key={ledgerTag?.id ?? "all"} activeTag={ledgerTag} onBrowseTag={browseLedgerTag}
+              accounts={accounts} transactions={transactions} selected={selected} onSelect={(id) => void selectTransaction(id)}
+              token={token} paymentPicker={paymentPicker} onClearSelection={clearLedgerSelection}
               onOpenInvoiceLinks={openLedgerInvoiceLinks}
               onOpenInRegister={openTransactionInRegister}
               onDelete={(id) => setDeletionRequest({ scope: "selected", transactionIds: [id],
