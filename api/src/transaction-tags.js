@@ -2,6 +2,9 @@ import { findOrCreateTag } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
 
 const editableTag = "tag.tag_key NOT LIKE 'accounting.question.%'";
+export const recurrenceTagKey = "accounting.recurrence";
+export const recurrenceScheduleSql = "tag.recurrence_cadence IS NOT NULL AND tag.recurrence_anchor_date IS NOT NULL";
+const recurrenceSeriesTag = `(tag.tag_key <> '${recurrenceTagKey}' OR (${recurrenceScheduleSql}))`;
 
 function tagError(message, status = 400, code = "INVALID_TRANSACTION_TAG") {
   return Object.assign(new Error(message), { status, code });
@@ -22,7 +25,7 @@ function mapTag(row) {
 export async function listTransactionTagCatalog(pool, personId) {
   const [rows] = await pool.query(
     `SELECT tag.tag_id, tag.tag_key, tag.tag_value FROM tags tag
-      WHERE tag.owner_person_id = ? AND ${editableTag}
+      WHERE tag.owner_person_id = ? AND ${editableTag} AND ${recurrenceSeriesTag}
       ORDER BY tag.tag_value, tag.tag_key, tag.tag_id`, [personId],
   );
   return rows.map(mapTag);
@@ -33,13 +36,15 @@ export async function readTransactionTags(pool, personId, transactionId) {
     `SELECT tag.tag_id, tag.tag_key, tag.tag_value, NULL AS line_item_id
        FROM transactions_tags_join assignment JOIN tags tag ON tag.tag_id = assignment.tag_id
        JOIN transactions t ON t.transaction_id = assignment.tagged_transaction_id
-      WHERE t.transaction_id = ? AND t.owner_person_id = ? AND tag.owner_person_id = t.owner_person_id AND ${editableTag}
+      WHERE t.transaction_id = ? AND t.owner_person_id = ? AND tag.owner_person_id = t.owner_person_id
+        AND ${editableTag} AND ${recurrenceSeriesTag}
       UNION ALL
      SELECT tag.tag_id, tag.tag_key, tag.tag_value, line.line_item_id
        FROM lineitems_tags_join assignment JOIN tags tag ON tag.tag_id = assignment.tag_id
        JOIN line_items line ON line.line_item_id = assignment.tagged_line_item_id
        JOIN transactions t ON t.transaction_id = line.transaction_id
       WHERE t.transaction_id = ? AND t.owner_person_id = ? AND tag.owner_person_id = t.owner_person_id AND ${editableTag}
+        AND tag.tag_key <> '${recurrenceTagKey}'
       ORDER BY tag_value, tag_key, tag_id`, [transactionId, personId, transactionId, personId],
   );
   return rows.map((row) => ({ ...mapTag(row), lineItemId: row.line_item_id == null ? null : Number(row.line_item_id) }));
@@ -71,7 +76,9 @@ export async function changeTransactionTag({ pool, personId, transactionId, line
     }
     if (existingTagId != null) {
       const [tags] = await connection.query(
-        `SELECT tag.tag_id FROM tags tag WHERE tag.tag_id = ? AND tag.owner_person_id = ? AND ${editableTag}`,
+        `SELECT tag.tag_id FROM tags tag
+          WHERE tag.tag_id = ? AND tag.owner_person_id = ? AND ${editableTag}
+            AND tag.tag_key <> '${recurrenceTagKey}'`,
         [existingTagId, personId],
       );
       if (!tags.length) throw tagError("Tag not found.", 404, "TAG_NOT_FOUND");

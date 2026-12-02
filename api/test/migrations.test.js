@@ -17,8 +17,16 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 34 }, (_, index) => index + 1));
-  const transactionTagsMigration = migrations.at(-1);
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 35 }, (_, index) => index + 1));
+  const recurrenceMigration = migrations.at(-1);
+  assert.match(recurrenceMigration.sql, /^ALTER TABLE tags/m);
+  assert.doesNotMatch(recurrenceMigration.sql, /CREATE TABLE/);
+  for (const column of ["recurrence_cadence", "recurrence_anchor_date", "recurrence_template_transaction_id", "recurrence_active"]) {
+    assert.ok(recurrenceMigration.sql.includes(`ADD COLUMN IF NOT EXISTS ${column}`), column);
+  }
+  assert.match(recurrenceMigration.sql,
+    /\(recurrence_template_transaction_id\) REFERENCES transactions \(transaction_id\) ON DELETE SET NULL/);
+  const transactionTagsMigration = migrations.find((migration) => migration.version === 34);
   assert.match(transactionTagsMigration.sql, /CREATE TABLE IF NOT EXISTS transactions_tags_join/);
   assert.match(transactionTagsMigration.sql, /FOREIGN KEY \(tagged_transaction_id\) REFERENCES transactions \(transaction_id\) ON DELETE CASCADE/);
   assert.match(transactionTagsMigration.sql, /FOREIGN KEY \(tag_id\) REFERENCES tags \(tag_id\) ON DELETE CASCADE/);

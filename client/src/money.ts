@@ -1,9 +1,15 @@
+import type { Account } from "./types";
+
 const currencySymbol = "[$¢£¤¥֏؋৲৳৻૱௹฿៛₠-₿꠸﷼﹩＄￠￡￥￦]";
 const decimalWhole = String.raw`(?:\d+|\d{1,3}(?:,\d{3})+)`;
 const amountPattern = new RegExp(
   String.raw`^(?:([+-]?)${currencySymbol}\s*|${currencySymbol}\s*([+-]?)|([+-]?))(${decimalWhole})(?:\.(\d+))?$`,
   "u",
 );
+
+export function debitIncreasesAccount(type: Account["type"]) {
+  return type === "asset" || type === "expense";
+}
 
 export function normalizeDecimalInput(value: string): string {
   const match = value.trim().match(amountPattern);

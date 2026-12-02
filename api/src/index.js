@@ -12,6 +12,7 @@ import { invoicePaymentInput } from "./invoice-payments.js";
 import { readLedgerInvoiceLinks } from "./invoice-ledger.js";
 import { searchTransactionsPage } from "./transaction-search.js";
 import { changeTransactionTag, listTransactionTagCatalog, readTransactionTags, tagIdentifier } from "./transaction-tags.js";
+import { forecastRecurrences, getRecurrence, recurrenceCandidates, saveRecurrence, setRecurrenceActive } from "./transaction-recurrences.js";
 import { replacePostingAccount } from "./posting-account-replacement.js";
 import { appendInvoiceReceipts, invoiceReceiptMaximumBytes, invoiceReceiptMediaTypes, listInvoiceReceipts,
   loadInvoiceReceipts, uploadInvoiceReceipt } from "./invoice-receipts.js";
@@ -532,6 +533,36 @@ app.get("/api/transaction-tags", requireAuth, async (req, res, next) => {
   try {
     res.json({ tags: await listTransactionTagCatalog(pool, req.auth.personId) });
   } catch (error) { next(error); }
+});
+
+app.get("/api/transaction-recurrences", requireAuth, async (req, res, next) => {
+  try { res.json(await forecastRecurrences(pool, req.auth.personId, req.query.from, req.query.days)); }
+  catch (error) { next(error); }
+});
+
+app.get("/api/transaction-recurrences/candidates", requireAuth, async (req, res, next) => {
+  try { res.json({ candidates: await recurrenceCandidates(pool, req.auth.personId, req.query.asOf, req.query.seedId, req.query.tagId) }); }
+  catch (error) { next(error); }
+});
+
+app.get("/api/transaction-recurrences/:tagId", requireAuth, async (req, res, next) => {
+  try { res.json(await getRecurrence(pool, req.auth.personId, req.params.tagId)); }
+  catch (error) { next(error); }
+});
+
+app.post("/api/transaction-recurrences", requireAuth, async (req, res, next) => {
+  try { res.status(201).json(await saveRecurrence({ ...req.body, pool, personId: req.auth.personId, tagId: null })); }
+  catch (error) { next(error); }
+});
+
+app.put("/api/transaction-recurrences/:tagId", requireAuth, async (req, res, next) => {
+  try { res.json(await saveRecurrence({ ...req.body, pool, personId: req.auth.personId, tagId: req.params.tagId })); }
+  catch (error) { next(error); }
+});
+
+app.patch("/api/transaction-recurrences/:tagId", requireAuth, async (req, res, next) => {
+  try { res.json(await setRecurrenceActive(pool, req.auth.personId, req.params.tagId, req.body?.active)); }
+  catch (error) { next(error); }
 });
 
 app.get("/api/transactions/:transactionId", requireAuth, async (req, res, next) => {

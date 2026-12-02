@@ -7,6 +7,21 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0035: recurrence-tag-schedules
+ALTER TABLE tags
+  ADD COLUMN IF NOT EXISTS recurrence_cadence ENUM('weekly','monthly','quarterly','semiannual','annual') NULL DEFAULT NULL
+    COMMENT 'Interval between expected transactions for a recurrence tag.',
+  ADD COLUMN IF NOT EXISTS recurrence_anchor_date DATE NULL DEFAULT NULL
+    COMMENT 'First expected date used to calculate the recurrence calendar.',
+  ADD COLUMN IF NOT EXISTS recurrence_template_transaction_id BIGINT NULL DEFAULT NULL
+    COMMENT 'Confirmed transaction whose postings supply expected amounts and accounts.',
+  ADD COLUMN IF NOT EXISTS recurrence_active TINYINT(1) NOT NULL DEFAULT 0
+    COMMENT 'Whether the recurrence tag generates projected transactions.',
+  ADD CONSTRAINT tags_recurrence_template_transaction_fk FOREIGN KEY IF NOT EXISTS tags_recurrence_template_transaction_fk
+    (recurrence_template_transaction_id) REFERENCES transactions (transaction_id) ON DELETE SET NULL,
+  COMMENT='Owner-scoped reusable tags for ledger transactions and lines, including recurring transaction series.';
+-- end migration 0035
+
 -- migration 0034: transaction-tags
 CREATE TABLE IF NOT EXISTS transactions_tags_join (
   tagged_transaction_id BIGINT NOT NULL COMMENT 'Transaction that carries the tag.',

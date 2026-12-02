@@ -932,7 +932,8 @@ export async function listTransactionsPage(pool, personId, { limit = 100, before
                          WHERE assignment.tag_id = tag.tag_id AND assignment.tagged_transaction_id = t.transaction_id)
              OR EXISTS (SELECT 1 FROM line_items posting
                          JOIN lineitems_tags_join assignment ON assignment.tagged_line_item_id = posting.line_item_id
-                        WHERE posting.transaction_id = t.transaction_id AND assignment.tag_id = tag.tag_id)))`;
+                        WHERE posting.transaction_id = t.transaction_id AND assignment.tag_id = tag.tag_id
+                          AND tag.tag_key <> 'accounting.recurrence')))`;
   const params = [personId];
   if (tagId != null) params.push(tagId);
   if (cursor != null) params.push(cursor, personId, cursor, personId, cursor);
