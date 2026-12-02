@@ -140,7 +140,6 @@ export async function saveRecurrence({ pool, personId, tagId: rawTagId, sourceTa
   }
   const anchor = requireDate(anchorDate, "The first expected date");
   const today = requireDate(asOf, "Today");
-  if (tagId == null && anchor < today) throw recurrenceError("The first expected date must be today or later.");
   if (!Array.isArray(transactionIds) || transactionIds.length === 0 || transactionIds.length > 500) {
     throw recurrenceError("Choose between 1 and 500 past transactions.");
   }
@@ -233,10 +232,10 @@ export async function setRecurrenceActive(pool, personId, rawTagId, active) {
 }
 
 export async function forecastRecurrences(pool, personId, start, range) {
-  const from = requireDate(start, "Forecast start");
+  const asOf = requireDate(start, "Forecast date");
   const days = Number(range ?? 30);
   if (![30, 90, 365].includes(days)) throw recurrenceError("Choose a forecast of 30, 90, or 365 days.");
-  const through = addDays(from, days - 1);
+  const through = addDays(asOf, days - 1);
   const [series, occurrences] = await Promise.all([readSeriesRows(pool, personId), readOccurrences(pool, personId)]);
   const historyByTag = new Map();
   for (const occurrence of occurrences) {
@@ -247,9 +246,8 @@ export async function forecastRecurrences(pool, personId, start, range) {
   const projected = await Promise.all(series.map(async (rule) => {
     const history = historyByTag.get(rule.tagId) ?? [];
     const template = history.find((occurrence) => occurrence.id === rule.templateTransactionId) ?? history[0];
-    const afterLast = history.length ? addDays(history[0].date, 1) : from;
     const dates = rule.active && template
-      ? recurrenceDates(rule.anchorDate, rule.cadence, from > afterLast ? from : afterLast, through) : [];
+      ? recurrenceDates(rule.anchorDate, rule.cadence, addDays(history[0].date, 1), through) : [];
     if (dates.length === 0) return [];
     try {
       const { description, lineItems, state } = await getTransaction(pool, personId, template.id);
@@ -257,7 +255,7 @@ export async function forecastRecurrences(pool, personId, start, range) {
       const transaction = { description,
         lineItems: lineItems.map(({ id, accountId, accountName, amountUnits, memo, currencyCode, scale }) =>
           ({ id, accountId, accountName, amountUnits, memo, currencyCode, scale })) };
-      return dates.map((date) => ({ tagId: rule.tagId, date, transaction }));
+      return dates.map((date) => ({ tagId: rule.tagId, date, overdue: date < asOf, transaction }));
     } catch (error) {
       if (error?.code === "TRANSACTION_NOT_FOUND") return [];
       throw error;

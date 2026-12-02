@@ -36,11 +36,11 @@ function rowActivation(onActivate?: () => void) {
 
 export function LedgerTransactionRow({ date, dateControl, description, descriptionTitle, selection, descriptionDetails,
   accountAmount, accountAmountClass, splitAccounts, splitAccountsTitle, trailingCells, showAccountAmount = true,
-  expanded = false, journal = false, projected = false, onActivate }: {
+  expanded = false, journal = false, projected = false, overdue = false, onActivate }: {
   date: string; dateControl?: ReactNode; description: string; descriptionTitle?: string;
   selection?: ReactNode; descriptionDetails?: ReactNode; accountAmount?: ReactNode; accountAmountClass?: string;
   splitAccounts?: ReactNode; splitAccountsTitle?: string; trailingCells?: ReactNode; showAccountAmount?: boolean;
-  expanded?: boolean; journal?: boolean; projected?: boolean; onActivate?: () => void;
+  expanded?: boolean; journal?: boolean; projected?: boolean; overdue?: boolean; onActivate?: () => void;
 }) {
   return <tr className={`register-entry-row${onActivate ? " selectable" : ""}${expanded ? " expanded" : ""}${journal ? " register-journal-header" : ""}${projected ? " register-projected-row" : ""}`}
     {...rowActivation(onActivate)}>
@@ -51,7 +51,9 @@ export function LedgerTransactionRow({ date, dateControl, description, descripti
     {showAccountAmount && <td className={`amount ${accountAmountClass ?? ""}`}>{accountAmount}</td>}
     <td />
     <td className={journal ? undefined : "register-other-account-summary"} title={journal ? undefined : splitAccountsTitle}>
-      {journal ? <span className="register-transaction-label">{projected ? "Projected" : "Transaction"}</span> : splitAccounts}
+      {journal ? <span className={`register-transaction-label${projected && overdue ? " register-overdue-label" : ""}`}>
+        {projected ? (overdue ? "Projected · Overdue" : "Projected") : "Transaction"}
+      </span> : splitAccounts}
     </td>
     {trailingCells}
   </tr>;
@@ -73,9 +75,9 @@ export function LedgerPostingRow({ memo, accountName, accountTitle, amount, amou
   </tr>;
 }
 
-export function GroupedLedgerTransaction({ transaction, account, accounts, expanded = true, projected = false,
+export function GroupedLedgerTransaction({ transaction, account, accounts, expanded = true, projected = false, overdue = false,
   selection, descriptionDetails, lineDetails, lineActions }: {
-  transaction: DisplayTransaction; account?: Account; accounts: Account[]; expanded?: boolean; projected?: boolean;
+  transaction: DisplayTransaction; account?: Account; accounts: Account[]; expanded?: boolean; projected?: boolean; overdue?: boolean;
   selection?: ReactNode; descriptionDetails?: ReactNode; lineDetails?: (line: DisplayLine) => ReactNode;
   lineActions?: (line: DisplayLine) => ReactNode;
 }) {
@@ -86,7 +88,8 @@ export function GroupedLedgerTransaction({ transaction, account, accounts, expan
   return <>
     <LedgerTransactionRow date={transaction.date} description={transaction.description || "Untitled transaction"}
       selection={selection} descriptionDetails={descriptionDetails} expanded={expanded} journal={expanded}
-      projected={projected} showAccountAmount={Boolean(account)} splitAccounts={splitAccounts.length > 1 ? "Split" : splitAccounts[0]}
+      projected={projected} overdue={overdue} showAccountAmount={Boolean(account)}
+      splitAccounts={splitAccounts.length > 1 ? "Split" : splitAccounts[0]}
       splitAccountsTitle={splitAccounts.join("\n") || undefined}
       accountAmount={account && amount != null ? signedAccountMovement(amount, account) : undefined}
       accountAmountClass={account && amount != null ? movementEffectClass(amount, account.type) : undefined} />

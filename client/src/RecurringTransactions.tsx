@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { addDays, recurrenceCadences, recurrenceDates, recurrenceDate, suggestRecurrenceCadence,
+import { addDays, recurrenceCadences, recurrenceDate, suggestRecurrenceCadence,
   type RecurrenceCadence } from "../../shared/recurrence-calendar.mjs";
 import { api } from "./api";
 import { descriptionFamily } from "./description-family";
@@ -18,7 +18,7 @@ type Candidate = Pick<Occurrence, "id" | "date" | "description"> & { valuationCu
 type Series = { tagId: number; label: string; anchorDate: string; cadence: RecurrenceCadence;
   templateTransactionId: number | null; active: boolean };
 type Forecast = { series: Series[]; through: string; projected: Array<{
-  tagId: number; date: string; transaction: Omit<DisplayTransaction, "date">;
+  tagId: number; date: string; overdue: boolean; transaction: Omit<DisplayTransaction, "date">;
 }> };
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -176,8 +176,7 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
   const frequency = cadence || suggestedCadence || "";
   const last = confirmed[0];
   const previewFrequency = suggestRecurrenceCadence(rows.map((entry) => entry.date));
-  const proposedDate = last && frequency
-    ? recurrenceDates(recurrenceDate(last.date, frequency, 1), frequency, asOf, addDays(asOf, 370))[0] ?? "" : "";
+  const proposedDate = last && frequency ? recurrenceDate(last.date, frequency, 1) : "";
   const expectedDate = date ?? proposedDate;
   const templateId = confirmed.some((entry) => entry.id === template) ? template : last?.id ?? null;
 
@@ -220,7 +219,8 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
         {Object.entries(recurrenceCadences).map(([key, heading]) => <option value={key} key={key}>{heading}</option>)}
       </select></label>
       <label>{series ? "Schedule starts" : "Next expected date"}<input type="date" required value={expectedDate}
-        min={series ? "1000-01-01" : asOf} max="9998-12-31" onChange={(event) => setDate(event.target.value)} /></label>
+        min={!series && last ? addDays(last.date, 1) : "1000-01-01"}
+        max="9998-12-31" onChange={(event) => setDate(event.target.value)} /></label>
       <label>Amounts and splits from<select required value={templateId ?? ""}
         onChange={(event) => setTemplate(Number(event.target.value))}>
         <option value="">Select a transaction</option>
@@ -228,11 +228,7 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
       </select></label>
     </div>
     <div className="recurrence-history-heading"><h3>Past occurrences</h3>
-      {!frequency && previewFrequency && <small>Possible frequency from matches: {recurrenceCadences[previewFrequency]}</small>}
-      {eligible.length > 0 && <button type="button" className="secondary" disabled={loading || busy}
-        onClick={() => setChosen(allSelected ? [] : eligible.map(({ id }) => id))}>
-        {allSelected ? "Clear all" : "Select all"}
-      </button>}</div>
+      {!frequency && previewFrequency && <small>Possible frequency from matches: {recurrenceCadences[previewFrequency]}</small>}</div>
     {loading && <p role="status">Looking for similar transactions…</p>}
     {sourceTagId != null && history.length > 0 && <p>Only checked transactions will keep this tag and join the recurring series.</p>}
     {suggestionsError && <p className="error" role="alert">Couldn’t load matches. {suggestionsError}</p>}
@@ -240,6 +236,10 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
       ? "Open a posted transaction and add it to this series to restore its template."
       : "You can set a schedule using a single past transaction."}</p>}
     <TransactionGroupView transactions={rows} transactionKey={(entry) => entry.id} showAccountAmount={Boolean(account)}
+      descriptionHeaderControl={eligible.length > 0 && <button type="button" className="link-button" disabled={loading || busy}
+        onClick={() => setChosen(allSelected ? [] : eligible.map(({ id }) => id))}>
+        {allSelected ? "Clear all" : "Select all"}
+      </button>}
       renderTransaction={(entry) => <OccurrenceReview occurrence={entry} detail={source?.id === entry.id ? source : undefined}
         token={token} account={account} accounts={accounts}
         checked={chosen.includes(entry.id)} eligible={eligibleOccurrence(entry, asOf)} onToggle={() => setChosen((current) =>
@@ -303,7 +303,7 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       loadingMessage={loading ? "Loading projections…" : undefined} error={error}
       emptyMessage="No projected transactions in this view."
       renderTransaction={(entry) => <GroupedLedgerTransaction transaction={{ ...entry.transaction, date: entry.date }} projected
-        account={account} accounts={accounts} descriptionDetails={account && <div className="projection-balances">
+        overdue={entry.overdue} account={account} accounts={accounts} descriptionDetails={account && <div className="projection-balances">
           <span>Account change <strong>{unitsToDecimal(entry.movement, account.scale)} {account.currencyCode}</strong></span>
           <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
         </div>} />} />

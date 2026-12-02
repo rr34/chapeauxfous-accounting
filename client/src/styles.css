@@ -172,9 +172,12 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .transaction-group .register-table-wrap { margin: 0; }
 .transaction-group .transaction-group-table { min-width: 34rem; }
 .register-table.transaction-group-table th { padding: .65rem .7rem; }
+.transaction-group-description-heading { display: flex; align-items: center; gap: .65rem; }
+.transaction-group-description-heading .link-button { padding: 0; }
 .register-table.transaction-group-table th:last-child { text-align: left; }
 .register-table.transaction-group-table .group-amount-heading { text-align: right; }
 .register-table.transaction-group-table .register-projected-row td { background: #edf0ed; color: #4b554e; }
+.register-projected-row .register-overdue-label { color: #875125; }
 .transaction-group-table .register-description .detail-actions { justify-content: flex-start; margin-top: .2rem; flex-wrap: wrap; }
 .transaction-group-table .register-description .link-button { padding-left: 0; }
 .tagged-transactions-actions { display: flex; justify-content: flex-end; }

@@ -74,6 +74,16 @@ test("confirmation writes the schedule on the tag and links only the confirmed t
   assert.deepEqual(calls.slice(-2), ["commit", "release"]);
 });
 
+test("setup can start with a missed expected date after the confirmed payments", async () => {
+  const { pool, calls } = saveFixture(pastTransactions);
+  await saveRecurrence({ ...savedSeries, pool, anchorDate: "2026-11-27" });
+  assert.equal(calls[3].params[4], "2026-11-27");
+  await assert.rejects(
+    saveRecurrence({ ...savedSeries, pool, anchorDate: "2026-09-15" }),
+    /first expected date must follow the selected transactions/,
+  );
+});
+
 test("editing and stopping a series update its owned tag", async () => {
   const { pool, calls } = saveFixture(pastTransactions);
   await saveRecurrence({ ...savedSeries, pool, tagId: 20, cadence: "semiannual" });
@@ -119,16 +129,16 @@ test("a transaction must be owned, posted, and available for the series", async 
   assert.deepEqual(otherOwner.calls.slice(-2), ["rollback", "release"]);
 });
 
-test("forecast generates complete read-only projections and omits stopped series", async () => {
-  const pool = { async query(sql, params) {
+function forecastFixture(rule, latestDate) {
+  return { async query(sql, params) {
     assert.match(sql.trim(), /^SELECT /u);
-    if (sql.includes("SELECT tag.tag_id, tag.tag_value")) return [[recurrenceTag, { ...recurrenceTag, tag_id: 21, recurrence_active: 0 }]];
+    if (sql.includes("SELECT tag.tag_id, tag.tag_value")) return [[rule, { ...rule, tag_id: 21, recurrence_active: 0 }]];
     if (sql.includes("SELECT tag.tag_id, t.transaction_id")) return [[{
-      tag_id: 20, transaction_id: 2, TransactionDate: "2026-12-15", TransactionState: "posted",
+      tag_id: rule.tag_id, transaction_id: 2, TransactionDate: latestDate, TransactionState: "posted",
     }]];
     if (sql.includes("FROM transactions t WHERE")) {
       assert.deepEqual(params, [2, 7]);
-      return [[{ ...pastTransactions[1], TransactionDate: "2026-12-15", description: "Internet", valuation_currency_id: 1 }]];
+      return [[{ ...pastTransactions[1], TransactionDate: latestDate, description: rule.tag_value, valuation_currency_id: 1 }]];
     }
     if (sql.includes("FROM line_items li JOIN accounts")) {
       return [[
@@ -138,9 +148,26 @@ test("forecast generates complete read-only projections and omits stopped series
     }
     return [[]];
   } };
+}
+
+test("forecast generates complete read-only projections and omits stopped series", async () => {
+  const pool = forecastFixture(recurrenceTag, "2026-12-15");
   const forecast = await forecastRecurrences(pool, 7, "2026-12-02", 365);
   assert.deepEqual(forecast.projected.map((item) => item.date), ["2027-03-15", "2027-06-15", "2027-09-15"]);
   assert.equal(forecast.projected[0].transaction.lineItems.length, 2);
   assert.equal("id" in forecast.projected[0].transaction, false);
   assert.equal(forecast.series.length, 2);
+});
+
+test("forecast keeps overdue rent visible until the series includes the posted payment", async () => {
+  const rent = { ...recurrenceTag, tag_value: "Rent", recurrence_cadence: "monthly", recurrence_anchor_date: "2026-12-01" };
+  const pending = forecastFixture(rent, "2026-11-01");
+  const onDueDate = await forecastRecurrences(pending, 7, "2026-12-01", 30);
+  assert.deepEqual(onDueDate.projected.map(({ date, overdue }) => [date, overdue]), [["2026-12-01", false]]);
+  const fiveDaysLate = await forecastRecurrences(pending, 7, "2026-12-06", 30);
+  assert.deepEqual(fiveDaysLate.projected.map(({ date, overdue }) => [date, overdue]), [
+    ["2026-12-01", true], ["2027-01-01", false],
+  ]);
+  const paidLate = await forecastRecurrences(forecastFixture(rent, "2026-12-06"), 7, "2026-12-06", 30);
+  assert.deepEqual(paidLate.projected.map(({ date, overdue }) => [date, overdue]), [["2027-01-01", false]]);
 });
