@@ -903,23 +903,27 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const entries = current.map((line, index) => ({ line, index, account: accountMap.get(Number(line.accountId)) }));
     const movements = entries.filter(({ account }) => account?.type === "asset" || account?.type === "liability");
     const fee = entries.filter(({ line, account }) => line.exchangeRole === "fee" || account?.type === "expense");
-    if (movements.length !== 2 || movements[0].account?.currencyId === movements[1].account?.currencyId
-      || fee.length > (initialTransaction && !storedSpread ? 2 : 1) || paymentLinks.length || (initialTransaction?.invoiceLinks?.length ?? 0)
-      || entries.some((entry) => !movements.includes(entry) && !fee.includes(entry)
-        && (entry.line.accountId || entry.line.memo || (!entry.line.autoBalance && entry.line.amount)))) return null;
-    return { movements, expenses: fee, fee: fee.length === 1 ? fee[0] : undefined };
+    if (new Set(movements.map(({ account }) => account?.currencyId)).size < 2 || initialTransaction?.invoiceLinks?.length) return null;
+    const extra = entries.filter((entry) => !movements.includes(entry) && !fee.includes(entry)
+      && (entry.line.accountId || entry.line.memo || (!entry.line.autoBalance && entry.line.amount)));
+    return { movements, expenses: fee, extra, fee: fee.length === 1 ? fee[0] : undefined };
+  }
+
+  function fitsNewExchange(candidate: ReturnType<typeof exchangeShape>) {
+    return candidate?.movements.length === 2 && candidate.expenses.length <= 1 && candidate.extra.length === 0;
   }
 
   const shape = exchangeShape(lines);
-  const isExchange = useExchangeFormat && Boolean(shape || storedSpread);
-  const given = shape?.movements.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) < 0n);
-  const received = shape?.movements.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) > 0n);
+  const isExchange = useExchangeFormat && (initialTransaction != null || fitsNewExchange(shape));
+  const exchangePair = shape?.movements.length === 2 ? shape.movements : [];
+  const given = exchangePair.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) < 0n);
+  const received = exchangePair.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) > 0n);
   const givenAccount = given?.account;
   const receivedAccount = received?.account;
   const fromId = givenAccount?.currencyId;
   const toId = receivedAccount?.currencyId;
   const selectedRate = exchangeRate?.fromCurrencyId === fromId && exchangeRate?.toCurrencyId === toId ? exchangeRate : null;
-  const suggestionKey = showValuationDetails && fromId && toId && transactionAt.trim()
+  const suggestionKey = isExchange && showValuationDetails && fromId && toId && transactionAt.trim()
     ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: transactionAt.trim() }).toString() : "";
 
   useEffect(() => {
@@ -951,11 +955,15 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     })() : null;
 
   let calculatedExchange: { givenValue: bigint; feeValue: bigint; spread: bigint } | null = null;
-  let exchangeError = "Enter the amount given as a credit and the amount received as a debit.";
+  let exchangeError = !shape ? "Choose two asset or liability accounts in different currencies."
+    : shape.movements.length > 2 ? "Keep one Given and one Received posting."
+    : "Enter the amount given as a credit and the amount received as a debit.";
   if (given && received && givenAccount && receivedAccount && shape) {
-    exchangeError = shape.expenses.length > 1 ? "Choose which existing expense line is the spread."
+    exchangeError = shape.extra.length ? "Review the extra postings. Remove them or assign the stated fee to an expense account."
+      : shape.expenses.length > 1 ? (storedSpread ? "Keep only one stated fee posting."
+        : "Choose which existing expense posting is the spread, and keep at most one stated fee.")
       : "Accept or enter the exchange rate.";
-    if (outputRate && shape.expenses.length < 2) {
+    if (outputRate && shape.expenses.length < 2 && shape.extra.length === 0) {
       try {
         const fee = shape.fee;
         const feeAccount = fee?.account;
@@ -1077,7 +1085,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function rebalanceLines(current: EditableLine[], nextValuationCurrencyId = resolvedValuationCurrencyId) {
-    if (useExchangeFormat && exchangeShape(current)) return current;
+    if (useExchangeFormat && (initialTransaction || fitsNewExchange(exchangeShape(current)))) return current;
     const balanceIndex = current.findIndex((line) => line.autoBalance);
     if (balanceIndex < 0) return current;
     const otherTotal = sumDecimals(current.filter((_, index) => index !== balanceIndex).map((line) => line.value));
@@ -1116,7 +1124,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             ? "implied" : line.rateSource,
           autoBalance: consumeBlank || manualValue ? false : line.autoBalance }) : line);
       if (consumeBlank) updated.push({ ...blankLine(), autoBalance: true });
-      if (useExchangeFormat && exchangeShape(updated) && current[index]?.autoBalance && chosenAccount) {
+      if (useExchangeFormat && (initialTransaction || fitsNewExchange(exchangeShape(updated))) && current[index]?.autoBalance && chosenAccount) {
         updated[index] = { ...updated[index], amount: "", value: "", autoBalance: false };
       }
       return rebalanceLines(updated);
@@ -1171,7 +1179,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   const visibleLines = isExchange && shape
     ? lines.map((line, index) => ({ line, index })).filter(({ index }) =>
-      shape.movements.some((entry) => entry.index === index) || shape.expenses.some((entry) => entry.index === index))
+      [...shape.movements, ...shape.expenses, ...shape.extra].some((entry) => entry.index === index))
     : lines.map((line, index) => ({ line, index }));
   const activeLines = isRegisterEdit && lines.at(-1)?.autoBalance
     && !lines.at(-1)?.accountId && !lines.at(-1)?.amount && !lines.at(-1)?.value && !lines.at(-1)?.memo
@@ -1411,7 +1419,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
               <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId}
                 choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} placeholder={line.autoBalance ? "Unassigned — choose account" : undefined}
                 onChange={(accountId) => updateLine(index, { accountId })} />
-              {!line.autoBalance && !isSelectedAccountLine && <button type="button" className="quiet"
+              {!line.autoBalance && (!isSelectedAccountLine || (isExchange && shape != null
+                && (shape.movements.length > 2 || shape.extra.some((entry) => entry.index === index))))
+                && <button type="button" className="quiet"
                 aria-label={`Remove line ${index + 1}`}
                 onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>}
             </div>
@@ -1435,8 +1445,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         <div className="register-inline-actions">
           {error && <span className="register-inline-error">{error}</span>}
           {exchangeFormatAction()}
-          {exchangeFormatAction()}
-        {isExchange ? exchangeRateToggle() : <button type="button" className="secondary" aria-expanded={showValuationDetails}
+          {isExchange ? exchangeRateToggle() : <button type="button" className="secondary" aria-expanded={showValuationDetails}
             onClick={() => setShowValuationDetails((current) => !current)}>
             {showValuationDetails ? "Hide values, rates, currencies" : "Show values, rates, currencies"}</button>}
           {!isExchange && showValuationDetails && <label className="register-inline-currency">Transaction value currency<select required value={valuationCurrencyId}
@@ -1573,6 +1582,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}</div>
       <div className="transaction-editor-toolbar"><div><strong>{isExchange ? "Currency exchange" : "Transaction splits"}</strong>
         <small>{isExchange ? "One exchange rate determines the spread." : "Each row is one posting under this transaction."}</small></div>
+        {exchangeFormatAction()}
         {isExchange ? exchangeRateToggle() : <button type="button" className="secondary" aria-expanded={showValuationDetails}
           onClick={() => setShowValuationDetails((current) => !current)}>
           {showValuationDetails ? "Hide values & rates" : "Show values & rates"}</button>}</div>
