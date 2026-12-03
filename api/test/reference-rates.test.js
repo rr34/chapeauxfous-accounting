@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { valueExchangePostings } from "../../shared/exchange-postings.mjs";
 import {
   createReferenceRates,
   listExchangeRatesPage,
   listReferenceRatesPage,
   referenceRateCanonicalJsonSchema,
+  suggestExchangeRate,
 } from "../src/reference-rates.js";
 
 const rateRow = { xrate_id: 41, ValidAt: "2026-08-18 14:32:00.000", from_units: "100000000",
@@ -154,4 +156,40 @@ test("a conflicting rate aborts the entire batch before inserting another day", 
   ] }), { code: "REFERENCE_RATE_CONFLICT" });
   assert.equal(inserts, 0);
   assert.equal(rollbacks, 1);
+});
+
+
+test("exchange suggestion uses the requested ledger and time and can invert the nearest observation", async () => {
+  const byFromCurrency = { 1: "2026-08-26 17:00:00", 2: "2026-08-26 18:00:00" };
+  const pool = { async query(sql, [personId, from, to, time]) {
+    assert.equal(personId, 7);
+    assert.notEqual(from, to);
+    assert.equal(time, "2026-08-26 17:47:31.000");
+    assert.match(sql, /x.owner_person_id = \? AND x.xrate_type = 'reference'/);
+    const after = sql.includes("x.ValidAt > ?");
+    if (after !== (from === 2)) return [[]];
+    return [[{ ...rateRow, ValidAt: byFromCurrency[from], xrate_id: from, from_currency_id: from, to_currency_id: to,
+      source_name: "Bitstamp" }]];
+  } };
+  const rate = await suggestExchangeRate(pool, 7, { fromCurrencyId: 1, toCurrencyId: 2, at: "2026-08-26T17:47:31Z" });
+  assert.deepEqual(rate, {
+    fromCurrencyId: 1, toCurrencyId: 2, fromUnits: "6123456", toUnits: "100000000",
+    referenceRateId: 2, referenceAt: "2026-08-26T18:00:00.000Z", referenceSource: "Bitstamp",
+  });
+});
+
+test("exchange spread balances the rounded values, including foreign fees and negative or zero spread", () => {
+  const from = 100000000n;
+  const atTrade = 7840173n;
+  const sale = 3500186n;
+  const proceeds = 271671n;
+  assert.deepEqual(valueExchangePostings(sale, proceeds, 0n, false, from, atTrade),
+    { givenValue: -274421n, feeValue: 0n, spread: 2750n });
+  assert.deepEqual(valueExchangePostings(sale, proceeds, 2744n, false, from, atTrade),
+    { givenValue: -274421n, feeValue: 2744n, spread: 6n });
+  assert.deepEqual(valueExchangePostings(sale, proceeds, 10000n, true, from, atTrade),
+    { givenValue: -274421n, feeValue: 784n, spread: 1966n });
+  assert.equal(valueExchangePostings(sale, 274421n, 0n, false, from, atTrade).spread, 0n);
+  assert.equal(valueExchangePostings(sale, proceeds, 0n, false, from, 7700000n).spread, -2157n);
+  assert.equal(valueExchangePostings(3n, 1n, 1n, true, 2n, 1n).spread, 0n);
 });

@@ -1,3 +1,4 @@
+import { nearestReferenceRate } from "./reference-valuation.js";
 import { readCompleteArtifact } from "./artifact-upload.js";
 import {
   decimalToUnits,
@@ -424,4 +425,35 @@ export async function listReferenceRatesPage(pool, personId, {
   const hasMore = rows.length > resolvedLimit;
   const rates = rows.slice(0, resolvedLimit).map(mapRate);
   return { rates, nextCursor: hasMore ? String(rates.at(-1).id) : null };
+}
+
+export async function suggestExchangeRate(pool, personId, { fromCurrencyId, toCurrencyId, at }) {
+  const time = utcTimestamp(at);
+  const nearest = await Promise.all([false, true].flatMap((inverse) => [false, true].map(async (after) => {
+    const [rows] = await pool.query(
+      `SELECT x.xrate_id, x.ValidAt, x.from_units, x.to_units, x.from_currency_id, x.to_currency_id, s.source_name
+         FROM xrates x
+         LEFT JOIN xrate_sources s ON s.xrate_source_id = x.xrate_source_id AND s.owner_person_id = x.owner_person_id
+        WHERE x.owner_person_id = ? AND x.xrate_type = 'reference' AND x.transaction_id IS NULL
+          AND x.from_currency_id = ? AND x.to_currency_id = ? AND x.ValidAt ${after ? ">" : "<="} ?
+        ORDER BY x.ValidAt ${after ? "ASC" : "DESC"}, x.xrate_id ASC LIMIT 1`,
+      [personId, inverse ? toCurrencyId : fromCurrencyId, inverse ? fromCurrencyId : toCurrencyId, time],
+    );
+    return rows[0];
+  })));
+  let best;
+  try { best = nearestReferenceRate(nearest.filter(Boolean), at, fromCurrencyId, toCurrencyId); }
+  catch (error) {
+    if (error.code === "CONFLICTING_REFERENCE_RATES") throw applicationError(error.message, 409, error.code);
+    throw error;
+  }
+  if (!best) return null;
+  return {
+    fromCurrencyId, toCurrencyId,
+    fromUnits: String(best.direct ? best.rate.from_units : best.rate.to_units),
+    toUnits: String(best.direct ? best.rate.to_units : best.rate.from_units),
+    referenceRateId: Number(best.rate.xrate_id),
+    referenceAt: new Date(best.validAtMs).toISOString(),
+    referenceSource: best.rate.source_name ?? null,
+  };
 }

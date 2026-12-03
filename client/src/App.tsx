@@ -1,3 +1,4 @@
+import { valueExchangePostings } from "../../shared/exchange-postings.mjs";
 import { FormEvent, Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, ApiError, downloadEvidenceFile, mcpEndpointUrl } from "./api";
 import { debitIncreasesAccount, decimalToUnits, normalizeDecimalInput, unitsToDecimal, unitsToGroupedDecimal } from "./money";
@@ -562,9 +563,16 @@ function ExchangeRateFraction({ direction, valueCurrencyCode, amountCurrencyCode
     <span className="rate-unit-denominator">{denominator}</span>
   </span>;
 }
+type ExchangeRole = "given" | "received" | "fee";
+type TransactionRate = Omit<TransactionDetail["rates"][number], "id"> & {
+  referenceRateId?: number;
+  referenceAt?: string | null;
+  referenceSource?: string | null;
+};
+const spreadMemo = /^Spread(?: · |$)/;
 type EditableLine = { id: number | null; accountId: string; amount: string; value: string; memo: string;
   rateDecimal: string; rateDirection: RateDirection; rateChanges: "amount" | "value"; autoBalance: boolean;
-  rateSource?: "xrates" | "implied" | "edited" };
+  rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole };
 type EditableImportRecord = Omit<CanonicalImportRecord, "value_decimal"> & {
   value_decimal: string | null;
   editorKey: string;
@@ -811,6 +819,19 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const paymentLinks = initialTransaction?.invoiceLinks?.filter((link) => link.kind === "payment") ?? [];
   const initialAccount = accounts.find((account) => account.id === initialAccountId);
   const isRegisterEdit = layout === "register-edit" && initialTransaction != null;
+  const [savedSpread] = useState(() => {
+    if (initialTransaction?.rates.length !== 1 || initialTransaction.invoiceLinks?.length) return;
+    const [rate] = initialTransaction.rates;
+    const candidates = initialTransaction.lineItems.filter((line) => spreadMemo.test(line.memo ?? "")
+      && line.currencyId === rate.toCurrencyId && accountMap.get(line.accountId)?.type === "expense");
+    const movements = initialTransaction.lineItems.filter((line) =>
+      ["asset", "liability"].includes(accountMap.get(line.accountId)?.type ?? ""));
+    if (candidates.length === 1 && movements.length === 2
+      && movements.some((line) => line.currencyId === rate.fromCurrencyId && BigInt(line.amountUnits) < 0n)
+      && movements.some((line) => line.currencyId === rate.toCurrencyId && BigInt(line.amountUnits) > 0n)) {
+      return candidates[0];
+    }
+  });
   const blankLine = (accountId = ""): EditableLine => ({ id: null, accountId, amount: "", value: "", memo: "",
     rateDecimal: "", rateDirection: "value-per-amount", rateChanges: "value", autoBalance: false });
   const [description, setDescription] = useState(initialTransaction?.description ?? "");
@@ -827,7 +848,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const transactionLines = initialLineItemId == null ? initialTransaction.lineItems
       : [...initialTransaction.lineItems].sort((left, right) =>
         Number(right.id === initialLineItemId) - Number(left.id === initialLineItemId));
-    const editableLines = transactionLines.map((line) => {
+    const editableLines = transactionLines.filter((line) => line.id !== savedSpread?.id).map((line) => {
       const amount = unitsToDecimal(line.amountUnits, line.scale);
       let valueUnits = line.valueUnits;
       if (valueUnits == null && line.currencyId === initialTransaction.valuationCurrencyId) valueUnits = line.amountUnits;
@@ -867,6 +888,184 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const resolvedValuationCurrencyId = Number(valuationCurrencyId);
   const valuationCurrency = currencyMap.get(resolvedValuationCurrencyId);
 
+  const [storedSpread, setStoredSpread] = useState(savedSpread);
+  const [useExchangeFormat, setUseExchangeFormat] = useState(!initialTransaction || Boolean(savedSpread));
+  const [spreadAccountId, setSpreadAccountId] = useState(() => String(storedSpread?.accountId ?? ""));
+  const [exchangeRate, setExchangeRate] = useState<{
+    fromCurrencyId: number; toCurrencyId: number; input: string; exact?: TransactionRate;
+  } | null>(() => {
+    const rate = savedSpread ? initialTransaction?.rates[0] : null;
+    return rate ? { ...rate, input: "", exact: rate } : null;
+  });
+  const [rateSuggestion, setRateSuggestion] = useState<{ key: string; rate?: TransactionRate | null; error?: string } | null>(null);
+
+  function exchangeShape(current: EditableLine[]) {
+    const entries = current.map((line, index) => ({ line, index, account: accountMap.get(Number(line.accountId)) }));
+    const movements = entries.filter(({ account }) => account?.type === "asset" || account?.type === "liability");
+    const fee = entries.filter(({ line, account }) => line.exchangeRole === "fee" || account?.type === "expense");
+    if (movements.length !== 2 || movements[0].account?.currencyId === movements[1].account?.currencyId
+      || fee.length > (initialTransaction && !storedSpread ? 2 : 1) || paymentLinks.length || (initialTransaction?.invoiceLinks?.length ?? 0)
+      || entries.some((entry) => !movements.includes(entry) && !fee.includes(entry)
+        && (entry.line.accountId || entry.line.memo || (!entry.line.autoBalance && entry.line.amount)))) return null;
+    return { movements, expenses: fee, fee: fee.length === 1 ? fee[0] : undefined };
+  }
+
+  const shape = exchangeShape(lines);
+  const isExchange = useExchangeFormat && Boolean(shape || storedSpread);
+  const given = shape?.movements.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) < 0n);
+  const received = shape?.movements.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) > 0n);
+  const givenAccount = given?.account;
+  const receivedAccount = received?.account;
+  const fromId = givenAccount?.currencyId;
+  const toId = receivedAccount?.currencyId;
+  const selectedRate = exchangeRate?.fromCurrencyId === fromId && exchangeRate?.toCurrencyId === toId ? exchangeRate : null;
+  const suggestionKey = showValuationDetails && fromId && toId && transactionAt.trim()
+    ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: transactionAt.trim() }).toString() : "";
+
+  useEffect(() => {
+    if (!suggestionKey) return;
+    const controller = new AbortController();
+    api<{ rate: TransactionRate | null }>(`/exchange-rates/suggestion?${suggestionKey}`, { signal: controller.signal }, token)
+      .then(({ rate }) => { if (!controller.signal.aborted) setRateSuggestion({ key: suggestionKey, rate }); })
+      .catch((failure) => { if (!controller.signal.aborted) setRateSuggestion({ key: suggestionKey, error: errorMessage(failure) }); });
+    return () => controller.abort();
+  }, [suggestionKey, token]);
+
+  const suggestedRate = rateSuggestion?.key === suggestionKey ? rateSuggestion.rate : null;
+  const spreadChoices = accountChoices.filter((choice) => {
+    const account = accountMap.get(Number(choice.value));
+    return account?.type === "expense" && account.currencyId === toId;
+  });
+  const feeChoices = accountChoices.filter((choice) => {
+    const account = accountMap.get(Number(choice.value));
+    const pair = shape?.movements.map((entry) => entry.account?.currencyId) ?? [];
+    return account?.type === "expense" && pair.includes(account.currencyId);
+  });
+  const rateInput = selectedRate?.exact && givenAccount && receivedAccount
+    ? decimalRatio(unitsToDecimal(selectedRate.exact.toUnits, receivedAccount.scale),
+      unitsToDecimal(selectedRate.exact.fromUnits, givenAccount.scale)) : selectedRate?.input ?? "";
+  const outputRate = givenAccount && receivedAccount && selectedRate
+    ? selectedRate.exact ?? (() => {
+      const ratio = storedRateFromDecimal(selectedRate.input, "value-per-amount", givenAccount.scale, receivedAccount.scale);
+      return ratio ? { ...ratio, fromCurrencyId: givenAccount.currencyId, toCurrencyId: receivedAccount.currencyId } : null;
+    })() : null;
+
+  let calculatedExchange: { givenValue: bigint; feeValue: bigint; spread: bigint } | null = null;
+  let exchangeError = "Enter the amount given as a credit and the amount received as a debit.";
+  if (given && received && givenAccount && receivedAccount && shape) {
+    exchangeError = shape.expenses.length > 1 ? "Choose which existing expense line is the spread."
+      : "Accept or enter the exchange rate.";
+    if (outputRate && shape.expenses.length < 2) {
+      try {
+        const fee = shape.fee;
+        const feeAccount = fee?.account;
+        if (fee && (!feeAccount || !feeChoices.some((choice) => choice.value === fee.line.accountId) || !fee.line.amount.trim())) {
+          throw new Error("Choose a stated fee account and enter its amount, or remove the fee line.");
+        }
+        const givenUnits = -BigInt(decimalToUnits(given.line.amount, givenAccount.scale));
+        const receivedUnits = BigInt(decimalToUnits(received.line.amount, receivedAccount.scale));
+        const feeUnits = fee && feeAccount ? BigInt(decimalToUnits(fee.line.amount, feeAccount.scale)) : 0n;
+        if (feeUnits < 0n) throw new Error("Enter the stated fee as a debit.");
+        const max = 2n ** 63n - 1n;
+        const from = BigInt(outputRate.fromUnits);
+        const to = BigInt(outputRate.toUnits);
+        if ([givenUnits, receivedUnits, feeUnits, from, to].some((units) => units > max)) throw new Error("An amount or rate is too large.");
+        calculatedExchange = valueExchangePostings(givenUnits, receivedUnits, feeUnits, feeAccount?.currencyId === fromId, from, to);
+        if (Object.values(calculatedExchange).some((value) => value > max || value < -max - 1n)) {
+          calculatedExchange = null;
+          throw new Error("A calculated exchange value is too large.");
+        }
+        exchangeError = spreadChoices.some((choice) => choice.value === spreadAccountId) ? ""
+          : `Choose a spread expense account in ${receivedAccount.currencyCode}.`;
+      } catch (failure) { exchangeError = errorMessage(failure); }
+    }
+  }
+
+  function exchangeRoleAt(index: number): ExchangeRole | undefined {
+    if (index === given?.index) return "given";
+    if (index === received?.index) return "received";
+    if (index === shape?.fee?.index) return "fee";
+  }
+
+  function exchangePostingLabel(index: number) {
+    if (!isExchange) return null;
+    const role = exchangeRoleAt(index);
+    return role && <small>{role === "given" ? "Given" : role === "received" ? "Received" : "Stated fee"}</small>;
+  }
+
+  function reuseSpreadPosting(index: number) {
+    const existing = initialTransaction?.lineItems.find((line) => line.id === lines[index]?.id);
+    if (!existing) return;
+    setStoredSpread(existing);
+    setSpreadAccountId(String(existing.accountId));
+    setLines((current) => current.filter((_, position) => position !== index));
+  }
+
+  function exchangeSpreadChoice(index: number) {
+    const expense = shape?.expenses.find((entry) => entry.index === index);
+    if (!isExchange || storedSpread || !expense?.line.id) return null;
+    return <button type="button" className="link-button" onClick={() => reuseSpreadPosting(index)}>Use as spread</button>;
+  }
+
+  function exchangeFormatAction() {
+    if (useExchangeFormat || !shape || !initialTransaction) return null;
+    return <button type="button" className="secondary" onClick={() => {
+      setUseExchangeFormat(true);
+      setShowValuationDetails(true);
+    }}>Use currency exchange format</button>;
+  }
+
+  function exchangeRateToggle() {
+    return <button type="button" className="secondary" aria-expanded={showValuationDetails}
+      onClick={() => setShowValuationDetails((current) => !current)}>
+      {showValuationDetails ? "Hide exchange rate" : "Exchange rate"}
+    </button>;
+  }
+
+  function addFee() {
+    setLines((current) => {
+      const blank = current.findIndex((line) => !line.accountId && !line.memo);
+      const fee = { ...blankLine(), memo: "Stated fee", exchangeRole: "fee" as const };
+      return blank === -1 ? [...current, fee] : current.map((line, index) => index === blank ? fee : line);
+    });
+  }
+
+  function exchangeRateControl() {
+    const suggestion = rateSuggestion?.key === suggestionKey ? rateSuggestion : null;
+    return <div className="register-inline-value-controls">
+      {givenAccount && receivedAccount ? <>
+        <label>Reference exchange rate · {receivedAccount.currencyCode} per {givenAccount.currencyCode}
+          <input inputMode="decimal" value={rateInput} onChange={(event) => setExchangeRate({
+            fromCurrencyId: givenAccount.currencyId, toCurrencyId: receivedAccount.currencyId, input: event.target.value,
+          })} /></label>
+        {selectedRate?.exact?.referenceAt && <small>Selected {selectedRate.exact.referenceSource ?? "reference rate"} · {selectedRate.exact.referenceAt}</small>}
+        {suggestedRate && suggestedRate.referenceRateId !== selectedRate?.exact?.referenceRateId && <button type="button" className="secondary"
+          onClick={() => setExchangeRate({ ...suggestedRate, input: "", exact: suggestedRate })}>
+          Use {decimalRatio(unitsToDecimal(suggestedRate.toUnits, receivedAccount.scale),
+            unitsToDecimal(suggestedRate.fromUnits, givenAccount.scale))} · {suggestedRate.referenceSource ?? "Reference table"} · {suggestedRate.referenceAt}
+        </button>}
+        {!transactionAt.trim() ? <small>Enter the UTC time for a suggested rate, or enter your own rate.</small>
+          : suggestion?.error ? <small role="status">{suggestion.error}</small>
+          : suggestion?.rate === null ? <small>No reference rate found for this pair.</small> : null}
+      </> : <small>Enter the amounts given and received to set the rate direction.</small>}
+    </div>;
+  }
+
+  function spreadAmount() {
+    return calculatedExchange && receivedAccount
+      ? `${unitsToGroupedDecimal(String(calculatedExchange.spread), receivedAccount.scale)} ${receivedAccount.currencyCode}` : "—";
+  }
+
+  function spreadAccountField() {
+    return <AccountCombobox label="Spread account" placeholder="Choose spread account" value={spreadAccountId}
+      choices={spreadChoices} onChange={setSpreadAccountId} />;
+  }
+
+  function registerSpreadRow() {
+    return <tr className="register-inline-line auto-balanced"><td /><td>Spread <small>Calculated</small></td>
+      <td /><td className="amount">{spreadAmount()}</td><td>{spreadAccountField()}</td><td /><td /></tr>;
+  }
+
   function synchronizeLine(line: EditableLine, nextValuationCurrencyId = resolvedValuationCurrencyId) {
     const account = accountMap.get(Number(line.accountId));
     if (account?.currencyId === nextValuationCurrencyId) return { ...line, value: line.amount,
@@ -878,6 +1077,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function rebalanceLines(current: EditableLine[], nextValuationCurrencyId = resolvedValuationCurrencyId) {
+    if (useExchangeFormat && exchangeShape(current)) return current;
     const balanceIndex = current.findIndex((line) => line.autoBalance);
     if (balanceIndex < 0) return current;
     const otherTotal = sumDecimals(current.filter((_, index) => index !== balanceIndex).map((line) => line.value));
@@ -916,6 +1116,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             ? "implied" : line.rateSource,
           autoBalance: consumeBlank || manualValue ? false : line.autoBalance }) : line);
       if (consumeBlank) updated.push({ ...blankLine(), autoBalance: true });
+      if (useExchangeFormat && exchangeShape(updated) && current[index]?.autoBalance && chosenAccount) {
+        updated[index] = { ...updated[index], amount: "", value: "", autoBalance: false };
+      }
       return rebalanceLines(updated);
     });
   }
@@ -966,6 +1169,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       { ...blankLine(), autoBalance: true }]));
   }
 
+  const visibleLines = isExchange && shape
+    ? lines.map((line, index) => ({ line, index })).filter(({ index }) =>
+      shape.movements.some((entry) => entry.index === index) || shape.expenses.some((entry) => entry.index === index))
+    : lines.map((line, index) => ({ line, index }));
   const activeLines = isRegisterEdit && lines.at(-1)?.autoBalance
     && !lines.at(-1)?.accountId && !lines.at(-1)?.amount && !lines.at(-1)?.value && !lines.at(-1)?.memo
     ? lines.slice(0, -1) : lines;
@@ -1018,10 +1225,12 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const balanced = valueTotal === "0";
   const unassignedBalancingLine = isRegisterEdit && lines.at(-1)?.autoBalance
     && Boolean(lines.at(-1)?.value) && !lines.at(-1)?.accountId;
-  const canSubmit = Boolean(date && valuationCurrency && hasEnoughLines
+  const canSubmit = isExchange ? Boolean(date && calculatedExchange && !exchangeError)
+    : Boolean(date && valuationCurrency && hasEnoughLines
     && firstIncompleteLine < 0 && valueWithoutAmountLine < 0 && signMismatchLine < 0
     && invalidRateLine < 0 && balanced);
-  const liveStatus = !valuationCurrency ? "Choose the transaction value currency."
+  const liveStatus = isExchange ? exchangeError || `Exchange balances in ${receivedAccount?.currencyCode}.`
+    : !valuationCurrency ? "Choose the transaction value currency."
     : unassignedBalancingLine ? `Assign an account to the ${lines.at(-1)?.value} ${valuationCurrency.code} balancing line.`
     : firstIncompleteLine >= 0 ? `Complete the account, amount, and value for split ${firstIncompleteLine + 1}.`
     : !hasEnoughLines ? "Add a balancing split; only a zero-value quantity adjustment may contain one split."
@@ -1033,9 +1242,39 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   async function submit(event?: FormEvent) {
     event?.preventDefault();
-    if (!canSubmit || !valuationCurrency) { setError(liveStatus); return; }
+    if (!canSubmit) { setError(liveStatus); return; }
     setBusy(true); setError("");
     try {
+      if (isExchange && given && received && givenAccount && receivedAccount && calculatedExchange && outputRate) {
+        const posting = (line: EditableLine, scale: number, valueUnits?: bigint) => {
+          const amountUnits = decimalToUnits(line.amount, scale);
+          return { id: line.id, accountId: Number(line.accountId), amountUnits,
+            valueUnits: valueUnits == null ? amountUnits : String(valueUnits), memo: line.memo };
+        };
+        const fee = shape?.fee;
+        const spread = String(calculatedExchange.spread);
+        const memo = storedSpread?.memo;
+        const payloadLines = [
+          posting(given.line, givenAccount.scale, calculatedExchange.givenValue),
+          posting(received.line, receivedAccount.scale),
+          ...(fee?.account ? [posting(fee.line, fee.account.scale, calculatedExchange.feeValue)] : []),
+          { id: storedSpread?.id ?? null, accountId: Number(spreadAccountId), amountUnits: spread,
+            valueUnits: spread, memo: memo && !spreadMemo.test(memo) ? `Spread · ${memo}` : memo || "Spread" },
+        ];
+        const { fromCurrencyId, toCurrencyId, fromUnits, toUnits } = outputRate;
+        const saved = await api<{ transactionId: number }>(initialTransaction
+          ? `/transactions/${initialTransaction.id}` : "/transactions", {
+          method: initialTransaction ? "PATCH" : "POST", body: JSON.stringify({
+            description, transactionDate: date, transactionAt: transactionAt.trim() || null,
+            valuationCurrencyId: receivedAccount.currencyId, lineItems: payloadLines,
+            rates: [{ fromCurrencyId, toCurrencyId, fromUnits, toUnits }], post: true,
+          }),
+        }, token);
+        await onSaved({ transactionId: saved.transactionId,
+          lineItems: payloadLines.map((line) => ({ id: line.id, accountId: line.accountId })) });
+        return;
+      }
+      if (!valuationCurrency) throw new Error(liveStatus);
       const payloadLines = activeLines.map((line) => {
         const account = accountMap.get(Number(line.accountId));
         if (!account) throw new Error("Choose an account for every line.");
@@ -1077,7 +1316,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function registerEditValueRow(line: EditableLine, index: number) {
-    if (!showValuationDetails || (line.autoBalance && !line.amount && !line.value)) return null;
+    if (isExchange || !showValuationDetails || (line.autoBalance && !line.amount && !line.value)) return null;
     const lineAccount = accountMap.get(Number(line.accountId));
     const isNative = Boolean(lineAccount && lineAccount.currencyId === resolvedValuationCurrencyId);
     const amount = decimalParts(line.amount);
@@ -1143,7 +1382,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           <button type="button" className="link-button" onClick={() => setShowDateEditor(false)}>Done</button>
         </div>
       </td></tr>}
-      {activeLines.map((line, index) => {
+      {(isExchange ? visibleLines : activeLines.map((line, index) => ({ line, index }))).map(({ line, index }) => {
         const isSelectedAccountLine = line.id === initialLineItemId;
         const isThisAccount = Number(line.accountId) === initialAccountId;
         const links = paymentLinks.filter((link) => link.lineItemId === line.id);
@@ -1161,7 +1400,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         return <Fragment key={line.id ?? `new-${index}`}>
           <tr className={`register-inline-line register-transaction-card-line ${isSelectedAccountLine ? "register-context-line" : ""} ${line.autoBalance ? "auto-balanced" : ""}`}>
             <td><span className="register-line-marker" aria-hidden="true">↳</span></td>
-            <td><input aria-label={`Memo for line ${index + 1}`} value={line.memo}
+            <td>{exchangePostingLabel(index)}<input aria-label={`Memo for line ${index + 1}`} value={line.memo}
               onChange={(event) => updateLine(index, { memo: event.target.value })}
               placeholder={line.autoBalance ? "New line or balancing line" : isSelectedAccountLine ? "Memo for this account line" : "Memo"} />
               {onBrowseTag && line.id != null && <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
@@ -1170,12 +1409,13 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <td>{!isThisAccount && registerMovementInput(line, index)}</td>
             <td><div className="split-account-field">
               <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId}
-                choices={accountChoices} placeholder={line.autoBalance ? "Unassigned — choose account" : undefined}
+                choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} placeholder={line.autoBalance ? "Unassigned — choose account" : undefined}
                 onChange={(accountId) => updateLine(index, { accountId })} />
               {!line.autoBalance && !isSelectedAccountLine && <button type="button" className="quiet"
                 aria-label={`Remove line ${index + 1}`}
                 onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>}
             </div>
+              {exchangeSpreadChoice(index)}
               {isSelectedAccountLine && initialAccount && <small>Opened from {fullNames.get(initialAccount.id) ?? initialAccount.name}</small>}
               {line.autoBalance && line.value && <small>Automatic balancing posting to {line.accountId
                 ? fullNames.get(Number(line.accountId)) ?? "the designated suspense account"
@@ -1185,16 +1425,21 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           {registerEditValueRow(line, index)}
         </Fragment>;
       })}
+      {isExchange && registerSpreadRow()}
+      {isExchange && showValuationDetails && <tr className="register-inline-value-row"><td colSpan={7}>{exchangeRateControl()}</td></tr>}
       <tr className="register-inline-actions-row"><td className="register-inline-add-cell">
-        <button type="button" className="register-inline-add-line" onClick={addBalancingLine}>
-          <span aria-hidden="true">↳</span> Add line</button>
+        {(!isExchange || !shape || shape.expenses.length === 0) && <button type="button" className="register-inline-add-line"
+          onClick={isExchange && shape ? addFee : addBalancingLine}>
+          <span aria-hidden="true">↳</span> {isExchange && shape ? "Add stated fee" : "Add line"}</button>}
       </td><td colSpan={6}>
         <div className="register-inline-actions">
           {error && <span className="register-inline-error">{error}</span>}
-          <button type="button" className="secondary" aria-expanded={showValuationDetails}
+          {exchangeFormatAction()}
+          {exchangeFormatAction()}
+        {isExchange ? exchangeRateToggle() : <button type="button" className="secondary" aria-expanded={showValuationDetails}
             onClick={() => setShowValuationDetails((current) => !current)}>
-            {showValuationDetails ? "Hide values, rates, currencies" : "Show values, rates, currencies"}</button>
-          {showValuationDetails && <label className="register-inline-currency">Transaction value currency<select required value={valuationCurrencyId}
+            {showValuationDetails ? "Hide values, rates, currencies" : "Show values, rates, currencies"}</button>}
+          {!isExchange && showValuationDetails && <label className="register-inline-currency">Transaction value currency<select required value={valuationCurrencyId}
             disabled={paymentLinks.length > 0}
             onChange={(event) => {
               const nextId = event.target.value ? Number(event.target.value) : "";
@@ -1230,7 +1475,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         ? signedAccountMovementDecimal(currentAccountTotal, initialAccount) : null}</td>
       <td /><td><span className="register-new-label">New transaction</span></td><td /><td />
     </tr>
-    {lines.map((line, index) => {
+    {visibleLines.map(({ line, index }) => {
       const lineAccount = accountMap.get(Number(line.accountId));
       const isThisAccount = Number(line.accountId) === initialAccountId;
       const isNative = Boolean(lineAccount && lineAccount.currencyId === resolvedValuationCurrencyId);
@@ -1247,21 +1492,21 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       return <Fragment key={index}>
         <tr className={`register-inline-line ${line.autoBalance ? "auto-balanced" : ""}`}>
           <td><span className="register-line-marker" aria-hidden="true">↳</span></td>
-          <td><input aria-label={`Memo for line ${index + 1}`} value={line.memo}
+          <td>{exchangePostingLabel(index)}<input aria-label={`Memo for line ${index + 1}`} value={line.memo}
             onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" /></td>
           <td>{isThisAccount && registerMovementInput(line, index)}</td>
           <td>{!isThisAccount && registerMovementInput(line, index)}</td>
           <td><div className="split-account-field">{index === 0 && initialAccount
             ? <span className="register-fixed-account">{fullNames.get(initialAccount.id) ?? initialAccount.name}</span>
             : <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId}
-                choices={accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />}
+                choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />}
             <button type="button" className="quiet" aria-label={`Remove line ${index + 1}`}
               disabled={index === 0 || lines.length <= 1}
               onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>
           </div></td>
           <td /><td />
         </tr>
-        {showValuationDetails && <tr className="register-inline-value-row"><td /><td colSpan={6}>
+        {!isExchange && showValuationDetails && <tr className="register-inline-value-row"><td /><td colSpan={6}>
           <div className="register-inline-value-controls">
             <label>Value in {valueCurrencyCode}<input inputMode="decimal" disabled={isNative} value={line.value}
               onChange={(event) => updateLine(index, { value: event.target.value })} /></label>
@@ -1284,21 +1529,24 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         </td></tr>}
       </Fragment>;
     })}
+    {isExchange && registerSpreadRow()}
+    {isExchange && showValuationDetails && <tr className="register-inline-value-row"><td colSpan={7}>{exchangeRateControl()}</td></tr>}
     <tr className="register-inline-actions-row"><td /><td colSpan={6}>
       <div className="register-inline-actions">
-        <button type="button" className="secondary" onClick={addBalancingLine}>＋ Add line</button>
-        <label className="register-inline-currency">Value currency<select required value={valuationCurrencyId}
+        {(!isExchange || !shape || shape.expenses.length === 0) && <button type="button" className="secondary"
+          onClick={isExchange && shape ? addFee : addBalancingLine}>{isExchange && shape ? "Add stated fee" : "＋ Add line"}</button>}
+        {!isExchange && <label className="register-inline-currency">Value currency<select required value={valuationCurrencyId}
           onChange={(event) => {
             const nextId = event.target.value ? Number(event.target.value) : "";
             setValuationCurrencyId(nextId);
             setLines((current) => rebalanceLines(current.map((candidate) => synchronizeLine(candidate, Number(nextId))), Number(nextId)));
           }}><option value="">Choose currency…</option>
-          <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>
+          <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}
         <label>UTC time (optional)<input aria-label="Transaction UTC time" value={transactionAt}
           onChange={(event) => setTransactionAt(event.target.value)} placeholder="YYYY-MM-DDTHH:mm:ssZ" /></label>
-        <button type="button" className="link-button" aria-expanded={showValuationDetails}
+        {isExchange ? exchangeRateToggle() : <button type="button" className="link-button" aria-expanded={showValuationDetails}
           onClick={() => setShowValuationDetails((current) => !current)}>
-          {showValuationDetails ? "Hide values & rates" : "Values & rates"}</button>
+          {showValuationDetails ? "Hide values & rates" : "Values & rates"}</button>}
         <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
         {error && <span className="register-inline-error">{error}</span>}
         <button type="button" className="link-button" onClick={onCancel}>Cancel</button>
@@ -1315,20 +1563,22 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         <label>UTC time (optional)<input value={transactionAt} onChange={(event) => setTransactionAt(event.target.value)}
           placeholder="YYYY-MM-DDTHH:mm:ssZ" /></label>
         <label>Description<input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What happened?" /></label>
-        <label>Value currency<select required value={valuationCurrencyId}
+        {!isExchange && <label>Value currency<select required value={valuationCurrencyId}
           onChange={(event) => {
             const nextId = event.target.value ? Number(event.target.value) : "";
             setValuationCurrencyId(nextId);
             setLines((current) => rebalanceLines(current.map((line) => synchronizeLine(line, Number(nextId))), Number(nextId)));
           }}>
           <option value="">Choose currency…</option>
-          <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label></div>
-      <div className="transaction-editor-toolbar"><div><strong>Transaction splits</strong><small>Each row is one posting under this transaction.</small></div>
-        <button type="button" className="secondary" aria-expanded={showValuationDetails}
+          <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}</div>
+      <div className="transaction-editor-toolbar"><div><strong>{isExchange ? "Currency exchange" : "Transaction splits"}</strong>
+        <small>{isExchange ? "One exchange rate determines the spread." : "Each row is one posting under this transaction."}</small></div>
+        {isExchange ? exchangeRateToggle() : <button type="button" className="secondary" aria-expanded={showValuationDetails}
           onClick={() => setShowValuationDetails((current) => !current)}>
-          {showValuationDetails ? "Hide values & rates" : "Show values & rates"}</button></div>
+          {showValuationDetails ? "Hide values & rates" : "Show values & rates"}</button>}</div>
+      {isExchange && showValuationDetails && exchangeRateControl()}
       <div className="line-editor transaction-split-group standard-transaction-splits"><div className="line-head"><span>Memo</span><span>Account</span><span>Debit</span><span>Credit</span></div>
-        {lines.map((line, index) => {
+        {visibleLines.map(({ line, index }) => {
           const account = accountMap.get(Number(line.accountId));
           const isNative = Boolean(account && account.currencyId === resolvedValuationCurrencyId);
           const amount = decimalParts(line.amount);
@@ -1342,9 +1592,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           const inverseRateUnits = exchangeRateUnits(oppositeRateDirection(line.rateDirection),
             valueCurrencyCode, amountCurrencyCode);
           return <div className={`transaction-split ${line.autoBalance ? "auto-balanced" : ""}`} key={index}><div className="line-grid">
-            <input value={line.memo} onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" />
+            <div>{exchangePostingLabel(index)}<input value={line.memo} onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" /></div>
             <div className="split-account-field"><AccountCombobox label={`Account for split ${index + 1}`} value={line.accountId}
-              choices={accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />
+              choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />
+              {exchangeSpreadChoice(index)}
               <button type="button" className="quiet" aria-label={`Remove split ${index + 1}`} disabled={lines.length <= 1}
                 onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>
             </div>
@@ -1353,7 +1604,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <input inputMode="decimal" aria-label={`Credit for line ${index + 1}`} value={amountForSide(line.amount, "credit")}
               onChange={(event) => updateLineAmount(index, "credit", event.target.value)} />
           </div>
-          {showValuationDetails && <div className="line-value-rate"><label>Value in {valuationCurrency?.code ?? "value currency"}
+          {!isExchange && showValuationDetails && <div className="line-value-rate"><label>Value in {valuationCurrency?.code ?? "value currency"}
             <input inputMode="decimal" disabled={isNative} value={line.value}
               onChange={(event) => updateLine(index, { value: event.target.value })} /></label>
             <label>Exchange rate<span className="rate-input-group"><input inputMode="decimal"
@@ -1379,8 +1630,13 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
                 <option value="value">value</option><option value="amount">amount</option></select></span>}</label></div>}
           </div>;
         })}
-        <button type="button" className="add-split-row" onClick={addBalancingLine}><span>＋</span>
-          Add another split <small>The balancing debit or credit will be entered automatically</small></button>
+        {isExchange && <div className="transaction-split auto-balanced"><div className="line-grid">
+          <span>Spread <small>Calculated</small></span><div>{spreadAccountField()}</div><span>{spreadAmount()}</span>
+        </div></div>}
+        {(!isExchange || !shape || shape.expenses.length === 0) && <button type="button" className="add-split-row"
+          onClick={isExchange && shape ? addFee : addBalancingLine}><span>＋</span>
+          {isExchange && shape ? "Add stated fee" : <>Add another split
+            <small>The balancing debit or credit will be entered automatically</small></>}</button>}
       </div>
       <p className={`transaction-live-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</p>
       {error && <p className="error">{error}</p>}

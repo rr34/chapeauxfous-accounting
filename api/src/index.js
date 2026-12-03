@@ -23,7 +23,7 @@ import {
   listTransactions, listTransactionsPage, recordAccountView, updateAccount, updateTransaction, verifyAllPostedTransactions,
 } from "./accounting.js";
 import { createCurrency, listCurrencies, updateCurrency } from "./currencies.js";
-import { exchangeRateSortKeys, listExchangeRatesPage } from "./reference-rates.js";
+import { exchangeRateSortKeys, listExchangeRatesPage, suggestExchangeRate } from "./reference-rates.js";
 import { createRateSource, importRateSourceCsv, listRateSources, updateRateSource } from "./exchange-rate-sources.js";
 import { commitAccountDeletion, previewAccountDeletion } from "./account-delete.js";
 import { commitTransactionDeletion, previewTransactionDeletion } from "./transaction-delete.js";
@@ -266,6 +266,19 @@ app.get("/api/exchange-rates", requireAuth, async (req, res, next) => {
       type: query.data.type, cursorRateId: query.data.cursor, sourceId: query.data.sourceId,
       sort: query.data.sort, direction: query.data.direction,
     }));
+  } catch (error) { next(error); }
+});
+
+const exchangeRateSuggestionQuery = z.object({
+  fromCurrencyId: rateListId, toCurrencyId: rateListId,
+  at: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/),
+}).refine((input) => input.fromCurrencyId !== input.toCurrencyId);
+
+app.get("/api/exchange-rates/suggestion", requireAuth, async (req, res, next) => {
+  try {
+    const query = exchangeRateSuggestionQuery.safeParse(req.query);
+    if (!query.success) return res.status(400).json({ message: "Choose two currencies and enter the transaction time in UTC." });
+    res.json({ rate: await suggestExchangeRate(pool, req.auth.personId, query.data) });
   } catch (error) { next(error); }
 });
 
