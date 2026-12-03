@@ -1295,10 +1295,12 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     absorbedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     dateGapDays: z.number().int().min(0).max(3),
     amountUnits: z.string().regex(/^-?\d+$/),
-    movedLineItemId: z.number().int().positive(),
-    retainedAccountId: z.number().int().positive(),
+    valuationCurrencyCode: z.string().min(1).describe("Currency of the merged transaction's posting values."),
+    movedLineItemId: z.number().int().positive().describe("First moved posting outside suspense."),
+    movedLineItemIds: z.array(z.number().int().positive()).min(1).describe("All surviving posting IDs moved from the absorbed transaction."),
+    retainedAccountId: z.number().int().positive().describe("First account outside suspense on the retained side."),
     retainedAccountName: z.string().min(1),
-    absorbedAccountId: z.number().int().positive(),
+    absorbedAccountId: z.number().int().positive().describe("First account outside suspense on the absorbed side."),
     absorbedAccountName: z.string().min(1),
     retainedTransactionObject: z.object({
       objectType: z.literal("accounting.transaction"),
@@ -1309,7 +1311,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       state: z.enum(["draft", "posted", "voided"]),
       valuationCurrencyCode: z.string().min(1),
-      accountIds: z.array(z.number().int().positive()).length(2),
+      accountIds: z.array(z.number().int().positive()).min(2),
     }),
     transaction: transactionSchema,
     completionNote: z.string().min(1),
@@ -2852,7 +2854,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
 
   registerTool("merge_suspense_transfer_pair", {
     title: "Merge exact suspense transfer pair",
-    description: "Use only after the user chooses which of two imported transactions should survive. Accounting revalidates that the two identified open suspense questions are exact opposite same-currency amounts no more than three calendar days apart. It moves the absorbed transaction's real statement posting into the retained transaction, removes the cancelling suspense postings, redirects import provenance, and preserves the absorbed transaction's original ID, date, description, and source identity as merge evidence. The retained transaction supplies the final date and header; both real statement postings, line IDs, reconciliation states, and evidence remain connected in one transfer.",
+    description: "Use after the user chooses which transaction supplies the surviving date and header. The two identified open suspense lines must be exact opposites in the same suspense account and no more than three calendar days apart. The sides must post to different accounts outside suspense. Other postings can have different currencies and multiple accounts. Accounting requires a common valuation currency or one side posted entirely in the suspense currency, and the exchange values must balance exactly. It moves all remaining postings from the absorbed transaction, preserves their native amounts, line identities, reconciliation states, and evidence, and records the absorbed transaction's original identity and source. The result lists all moved line IDs and the merged valuation currency.",
     inputSchema: {
       line_item_ids: z.array(positiveInteger("Open suspense accounting-question ID.")).length(2),
       retained_transaction_id: positiveInteger("One selected pair transaction whose date and header should survive."),
@@ -2878,9 +2880,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       displayName: `${merged.transaction.date} · ${merged.transaction.description || `Transaction #${merged.transaction.id}`}`,
       date: merged.transaction.date,
       state: merged.transaction.state,
-      valuationCurrencyCode: merged.transaction.lineItems.find((line) =>
-        line.currencyId === merged.transaction.valuationCurrencyId)?.currencyCode
-        ?? merged.transaction.lineItems[0].currencyCode,
+      valuationCurrencyCode: merged.valuationCurrencyCode,
       accountIds: [...new Set(merged.transaction.lineItems.map((line) => line.accountId))],
     };
     return {
@@ -2890,7 +2890,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       effectReceipt: effectReceipt("merge_suspense_transfer_pair",
         { line_item_ids, retained_transaction_id }, "updated", [
           { type: "transaction", id: merged.retainedTransactionId },
-          { type: "line_item", id: merged.movedLineItemId },
+          ...merged.movedLineItemIds.map((id) => ({ type: "line_item", id })),
         ]),
     };
   }));

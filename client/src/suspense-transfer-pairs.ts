@@ -22,30 +22,25 @@ function calendarDay(value: string) {
   return Math.floor(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 86400000);
 }
 
-function uniqueCounterpart(candidate: SuspenseTransferCandidate) {
-  const ids = [...new Set(candidate.counterpartAccountIds)];
-  return ids.length === 1 ? ids[0] : null;
-}
-
 export function findUnambiguousSuspenseTransferPairs(
   candidates: SuspenseTransferCandidate[],
 ): SuspenseTransferPair[] {
   const eligible = candidates.filter((candidate) => {
     try {
       return BigInt(candidate.amountUnits) !== 0n && calendarDay(candidate.date) != null
-        && uniqueCounterpart(candidate) != null;
+        && candidate.counterpartAccountIds.length > 0;
     } catch {
       return false;
     }
   });
   const matches = new Map<number, Array<{ candidate: SuspenseTransferCandidate; gap: number }>>();
   for (const candidate of eligible) {
-    const accountId = uniqueCounterpart(candidate);
+    const accountIds = new Set(candidate.counterpartAccountIds);
     const day = calendarDay(candidate.date) as number;
     const possible = eligible.flatMap((other) => {
       if (other.lineItemId === candidate.lineItemId
         || other.transactionId === candidate.transactionId
-        || uniqueCounterpart(other) === accountId) return [];
+        || other.counterpartAccountIds.some((id) => accountIds.has(id))) return [];
       const otherDay = calendarDay(other.date) as number;
       const gap = Math.abs(day - otherDay);
       try {

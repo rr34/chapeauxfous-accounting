@@ -32,6 +32,18 @@ test("leaves repeated equal transfers unpaired when the match is ambiguous", () 
   ]), []);
 });
 
+test("matches opposite suspense lines when one transaction has multiple counterpart accounts", () => {
+  const candidates = [
+    { ...candidate(11, 101, "2026-09-28", "-9700", 31), counterpartAccountIds: [31, 42] },
+    candidate(12, 102, "2026-09-26", "9700", 44),
+  ];
+  const expected = [{ firstLineItemId: 11, secondLineItemId: 12, dateGapDays: 2 }];
+  assert.deepEqual(findUnambiguousSuspenseTransferPairs(candidates), expected);
+  assert.deepEqual(findSelectedSuspenseTransferPairs(candidates, [[11, 12]]), expected);
+  candidates[1].counterpartAccountIds = [42];
+  assert.deepEqual(findUnambiguousSuspenseTransferPairs(candidates), []);
+});
+
 test("accepts the selected exact pair when automatic matching is ambiguous", () => {
   const candidates = [
     candidate(11, 101, "2026-09-28", "-9700", 31),

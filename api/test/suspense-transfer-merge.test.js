@@ -8,16 +8,16 @@ process.env.MYSQL_DATABASE = "accounting_test";
 
 const { mergeSuspenseTransferPair } = await import("../src/suspense-transfer-merge.js");
 
-function mergeFixture() {
+function mergeFixture({ foreign = false, retainedId = 81, fractional = false, conflictingValue = false } = {}) {
   const selected = [
     { line_item_id: "901", transaction_id: "81", amount_units: "-9700", value_units: "-9700",
       account_id: "30", reconciliation_state: "unreconciled", account_currency_id: "1", is_suspense: 1,
-      TransactionDate: "2026-09-28", description: "CAPITAL ONE ONLINE PYMT", valuation_currency_id: "1",
+      TransactionDate: "2026-09-28", description: "CAPITAL ONE ONLINE PYMT", valuation_currency_id: "1", valuation_currency_code: "USD",
       TransactionState: "posted", reversal_of_transaction_id: null, source_system: "statement",
       source_id: "capone-1", source_fingerprint: "a".repeat(64), is_open: 1 },
     { line_item_id: "903", transaction_id: "82", amount_units: "9700", value_units: "9700",
       account_id: "30", reconciliation_state: "unreconciled", account_currency_id: "1", is_suspense: 1,
-      TransactionDate: "2026-09-26", description: "CAPITAL ONE PAYMENT", valuation_currency_id: "1",
+      TransactionDate: "2026-09-26", description: "CAPITAL ONE PAYMENT", valuation_currency_id: "1", valuation_currency_code: "USD",
       TransactionState: "posted", reversal_of_transaction_id: null, source_system: "statement",
       source_id: "checking-1", source_fingerprint: "b".repeat(64), is_open: 1 },
   ];
@@ -37,15 +37,38 @@ function mergeFixture() {
     { line_item_id: "904", amount_units: "-9700", value_units: "-9700", account_id: "44",
       account_owner_person_id: "7", account_currency_id: "1", is_placeholder: 0 },
   ];
+  const rates = [];
+  if (foreign) {
+    Object.assign(selected[1], { valuation_currency_id: "2", valuation_currency_code: "CAD", value_units: null });
+    Object.assign(originalLines[2], { value_units: null });
+    Object.assign(originalLines[3], { account_currency_id: "2", amount_units: "-12995", value_units: "-12995" });
+    originalLines.push({ line_item_id: "905", transaction_id: "82", account_id: "45", amount_units: "-100",
+      value_units: "-100", memo: "Transfer fee", account_currency_id: "2", AccountName: "Bank fees" });
+    rates.push({ xrate_id: 71, transaction_id: "82", xrate_type: "transaction", from_units: "9700",
+      from_currency_id: "1", to_units: "13095", to_currency_id: "2" });
+    mergedLines[0].value_units = "13095";
+    Object.assign(mergedLines[1], { ...originalLines[3], account_owner_person_id: "7" });
+    mergedLines.push({ ...originalLines[4], account_owner_person_id: "7", is_placeholder: 0 });
+    if (fractional) {
+      originalLines[1].amount_units = originalLines[1].value_units = "9699";
+      originalLines.splice(2, 0, { line_item_id: "906", transaction_id: "81", account_id: "46", amount_units: "1",
+        value_units: "1", memo: null, account_currency_id: "1", AccountName: "Adjustment" });
+    }
+  }
+  if (conflictingValue) selected[1].value_units = originalLines[2].value_units = "9600";
   const writes = [];
   const queryCalls = [];
   const responses = [
-    [selected], [[]], [originalLines], [[]], [[]],
+    [selected], [[]], [originalLines], [rates], [[]],
     [{ insertId: 1 }], [{ affectedRows: 0 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
     [{ affectedRows: 2 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
-    [[{ transaction_id: "81", owner_person_id: "7", valuation_currency_id: "1", TransactionState: "posted" }]],
-    [mergedLines], [[]],
+    [[{ transaction_id: String(retainedId), owner_person_id: "7", valuation_currency_id: foreign ? "2" : "1", TransactionState: "posted" }]],
+    [mergedLines], [rates],
   ];
+  if (foreign) {
+    // One extra posting on the CAD side, plus a value rewrite and rate move when retaining the USD header.
+    responses.splice(10, 0, ...Array.from({ length: retainedId === 81 ? 3 : 0 }, () => [{ affectedRows: 1 }]));
+  }
   const connection = {
     async beginTransaction() { writes.push("BEGIN"); },
     async commit() { writes.push("COMMIT"); },
@@ -61,8 +84,8 @@ function mergeFixture() {
     },
   };
   const readResponses = [
-    [[{ transaction_id: "81", TransactionDate: "2026-09-28", TransactionAtUtc: null,
-      description: "CAPITAL ONE ONLINE PYMT", TransactionState: "posted", valuation_currency_id: "1" }]],
+    [[{ transaction_id: String(retainedId), TransactionDate: retainedId === 81 ? "2026-09-28" : "2026-09-26", TransactionAtUtc: null,
+      description: "CAPITAL ONE ONLINE PYMT", TransactionState: "posted", valuation_currency_id: foreign ? "2" : "1" }]],
     [[
       { line_item_id: "902", amount_units: "9700", value_units: "9700", reconciliation_state: "unreconciled",
         reconciled_at: null, memo: null, account_id: "31", AccountName: "CC CapOne x7334",
@@ -78,6 +101,14 @@ function mergeFixture() {
       absorbed_source_id: "checking-1", absorbed_source_fingerprint: "b".repeat(64),
       created_at: "2026-11-17T12:00:00.000Z" }]],
   ];
+  if (foreign) {
+    const [readLines] = readResponses[1];
+    readLines[0].value_units = "13095";
+    Object.assign(readLines[1], { amount_units: "-12995", value_units: "-12995", account_currency_id: "2", CurrencyAbbreviation: "CAD" });
+    readLines.push({ ...readLines[1], line_item_id: "905", account_id: "45", AccountName: "Bank fees",
+      amount_units: "-100", value_units: "-100", memo: "Transfer fee" });
+    readResponses[3] = [rates];
+  }
   const pool = {
     async getConnection() { return connection; },
     async query(sql) {
@@ -110,8 +141,44 @@ test("merges exact opposite suspense imports into the user-selected transaction"
   assert.match(copyTags.sql, /ON DUPLICATE KEY UPDATE/);
   assert.deepEqual(fixture.queryCalls.find((call) =>
     call.sql.startsWith("UPDATE line_items SET transaction_id = ?, memo = ?"))?.params,
-  [81, "Imported checking memo\nCAPITAL ONE PAYMENT", 904]);
+  [81, "Imported checking memo\nCAPITAL ONE PAYMENT", "-9700", 904]);
   assert.ok(fixture.writes.some((sql) => sql.includes("DELETE FROM transactions")));
   assert.deepEqual(fixture.writes.filter((entry) => ["BEGIN", "COMMIT", "ROLLBACK", "RELEASE"].includes(entry)),
     ["BEGIN", "COMMIT", "RELEASE"]);
+});
+
+test("retains either header while merging a USD suspense match into CAD with a fee and a legacy rate", async () => {
+  for (const retainedId of [81, 82]) {
+    const fixture = mergeFixture({ foreign: true, retainedId });
+    const merged = await mergeSuspenseTransferPair({
+      pool: fixture.pool, personId: 7, lineItemIds: [901, 903], retainedTransactionId: retainedId,
+    });
+    assert.equal(merged.retainedTransactionId, retainedId);
+    assert.equal(merged.transaction.valuationCurrencyId, 2);
+    assert.equal(merged.valuationCurrencyCode, "CAD");
+    assert.deepEqual(merged.movedLineItemIds, retainedId === 81 ? [904, 905] : [902]);
+    assert.deepEqual(merged.transaction.lineItems.map((line) => [line.amountUnits, line.valueUnits]),
+      [["9700", "13095"], ["-12995", "-12995"], ["-100", "-100"]]);
+    const findParams = (prefix) => fixture.queryCalls.filter((call) => call.sql.startsWith(prefix)).map((call) => call.params);
+    assert.deepEqual(findParams("UPDATE transactions SET valuation_currency_id"), [[2, retainedId, 7]]);
+    assert.deepEqual(findParams("UPDATE xrates SET transaction_id"), retainedId === 81 ? [[81, 7, [71]]] : []);
+    assert.deepEqual(findParams("UPDATE line_items SET value_units"), retainedId === 81 ? [["13095", 902]] : []);
+    assert.deepEqual(findParams("UPDATE line_items SET transaction_id"), retainedId === 81
+      ? [[81, "Imported checking memo\nCAPITAL ONE PAYMENT", "-12995", 904], [81, "Transfer fee", "-100", 905]]
+      : [[82, "CAPITAL ONE ONLINE PYMT", "13095", 902]]);
+    assert.equal(fixture.responses.length, 0);
+    assert.equal(fixture.readResponses.length, 0);
+    assert.ok(fixture.writes.includes("COMMIT"));
+  }
+});
+
+test("rolls back when merging the matched suspense lines would require rounding or lose value", async () => {
+  for (const options of [{ foreign: true, fractional: true }, { conflictingValue: true }]) {
+    const fixture = mergeFixture(options);
+    await assert.rejects(mergeSuspenseTransferPair({
+      pool: fixture.pool, personId: 7, lineItemIds: [901, 903], retainedTransactionId: 81,
+    }), { code: "SUSPENSE_TRANSFER_VALUE_MISMATCH" });
+    assert.ok(fixture.writes.includes("ROLLBACK"));
+    assert.ok(fixture.queryCalls.every((call) => call.sql.startsWith("SELECT")));
+  }
 });

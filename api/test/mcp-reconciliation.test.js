@@ -121,19 +121,22 @@ test("the MCP exposes grounded multi-statement context and reference prices", as
       return {
         retainedTransactionId: 81, absorbedTransactionId: 82,
         retainedDate: "2026-09-28", absorbedDate: "2026-09-26", dateGapDays: 2,
-        amountUnits: "-9700", movedLineItemId: 904,
+        amountUnits: "-9700", valuationCurrencyCode: "CAD", movedLineItemId: 904, movedLineItemIds: [904, 905],
         retainedAccountId: 31, retainedAccountName: "CC CapOne x7334",
         absorbedAccountId: 44, absorbedAccountName: "Checking",
         transaction: {
           id: 81, date: "2026-09-28", transactionAt: null,
-          description: "CAPITAL ONE ONLINE PYMT", state: "posted", valuationCurrencyId: 1,
+          description: "CAPITAL ONE ONLINE PYMT", state: "posted", valuationCurrencyId: 2,
           lineItems: [
-            { id: 902, amountUnits: "9700", valueUnits: "9700", reconciliationState: "unreconciled",
+            { id: 902, amountUnits: "9700", valueUnits: "13095", reconciliationState: "unreconciled",
               reconciledAt: null, memo: null, accountId: 31, accountName: "CC CapOne x7334",
               currencyId: 1, currencyCode: "USD", scale: 2, tags: [] },
-            { id: 904, amountUnits: "-9700", valueUnits: "-9700", reconciliationState: "cleared",
+            { id: 904, amountUnits: "-9700", valueUnits: "-12995", reconciliationState: "cleared",
               reconciledAt: null, memo: null, accountId: 44, accountName: "Checking",
               currencyId: 1, currencyCode: "USD", scale: 2, tags: [] },
+            { id: 905, amountUnits: "-100", valueUnits: "-100", reconciliationState: "unreconciled",
+              reconciledAt: null, memo: null, accountId: 45, accountName: "Bank fees",
+              currencyId: 2, currencyCode: "CAD", scale: 2, tags: [] },
           ],
           rates: [],
         },
@@ -225,7 +228,10 @@ test("the MCP exposes grounded multi-statement context and reference prices", as
     line_item_ids: [901, 903], retained_transaction_id: 81,
   } });
   assert.equal(merged.structuredContent.retainedTransactionObject.objectRole, "merged_transfer");
-  assert.deepEqual(merged.structuredContent.retainedTransactionObject.accountIds, [31, 44]);
+  assert.deepEqual(merged.structuredContent.retainedTransactionObject.accountIds, [31, 44, 45]);
+  assert.equal(merged.structuredContent.retainedTransactionObject.valuationCurrencyCode, "CAD");
+  assert.deepEqual(merged.structuredContent.movedLineItemIds, [904, 905]);
+  assert.deepEqual(merged.structuredContent.effectReceipt.entityRefs.map((ref) => ref.id), [81, 904, 905]);
   assert.match(merged.structuredContent.completionNote, /absorbed 2026-09-26/);
   assert.deepEqual(seen.mergeTransfer, { pool: {}, personId: 7,
     lineItemIds: [901, 903], retainedTransactionId: 81 });

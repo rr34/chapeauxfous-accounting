@@ -44,7 +44,7 @@ const descriptions = {
   list_accounting_question_objects: read("Find owner-scoped accounting question objects by status, audience, account, or exact line-item ID."),
   open_accounting_question: mutate("Mark one existing suspense posting as an open accounting question without changing its amount.", ["CREATE"]),
   resolve_accounting_question: mutate("Assign an open suspense posting to a supported same-currency account while preserving its amount and balanced transaction.", ["UPDATE"]),
-  merge_suspense_transfer_pair: { summary: "Merge two user-confirmed exact-opposite suspense imports into one connected transfer while preserving both statement postings and the absorbed transaction's source provenance.", actionClasses: ["UPDATE", "DELETE"], effectClassifications: ["MUTATING", "DESTRUCTIVE"] },
+  merge_suspense_transfer_pair: { summary: "Merge two user-confirmed, exact-opposite suspense lines into one transfer, including supported multi-currency splits. Preserve the remaining postings and absorbed transaction's source provenance.", actionClasses: ["UPDATE", "DELETE"], effectClassifications: ["MUTATING", "DESTRUCTIVE"] },
   list_statement_import_job_objects: read("Resolve exactly one copied one-account evidence-job UUID to compact identity and related references; then call the start tool named by its handoff."),
   list_evidence_file_objects: read("Read immutable owner-scoped evidence-file identities, integrity metadata, and independently stored accounting-significance dates and amounts without returning file bytes."),
   get_statement_import_job: read("Inspect one identified statement job without starting it; omit this status read from the normal initial processing path."),

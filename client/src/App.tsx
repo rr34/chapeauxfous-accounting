@@ -2793,32 +2793,24 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   const openSuspenseQuestionIds = useMemo(() =>
     new Set(openSuspenseQuestions.filter((question) => question.accountId === account.id)
       .map((question) => question.lineItemId)), [account.id, openSuspenseQuestions]);
-  const manualTransferCandidates = useMemo(() => suspenseReviewRows.flatMap((row) => {
+  const suspenseTransferCandidates = useMemo(() => suspenseReviewRows.flatMap((row) => {
     const { entry } = row;
-    if (!openSuspenseQuestionIds.has(entry.lineItemId) || entry.purchaseEvidence || entry.splits.length !== 2) return [];
-    const counterpart = entry.splits.find((split) => split.lineItemId !== entry.lineItemId);
-    if (!counterpart || counterpart.accountId === account.id || counterpart.currencyId !== account.currencyId) return [];
+    if (!openSuspenseQuestionIds.has(entry.lineItemId) || entry.purchaseEvidence) return [];
     return [{ lineItemId: entry.lineItemId, transactionId: entry.transactionId, date: row.date,
-      amountUnits: row.totalAmountUnits, counterpartAccountIds: [counterpart.accountId] }];
-  }), [account.currencyId, account.id, openSuspenseQuestionIds, suspenseReviewRows]);
+      amountUnits: row.totalAmountUnits, counterpartAccountIds: entry.splits
+        .filter((split) => split.accountId !== account.id && !accountById.get(split.accountId)?.suspense)
+        .map((split) => split.accountId) }];
+  }), [account.id, accountById, openSuspenseQuestionIds, suspenseReviewRows]);
   const suspenseReviewGroups = useMemo<SuspenseReviewGroup[]>(() => {
     if (!suspenseReviewOpen) return [];
     const openRows = suspenseReviewRows.filter((row) => openSuspenseQuestionIds.has(row.entry.lineItemId));
     const rowByLineItemId = new Map(openRows.map((row) => [row.entry.lineItemId, row]));
-    const manualTransferPairs = findSelectedSuspenseTransferPairs(manualTransferCandidates, identifiedSuspenseTransfers);
+    const manualTransferPairs = findSelectedSuspenseTransferPairs(suspenseTransferCandidates, identifiedSuspenseTransfers);
     const manuallyPairedIds = new Set(manualTransferPairs.flatMap((pair) =>
       [pair.firstLineItemId, pair.secondLineItemId]));
-    const currentCandidates = openRows
-      .filter((row) => row.entry.lineItemId !== suspenseTransferFollowUp?.remainingLineItemId)
-      .filter((row) => !manuallyPairedIds.has(row.entry.lineItemId))
-      .filter((row) => row.entry.purchaseEvidence == null).map((row) => ({
-        lineItemId: row.entry.lineItemId,
-        transactionId: row.entry.transactionId,
-        date: row.date,
-        amountUnits: row.totalAmountUnits,
-        counterpartAccountIds: [...new Set(row.entry.splits
-          .filter((split) => split.accountId !== account.id).map((split) => split.accountId))],
-      }));
+    const currentCandidates = suspenseTransferCandidates.filter((candidate) =>
+      candidate.lineItemId !== suspenseTransferFollowUp?.remainingLineItemId
+      && !manuallyPairedIds.has(candidate.lineItemId));
     const externalQuestions = openSuspenseQuestions.filter((question) => question.accountId !== account.id
       && question.currencyId === account.currencyId);
     const externalQuestionByLineItemId = new Map(externalQuestions.map((question) =>
@@ -2898,7 +2890,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     return [...savedFollowUpGroup, ...recoveredFollowUpGroups, ...transferGroups, ...descriptionGroups];
   }, [account.currencyId, account.id, fullAccountNames, openSuspenseQuestionIds, openSuspenseQuestions,
     suspenseReviewRows, registerSort.direction, suspenseReviewOpen, suspenseTransferFollowUp,
-    manualTransferCandidates, identifiedSuspenseTransfers]);
+    suspenseTransferCandidates, identifiedSuspenseTransfers]);
 
   useEffect(() => {
     const target = suspenseTransferScrollTarget.current;
@@ -2989,8 +2981,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     const [firstId, secondId] = selectedSuspenseLineIds;
     if (selectedSuspenseLineIds.size !== 2 || suspenseReviewBusy) return;
     const selection: SuspenseTransferSelection = [firstId, secondId];
-    if (!findSelectedSuspenseTransferPairs(manualTransferCandidates, [selection]).length) {
-      setSuspenseReviewError(`Choose two open, two-line transactions in the same currency with exact opposite amounts, different counterpart accounts, and dates within ${SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS} days.`);
+    if (!findSelectedSuspenseTransferPairs(suspenseTransferCandidates, [selection]).length) {
+      setSuspenseReviewError(`Choose two open suspense lines with exact opposite amounts in this account, different counterpart accounts, and dates within ${SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS} days.`);
       return;
     }
     suspenseTransferScrollTarget.current = suspenseTransferGroupId(firstId, secondId);
@@ -3596,7 +3588,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           onClick={() => void toggleSuspenseReview()}>
           {suspenseReviewBusy === "load" ? "Loading questions…" : "Review groups"}</button></>
       : <><div className="suspense-group-review-heading"><div><strong>Likely transfers first, then split account → similar description prefix</strong>
-        <small>{openSuspenseQuestionIds.size} unresolved line{openSuspenseQuestionIds.size === 1 ? "" : "s"} in {suspenseReviewGroups.length} group{suspenseReviewGroups.length === 1 ? "" : "s"}. Unique exact opposite amounts within three days are shown as transfer pairs. Remaining rows ignore dates, reference IDs, and long number tokens for description grouping; every original description remains visible below.</small></div>
+        <small>{openSuspenseQuestionIds.size} unresolved line{openSuspenseQuestionIds.size === 1 ? "" : "s"} in {suspenseReviewGroups.length} group{suspenseReviewGroups.length === 1 ? "" : "s"}. Unique exact opposite suspense amounts within three days are shown as transfer pairs, including when counterpart postings use other currencies. Remaining lines are grouped by split account and description.</small></div>
         <button type="button" className="link-button" disabled={Boolean(suspenseReviewBusy)}
           onClick={() => void toggleSuspenseReview()}>Done</button></div>
         <div className="suspense-bulk-actions">
