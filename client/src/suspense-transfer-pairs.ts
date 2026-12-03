@@ -14,6 +14,8 @@ export type SuspenseTransferPair = {
   dateGapDays: number;
 };
 
+export type SuspenseTransferSelection = [number, number];
+
 function calendarDay(value: string) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(value.slice(0, 10));
   if (!match) return null;
@@ -74,4 +76,16 @@ export function findUnambiguousSuspenseTransferPairs(
     });
   }
   return pairs;
+}
+
+export function findSelectedSuspenseTransferPairs(
+  candidates: SuspenseTransferCandidate[],
+  selections: SuspenseTransferSelection[],
+): SuspenseTransferPair[] {
+  const byLineItemId = new Map(candidates.map((candidate) => [candidate.lineItemId, candidate]));
+  return selections.flatMap(([firstId, secondId]) => {
+    const first = byLineItemId.get(firstId);
+    const second = byLineItemId.get(secondId);
+    return first && second ? findUnambiguousSuspenseTransferPairs([first, second]) : [];
+  });
 }

@@ -3,7 +3,8 @@ import { FormEvent, Fragment, type ReactNode, useEffect, useId, useMemo, useRef,
 import { api, ApiError, downloadEvidenceFile, mcpEndpointUrl } from "./api";
 import { debitIncreasesAccount, decimalToUnits, normalizeDecimalInput, unitsToDecimal, unitsToGroupedDecimal } from "./money";
 import { descriptionFamily } from "./description-family";
-import { findUnambiguousSuspenseTransferPairs } from "./suspense-transfer-pairs";
+import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs,
+  SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS, type SuspenseTransferSelection } from "./suspense-transfer-pairs";
 import { knownBalanceOrderForSameDate, sameDateChronologicalOrder } from "./register-row-order";
 import StatementWorkspace from "./StatementWorkspace";
 import InvoiceWorkspace from "./InvoiceWorkspace";
@@ -2447,9 +2448,14 @@ type SuspenseDescriptionReviewGroup = {
 type SuspenseTransferReviewGroup = {
   kind: "transfer";
   id: string;
+  manuallyIdentified: boolean;
   dateGapDays: number;
   rows: Array<Extract<AccountRegisterRow, { kind: "entry" }>>;
 };
+
+function suspenseTransferGroupId(firstLineItemId: number, secondLineItemId: number) {
+  return `transfer:${Math.min(firstLineItemId, secondLineItemId)}:${Math.max(firstLineItemId, secondLineItemId)}`;
+}
 type SuspenseTransferFollowUp = {
   remainingLineItemId: number;
   departedTransactionId: number;
@@ -2688,6 +2694,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   const [suspenseReviewOpen, setSuspenseReviewOpen] = useState(false);
   const [openSuspenseQuestions, setOpenSuspenseQuestions] = useState<RegisterAccountingQuestion[]>([]);
   const [selectedSuspenseLineIds, setSelectedSuspenseLineIds] = useState<Set<number>>(() => new Set());
+  const [identifiedSuspenseTransfers, setIdentifiedSuspenseTransfers] = useState<SuspenseTransferSelection[]>([]);
+  const suspenseTransferScrollTarget = useRef<string | null>(null);
   const [suspenseTargetAccountId, setSuspenseTargetAccountId] = useState("");
   const [suspenseReviewBusy, setSuspenseReviewBusy] = useState("");
   const [suspenseReviewError, setSuspenseReviewError] = useState("");
@@ -2785,12 +2793,24 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   const openSuspenseQuestionIds = useMemo(() =>
     new Set(openSuspenseQuestions.filter((question) => question.accountId === account.id)
       .map((question) => question.lineItemId)), [account.id, openSuspenseQuestions]);
+  const manualTransferCandidates = useMemo(() => suspenseReviewRows.flatMap((row) => {
+    const { entry } = row;
+    if (!openSuspenseQuestionIds.has(entry.lineItemId) || entry.purchaseEvidence || entry.splits.length !== 2) return [];
+    const counterpart = entry.splits.find((split) => split.lineItemId !== entry.lineItemId);
+    if (!counterpart || counterpart.accountId === account.id || counterpart.currencyId !== account.currencyId) return [];
+    return [{ lineItemId: entry.lineItemId, transactionId: entry.transactionId, date: row.date,
+      amountUnits: row.totalAmountUnits, counterpartAccountIds: [counterpart.accountId] }];
+  }), [account.currencyId, account.id, openSuspenseQuestionIds, suspenseReviewRows]);
   const suspenseReviewGroups = useMemo<SuspenseReviewGroup[]>(() => {
     if (!suspenseReviewOpen) return [];
     const openRows = suspenseReviewRows.filter((row) => openSuspenseQuestionIds.has(row.entry.lineItemId));
     const rowByLineItemId = new Map(openRows.map((row) => [row.entry.lineItemId, row]));
+    const manualTransferPairs = findSelectedSuspenseTransferPairs(manualTransferCandidates, identifiedSuspenseTransfers);
+    const manuallyPairedIds = new Set(manualTransferPairs.flatMap((pair) =>
+      [pair.firstLineItemId, pair.secondLineItemId]));
     const currentCandidates = openRows
       .filter((row) => row.entry.lineItemId !== suspenseTransferFollowUp?.remainingLineItemId)
+      .filter((row) => !manuallyPairedIds.has(row.entry.lineItemId))
       .filter((row) => row.entry.purchaseEvidence == null).map((row) => ({
         lineItemId: row.entry.lineItemId,
         transactionId: row.entry.transactionId,
@@ -2821,15 +2841,17 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
         ?? externalQuestionByLineItemId.get(pair.secondLineItemId);
       return localRow && externalQuestion ? [{ localRow, externalQuestion }] : [];
     });
-    const pairedLineItemIds = new Set(localTransferPairs.flatMap((pair) =>
+    const pairedLineItemIds = new Set([...manualTransferPairs, ...localTransferPairs].flatMap((pair) =>
       [pair.firstLineItemId, pair.secondLineItemId]));
     for (const pair of recoveredFollowUpPairs) pairedLineItemIds.add(pair.localRow.entry.lineItemId);
-    const followUpRow = suspenseTransferFollowUp == null ? null
+    const followUpRow = suspenseTransferFollowUp == null
+      || manuallyPairedIds.has(suspenseTransferFollowUp.remainingLineItemId) ? null
       : rowByLineItemId.get(suspenseTransferFollowUp.remainingLineItemId) ?? null;
     if (followUpRow) pairedLineItemIds.add(followUpRow.entry.lineItemId);
-    const transferGroups: SuspenseTransferReviewGroup[] = localTransferPairs.map((pair) => ({
+    const transferGroups: SuspenseTransferReviewGroup[] = [...manualTransferPairs, ...localTransferPairs].map((pair) => ({
       kind: "transfer",
-      id: `transfer:${Math.min(pair.firstLineItemId, pair.secondLineItemId)}:${Math.max(pair.firstLineItemId, pair.secondLineItemId)}`,
+      id: suspenseTransferGroupId(pair.firstLineItemId, pair.secondLineItemId),
+      manuallyIdentified: manuallyPairedIds.has(pair.firstLineItemId),
       dateGapDays: pair.dateGapDays,
       rows: [rowByLineItemId.get(pair.firstLineItemId), rowByLineItemId.get(pair.secondLineItemId)]
         .filter((row): row is Extract<AccountRegisterRow, { kind: "entry" }> => Boolean(row))
@@ -2875,7 +2897,18 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
       }));
     return [...savedFollowUpGroup, ...recoveredFollowUpGroups, ...transferGroups, ...descriptionGroups];
   }, [account.currencyId, account.id, fullAccountNames, openSuspenseQuestionIds, openSuspenseQuestions,
-    suspenseReviewRows, registerSort.direction, suspenseReviewOpen, suspenseTransferFollowUp]);
+    suspenseReviewRows, registerSort.direction, suspenseReviewOpen, suspenseTransferFollowUp,
+    manualTransferCandidates, identifiedSuspenseTransfers]);
+
+  useEffect(() => {
+    const target = suspenseTransferScrollTarget.current;
+    if (!target || loading || error) return;
+    const header = document.getElementById(target);
+    if (!header) return;
+    suspenseTransferScrollTarget.current = null;
+    header.focus({ preventScroll: true });
+    header.scrollIntoView({ block: "start", inline: "nearest" });
+  }, [suspenseReviewGroups, loading, error]);
   const displayedRegisterRows = suspenseReviewOpen
     ? suspenseReviewGroups.flatMap((group) => group.rows) : registerRows;
   const suspenseGroupStartByLineItemId = useMemo(() => new Map(suspenseReviewGroups
@@ -2952,6 +2985,22 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     });
   }
 
+  function identifySuspenseTransfer() {
+    const [firstId, secondId] = selectedSuspenseLineIds;
+    if (selectedSuspenseLineIds.size !== 2 || suspenseReviewBusy) return;
+    const selection: SuspenseTransferSelection = [firstId, secondId];
+    if (!findSelectedSuspenseTransferPairs(manualTransferCandidates, [selection]).length) {
+      setSuspenseReviewError(`Choose two open, two-line transactions in the same currency with exact opposite amounts, different counterpart accounts, and dates within ${SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS} days.`);
+      return;
+    }
+    suspenseTransferScrollTarget.current = suspenseTransferGroupId(firstId, secondId);
+    setIdentifiedSuspenseTransfers((current) => [selection,
+      ...current.filter((pair) => !pair.some((id) => selectedSuspenseLineIds.has(id)))]);
+    setSelectedSuspenseLineIds(new Set());
+    setSuspenseReviewError("");
+    setSuspenseReviewNotice("");
+  }
+
   async function mergeSuspenseTransfer(group: SuspenseTransferReviewGroup, retainedTransactionId: number) {
     setSuspenseReviewBusy(`transfer:${retainedTransactionId}`);
     setSuspenseReviewError("");
@@ -2964,9 +3013,12 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           lineItemIds: group.rows.map((row) => row.entry.lineItemId), retainedTransactionId,
         }),
       }, token);
+      const mergedLineIds = new Set(group.rows.map((row) => row.entry.lineItemId));
+      setIdentifiedSuspenseTransfers((current) => current.filter((pair) => !pair.some((id) => mergedLineIds.has(id))));
+      setOpenSuspenseQuestions((current) => current.filter((question) => !mergedLineIds.has(question.lineItemId)));
       setSelectedSuspenseLineIds((current) => {
         const next = new Set(current);
-        for (const row of group.rows) next.delete(row.entry.lineItemId);
+        for (const lineItemId of mergedLineIds) next.delete(lineItemId);
         return next;
       });
       const [questions] = await Promise.all([loadOpenSuspenseQuestions(), onTransactionCreated()]);
@@ -3103,6 +3155,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     setShowAccountEditor(false);
     setImportReviews([]); setImportReviewError(""); setImportReviewBusy("");
     setSuspenseReviewOpen(false); setOpenSuspenseQuestions([]); setSelectedSuspenseLineIds(new Set());
+    setIdentifiedSuspenseTransfers([]); suspenseTransferScrollTarget.current = null;
     setSuspenseTargetAccountId(""); setSuspenseReviewBusy(""); setSuspenseReviewError("");
     setSuspenseReviewNotice(""); setPurchaseEvidenceJobs([]); setPurchaseEvidenceCopiedJobId(null);
   }, [account.id]);
@@ -3556,6 +3609,9 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
             onClick={() => void assignSelectedSuspenseLines()}>
             {suspenseReviewBusy === "assign" ? "Assigning…"
               : `Assign ${selectedSuspenseLineIds.size || "selected"}`}</button>
+          <button type="button" className="secondary suspense-identify-transfer"
+            disabled={selectedSuspenseLineIds.size !== 2 || Boolean(suspenseReviewBusy)}
+            onClick={identifySuspenseTransfer}>Identify transfer pair</button>
           <small>{selectedSuspenseLineIds.size > 500
             ? "Choose no more than 500 lines at once."
             : `${selectedSuspenseLineIds.size} selected`}</small>
@@ -3760,11 +3816,13 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           const suspenseGroupLineIds = suspenseGroup?.rows.map((candidate) => candidate.entry.lineItemId) ?? [];
           const suspenseGroupSelectedCount = suspenseGroupLineIds
             .filter((lineItemId) => selectedSuspenseLineIds.has(lineItemId)).length;
-          const suspenseGroupHeader = suspenseGroup && <tr className="suspense-register-group-row">
+          const suspenseGroupHeader = suspenseGroup && <tr className="suspense-register-group-row"
+            id={suspenseGroup.kind === "transfer" ? suspenseGroup.id : undefined}
+            tabIndex={suspenseGroup.kind === "transfer" ? -1 : undefined}>
             <td colSpan={7}><div className="suspense-register-group-content"><div><div>
               {suspenseGroup.kind === "transfer" ? <>
                 <strong>Likely transfer pair</strong>
-                <span>Exact opposite amounts · {suspenseGroup.dateGapDays} day{suspenseGroup.dateGapDays === 1 ? "" : "s"} apart</span>
+                <span>{suspenseGroup.manuallyIdentified ? "Manually identified · " : ""}Exact opposite amounts · {suspenseGroup.dateGapDays} day{suspenseGroup.dateGapDays === 1 ? "" : "s"} apart</span>
               </> : suspenseGroup.kind === "transfer-follow-up" ? <>
                 <strong>Remaining side of likely transfer</strong>
                 <span>Transaction #{suspenseGroup.departedTransactionId} was assigned to {suspenseGroup.destinationAccountLabel}</span>
@@ -3784,6 +3842,10 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   {suspenseReviewBusy === `transfer:${candidate.entry.transactionId}` ? "Merging…"
                     : `Keep ${formatRegisterDate(candidate.date)} · ${(registerRowSplitAccounts(candidate, account.id, fullAccountNames) ?? "transaction").split("\u0000").join(" + ")}`}
                 </button>)}
+                {suspenseGroup.manuallyIdentified && <button type="button" className="link-button"
+                  disabled={Boolean(suspenseReviewBusy)} onClick={() => setIdentifiedSuspenseTransfers((current) =>
+                    current.filter(([firstId, secondId]) => suspenseTransferGroupId(firstId, secondId) !== suspenseGroup.id))}>
+                  Undo identification</button>}
               </div> : suspenseGroup.kind === "transfer-follow-up"
                 ? <span className="suspense-follow-up-status">Next in pair</span>
                 : <button type="button" className="secondary" disabled={Boolean(suspenseReviewBusy)}
@@ -3853,7 +3915,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   checked={bulkSelected.has(entry.transactionId)} disabled={bulkBusy}
                   onClick={(event) => event.stopPropagation()}
                   onChange={() => toggleBulkTransaction(entry.transactionId)} />}
-                {suspenseReviewOpen && rowSuspenseGroup?.kind !== "transfer" && <input type="checkbox"
+                {suspenseReviewOpen && <input type="checkbox"
                   aria-label={`Select suspense line ${entry.lineItemId}: ${entry.memo || entry.description || "Untitled transaction"}`}
                   checked={selectedSuspenseLineIds.has(entry.lineItemId)} disabled={Boolean(suspenseReviewBusy)}
                   onClick={(event) => event.stopPropagation()}

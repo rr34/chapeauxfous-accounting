@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { findUnambiguousSuspenseTransferPairs } from "../src/suspense-transfer-pairs.ts";
+import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs } from "../src/suspense-transfer-pairs.ts";
 
 const candidate = (lineItemId: number, transactionId: number, date: string,
   amountUnits: string, counterpartAccountId: number) => ({
@@ -30,4 +30,23 @@ test("leaves repeated equal transfers unpaired when the match is ambiguous", () 
     candidate(12, 102, "2026-09-27", "9700", 44),
     candidate(13, 103, "2026-09-26", "9700", 55),
   ]), []);
+});
+
+test("accepts the selected exact pair when automatic matching is ambiguous", () => {
+  const candidates = [
+    candidate(11, 101, "2026-09-28", "-9700", 31),
+    candidate(12, 102, "2026-09-27", "9700", 44),
+    candidate(13, 103, "2026-09-26", "9700", 55),
+  ];
+  assert.deepEqual(findSelectedSuspenseTransferPairs(candidates, [[11, 13]]),
+    [{ firstLineItemId: 11, secondLineItemId: 13, dateGapDays: 2 }]);
+});
+
+test("drops a selected pair if a line disappears or stops matching", () => {
+  const candidates = [
+    candidate(11, 101, "2026-09-28", "-9700", 31),
+    candidate(12, 102, "2026-09-27", "9600", 44),
+    candidate(13, 103, "2026-09-24", "9700", 55),
+  ];
+  assert.deepEqual(findSelectedSuspenseTransferPairs(candidates, [[11, 99], [11, 12], [11, 13]]), []);
 });
