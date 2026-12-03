@@ -40,7 +40,7 @@ function ratePair(rate: ExchangeRate, inverse = false) {
   const to = { units: rate.toUnits, scale: rate.toScale, code: rate.toCurrencyCode };
   const [base, quote] = inverse ? [to, from] : [from, to];
   const value = formatExchangeRate(base.units, base.scale, quote.units, quote.scale);
-  return value == null ? "—" : `1 ${base.code} = ${value} ${quote.code}`;
+  return value == null ? "—" : `1 ${base.code} ${value.relation} ${value.amount} ${quote.code}`;
 }
 
 export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransaction }: {
