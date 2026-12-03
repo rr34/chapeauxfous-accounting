@@ -6,7 +6,7 @@ export const accountingStorageTables = Object.freeze([
   "accounting_transaction_import_items", "accounting_transaction_import_jobs", "accounting_transaction_import_requests",
   "accounting_transaction_merges", "accounting_evidence_files", "accounting_statement_import_jobs",
   "line_item_evidence_links", "balance_assertion_evidence_links", "accounts", "api_tokens", "currencies",
-  "line_items", "lineitems_tags_join", "people2_people", "tags", "transactions", "xrates",
+  "line_items", "lineitems_tags_join", "people2_people", "tags", "transactions", "xrates", "xrate_sources",
 ]);
 
 const ignoredWords = new Set(["a", "an", "and", "are", "by", "for", "how", "in", "is", "of", "on", "or", "the", "to", "what", "with"]);

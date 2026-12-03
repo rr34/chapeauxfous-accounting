@@ -12,7 +12,7 @@ const { commitUserDeletion, previewUserDeletion } = await import("../src/user-de
 
 function userDeletionPool(passwordHash) {
   const counts = { account_count: 4, transaction_count: 3, line_item_count: 7, assertion_count: 1,
-    custom_currency_count: 1, tag_count: 2, exchange_rate_count: 0, import_job_count: 1,
+    custom_currency_count: 1, tag_count: 2, exchange_rate_count: 0, rate_source_count: 1, import_job_count: 1,
     import_item_count: 3, api_token_count: 2, saved_plan_count: 0 };
   const state = {
     user: { person_id: 7, Name: "Ledger Owner", OwnerEmail: "owner@example.com", OwnerPasscode: passwordHash },
@@ -41,7 +41,7 @@ function userDeletionPool(passwordHash) {
       }
       if (sql.includes("SELECT storage_key FROM accounting_evidence_files")) return [[]];
       const deletionTargets = ["accounting_transaction_import_jobs", "lineitems_tags_join", "line_items",
-        "xrates", "transactions", "account_balance_assertions", "accounting_invoices", "accounts", "tags", "currencies", "api_tokens"];
+        "xrates", "xrate_sources", "transactions", "account_balance_assertions", "accounting_invoices", "accounts", "tags", "currencies", "api_tokens"];
       const deletionTarget = deletionTargets.find((table) => sql.includes(`DELETE FROM ${table}`)
         || sql.includes(`DELETE j FROM ${table}`) || sql.includes(`DELETE li FROM ${table}`));
       if (deletionTarget) { state.deletedTables.push(deletionTarget); return [{ affectedRows: 1 }]; }
@@ -64,6 +64,7 @@ test("user deletion requires password plus exact preview confirmation and remove
   assert.equal(preview.confirmationText, "DELETE owner@example.com");
   assert.equal(preview.summary.transactionCount, 3);
   assert.equal(preview.summary.accountCount, 4);
+  assert.equal(preview.summary.rateSourceCount, 1);
 
   await assert.rejects(commitUserDeletion({ pool, personId: 7, deletionPlanId: preview.deletionPlanId,
     previewDigest: preview.previewDigest, currentPassword: password, confirmationText: "DELETE" }),
@@ -77,6 +78,7 @@ test("user deletion requires password plus exact preview confirmation and remove
   assert.equal(result.deleted.userCount, 1);
   assert.equal(pool.state.user, null);
   assert.equal(pool.state.deletedTables.includes("transactions"), true);
+  assert.equal(pool.state.deletedTables.includes("xrate_sources"), true);
   assert.equal(pool.state.deletedTables.at(-1), "people2_people");
 });
 

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { formatRegisterDate } from "./LedgerTransactionRows";
 import { unitsToGroupedDecimal } from "./money";
+import ExchangeRateSources, { type RateSource } from "./ExchangeRateSources";
+import type { Currency } from "./types";
 
 type RateType = "reference" | "transaction";
 type ExchangeRate = {
@@ -16,6 +18,7 @@ type ExchangeRate = {
   toScale: number;
   transactionId: string | null;
   transactionDate: string | null;
+  sourceName: string | null;
 };
 type ExchangeRatesPage = { rates: ExchangeRate[]; nextCursor: string | null };
 
@@ -26,11 +29,17 @@ function rateDate(rate: Pick<ExchangeRate, "transactionDate" | "validAt">) {
   return `${formatRegisterDate(date)} ${time.replace(/(?:\.0+)?Z$/, "")} UTC`;
 }
 
-export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
+export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransaction }: {
   token: string;
+  currencies: Currency[];
   onOpenTransaction: (id: string, signal: AbortSignal) => Promise<void>;
 }) {
   const [type, setType] = useState<RateType | "">("");
+  const [sourceId, setSourceId] = useState("");
+  const [sources, setSources] = useState<RateSource[] | null>(null);
+  const [sourcePanel, setSourcePanel] = useState(false);
+  const [sourceLoadError, setSourceLoadError] = useState("");
+  const [sourceRevision, setSourceRevision] = useState(0);
   const [cursors, setCursors] = useState<string[]>([]);
   const [page, setPage] = useState<ExchangeRatesPage | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -45,6 +54,7 @@ export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
     const query = new URLSearchParams();
     if (type) query.set("type", type);
     if (cursor) query.set("cursor", cursor);
+    if (sourceId) query.set("sourceId", sourceId);
     const path = query.size ? `/exchange-rates?${query}` : "/exchange-rates";
     api<ExchangeRatesPage>(path, { signal: controller.signal }, token).then((result) => {
       if (!controller.signal.aborted) setPage(result);
@@ -52,7 +62,20 @@ export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
       if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : "Unable to load exchange rates.");
     });
     return () => controller.abort();
-  }, [token, type, cursor, retry]);
+  }, [token, type, cursor, sourceId, retry]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ sources: RateSource[] }>("/exchange-rate-sources", { signal: controller.signal }, token).then((result) => {
+      if (!controller.signal.aborted) {
+        setSources(result.sources);
+        setSourceLoadError("");
+      }
+    }).catch((error) => {
+      if (!controller.signal.aborted) setSourceLoadError(error instanceof Error ? error.message : "Unable to load rate sources.");
+    });
+    return () => controller.abort();
+  }, [token, sourceRevision]);
 
   useEffect(() => () => openRequest.current?.abort(), []);
 
@@ -80,9 +103,32 @@ export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
   return <section className="exchange-rates-workspace" aria-labelledby="exchange-rates-title">
     <div className="section-heading">
       <h2 id="exchange-rates-title">Exchange Rates</h2>
+      <button type="button" className="secondary" aria-expanded={sourcePanel}
+        onClick={() => setSourcePanel(!sourcePanel)}>Manage sources and import</button>
+    </div>
+    {sourcePanel && (sourceLoadError ? <div>
+      <p className="error" role="alert">{sourceLoadError}</p>
+      <button type="button" className="secondary" onClick={() => setSourceRevision((value) => value + 1)}>Retry loading sources</button>
+    </div> : sources == null ? <p role="status">Loading rate sources…</p>
+      : <ExchangeRateSources token={token} currencies={currencies} sources={sources} initialSourceId={sourceId}
+      onChanged={(updated) => {
+        setSources((current) => [...(current ?? []).filter((source) => source.id !== updated.id), updated]
+          .sort((a, b) => a.name.localeCompare(b.name)));
+        if (cursor) changePage([]);
+        setRetry((value) => value + 1);
+      }}
+      onImported={(id) => {
+        setType("reference");
+        setSourceId(String(id));
+        changePage([]);
+        setRetry((value) => value + 1);
+        setSourceRevision((value) => value + 1);
+      }} />)}
+    <div className="exchange-rates-filters">
       <label>Rate type
         <select value={type} disabled={openingId != null} onChange={(event) => {
           setType(event.target.value as RateType | "");
+          if (event.target.value === "transaction") setSourceId("");
           changePage([]);
         }}>
           <option value="">All rates</option>
@@ -90,6 +136,17 @@ export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
           <option value="transaction">Transaction</option>
         </select>
       </label>
+      {sources && sources.length > 0 && <label>Source
+        <select value={sourceId} disabled={openingId != null} onChange={(event) => {
+          setSourceId(event.target.value);
+          if (event.target.value) setType("reference");
+          changePage([]);
+          setRetry((value) => value + 1);
+        }}>
+          <option value="">All sources</option>
+          {sources.map((source) => <option key={source.id} value={source.id}>{source.name}</option>)}
+        </select>
+      </label>}
     </div>
     {loadError ? <div>
       <p role="alert">{loadError}</p>
@@ -103,6 +160,7 @@ export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
             <th scope="col">Type</th>
             <th scope="col" className="amount">From</th>
             <th scope="col" className="amount">To</th>
+            <th scope="col">Source</th>
             <th scope="col">Transaction</th>
           </tr></thead>
           <tbody>{page.rates.map(({ transactionId, ...rate }) => <tr key={rate.id}>
@@ -110,6 +168,7 @@ export default function ExchangeRatesWorkspace({ token, onOpenTransaction }: {
             <td>{rate.type === "reference" ? "Reference" : "Transaction"}</td>
             <td className="amount">{unitsToGroupedDecimal(rate.fromUnits, rate.fromScale)} {rate.fromCurrencyCode}</td>
             <td className="amount">{unitsToGroupedDecimal(rate.toUnits, rate.toScale)} {rate.toCurrencyCode}</td>
+            <td>{rate.sourceName ?? "—"}</td>
             <td>{transactionId && <button type="button" className="link-button" disabled={openingId != null}
               onClick={() => void openTransaction(transactionId)}>
               {openingId === transactionId ? "Opening…" : `Open #${transactionId}`}

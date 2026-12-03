@@ -138,6 +138,7 @@ type UserDeletionPreview = {
     customCurrencyCount: number;
     importJobCount: number;
     apiTokenCount: number;
+    rateSourceCount: number;
   };
 };
 
@@ -3815,6 +3816,7 @@ function AccountDataDialog({ user, token, onClearLedger, onDeleted, onClose }: {
           <div><span>Invoices</span><strong>{preview.summary.invoiceCount}</strong></div>
           <div><span>Evidence files</span><strong>{preview.summary.evidenceFileCount}</strong></div>
           <div><span>Import jobs</span><strong>{preview.summary.importJobCount}</strong></div>
+          <div><span>Rate sources</span><strong>{preview.summary.rateSourceCount}</strong></div>
           <div><span>API tokens</span><strong>{preview.summary.apiTokenCount}</strong></div>
         </div>
         <label>Type <code>{preview.confirmationText}</code>
@@ -4424,7 +4426,7 @@ export default function App() {
             openTransactionInRegister(transaction);
           }} />
           : workspaceView === "exchange-rates"
-          ? <ExchangeRatesWorkspace token={token} onOpenTransaction={async (id, signal) => {
+          ? <ExchangeRatesWorkspace token={token} currencies={currencies} onOpenTransaction={async (id, signal) => {
             const { transaction } = await api<{ transaction: TransactionDetail }>(`/transactions/${id}`, { signal }, token);
             if (!signal.aborted) openTransactionInRegister(transaction);
           }} />

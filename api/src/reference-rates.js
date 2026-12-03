@@ -9,6 +9,7 @@ import {
 const signedBigIntMaximum = (2n ** 63n) - 1n;
 export const REFERENCE_RATE_BATCH_MAX = 10000;
 export const REFERENCE_RATE_INLINE_MAX = 500;
+export const SAVED_RATE_SOURCE_MAX_ROWS = 250000;
 
 export const referenceRateCanonicalJsonSchema = Object.freeze({
   type: "object", additionalProperties: false,
@@ -89,10 +90,6 @@ function sameRatio(row, rate) {
 }
 
 function normalizedBatch(rates, currencies) {
-  if (!Array.isArray(rates) || rates.length < 1 || rates.length > REFERENCE_RATE_BATCH_MAX) {
-    throw applicationError(`rates must contain 1 through ${REFERENCE_RATE_BATCH_MAX} records.`, 400,
-      "INVALID_REFERENCE_RATE_BATCH");
-  }
   const keys = new Set();
   return rates.map((rate, index) => {
     if (!rate || typeof rate !== "object" || Array.isArray(rate)) throw applicationError(
@@ -162,9 +159,10 @@ async function withRateTransaction(pool, work) {
   }
 }
 
-export async function createReferenceRates({ pool, personId, rates }) {
-  if (!Array.isArray(rates) || rates.length < 1 || rates.length > REFERENCE_RATE_BATCH_MAX) {
-    throw applicationError(`rates must contain 1 through ${REFERENCE_RATE_BATCH_MAX} records.`, 400,
+export async function createReferenceRates({ pool, personId, rates, sourceId = null, preview = false }) {
+  const maxRows = sourceId == null ? REFERENCE_RATE_BATCH_MAX : SAVED_RATE_SOURCE_MAX_ROWS;
+  if (!Array.isArray(rates) || rates.length < 1 || rates.length > maxRows) {
+    throw applicationError(`rates must contain 1 through ${maxRows} records.`, 400,
       "INVALID_REFERENCE_RATE_BATCH");
   }
   return withRateTransaction(pool, async (connection) => {
@@ -197,7 +195,7 @@ export async function createReferenceRates({ pool, personId, rates }) {
           ORDER BY xrate_id FOR UPDATE`,
         [personId, group[0].fromCurrencyId, group[0].toCurrencyId, times[0], times.at(-1)]);
       for (const row of rows) {
-        const key = `${group[0].fromCurrencyId}:${group[0].toCurrencyId}:${String(row.ValidAt)}`;
+        const key = `${group[0].fromCurrencyId}:${group[0].toCurrencyId}:${utcTimestamp(isoTimestamp(row.ValidAt))}`;
         if (!existing.has(key)) existing.set(key, []);
         existing.get(key).push(row);
       }
@@ -223,14 +221,17 @@ export async function createReferenceRates({ pool, personId, rates }) {
       toCreate.push(rate);
       outcomes.push("created");
     }
-    for (let offset = 0; offset < toCreate.length; offset += 500) {
+    const sourceColumn = sourceId == null ? "" : ", xrate_source_id";
+    const sourcePlaceholder = sourceId == null ? "" : ", ?";
+    const sourceValues = sourceId == null ? [] : [sourceId];
+    for (let offset = 0; !preview && offset < toCreate.length; offset += 500) {
       const chunk = toCreate.slice(offset, offset + 500);
       await connection.query(
         `INSERT INTO xrates (owner_person_id, xrate_type, ValidAt, transaction_id,
-          from_units, from_currency_id, to_units, to_currency_id)
-         VALUES ${chunk.map(() => "(?, 'reference', ?, NULL, ?, ?, ?, ?)").join(", ")}`,
+          from_units, from_currency_id, to_units, to_currency_id${sourceColumn})
+         VALUES ${chunk.map(() => `(?, 'reference', ?, NULL, ?, ?, ?, ?${sourcePlaceholder})`).join(", ")}`,
         chunk.flatMap((rate) => [personId, rate.validAt, String(rate.fromUnits),
-          rate.fromCurrencyId, String(rate.toUnits), rate.toCurrencyId]));
+          rate.fromCurrencyId, String(rate.toUnits), rate.toCurrencyId, ...sourceValues]));
     }
     return { submittedCount: normalized.length, createdCount: toCreate.length,
       reusedCount: normalized.length - toCreate.length,
@@ -299,7 +300,7 @@ const rateTables = `
     JOIN currencies tc ON tc.currency_id = x.to_currency_id`;
 const rateSelect = `SELECT ${rateColumns} ${rateTables}`;
 
-export async function listExchangeRatesPage(pool, personId, { type, beforeRateId } = {}) {
+export async function listExchangeRatesPage(pool, personId, { type, beforeRateId, sourceId } = {}) {
   const pageSize = 100;
   const filters = ["x.owner_person_id = ?"];
   const values = [personId];
@@ -311,11 +312,17 @@ export async function listExchangeRatesPage(pool, personId, { type, beforeRateId
     filters.push("x.xrate_id < ?");
     values.push(beforeRateId);
   }
+  if (sourceId != null) {
+    filters.push("s.xrate_source_id = ?");
+    values.push(sourceId);
+  }
   const [rows] = await pool.query(
-    `SELECT ${rateColumns}, x.xrate_type, t.transaction_id, t.TransactionDate
+    `SELECT ${rateColumns}, x.xrate_type, t.transaction_id, t.TransactionDate, s.source_name
        ${rateTables}
        LEFT JOIN transactions t ON t.transaction_id = x.transaction_id
          AND t.owner_person_id = x.owner_person_id
+       LEFT JOIN xrate_sources s ON s.xrate_source_id = x.xrate_source_id
+         AND s.owner_person_id = x.owner_person_id
        WHERE ${filters.join(" AND ")}
        ORDER BY x.xrate_id DESC LIMIT ?`,
     [...values, pageSize + 1],
@@ -326,6 +333,7 @@ export async function listExchangeRatesPage(pool, personId, { type, beforeRateId
     type: row.xrate_type,
     transactionId: row.transaction_id == null ? null : String(row.transaction_id),
     transactionDate: row.TransactionDate,
+    sourceName: row.source_name ?? null,
   }));
   return { rates, nextCursor: rows.length > pageSize ? String(rates.at(-1).id) : null };
 }

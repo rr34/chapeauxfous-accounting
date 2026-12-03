@@ -24,6 +24,7 @@ import {
 } from "./accounting.js";
 import { createCurrency, listCurrencies, updateCurrency } from "./currencies.js";
 import { listExchangeRatesPage } from "./reference-rates.js";
+import { createRateSource, importRateSourceCsv, listRateSources, updateRateSource } from "./exchange-rate-sources.js";
 import { commitAccountDeletion, previewAccountDeletion } from "./account-delete.js";
 import { commitTransactionDeletion, previewTransactionDeletion } from "./transaction-delete.js";
 import { commitImportRestart, previewImportRestart } from "./import-restart.js";
@@ -246,22 +247,53 @@ app.get("/api/currencies", requireAuth, async (req, res, next) => {
   try { res.json({ currencies: await listCurrencies(pool, req.auth.personId) }); } catch (error) { next(error); }
 });
 
+const rateListId = z.string().regex(/^[1-9]\d{0,9}$/).transform(Number);
 const exchangeRatesQuery = z.object({
   type: z.enum(["reference", "transaction"]).optional(),
-  cursor: z.string().regex(/^[1-9]\d{0,9}$/).transform(Number).optional(),
+  cursor: rateListId.optional(),
+  sourceId: rateListId.optional(),
 });
 
 app.get("/api/exchange-rates", requireAuth, async (req, res, next) => {
   try {
     const query = exchangeRatesQuery.safeParse(req.query);
     if (!query.success) return res.status(400).json({
-      error: "INVALID_EXCHANGE_RATES_QUERY", message: "Invalid exchange rate type or page cursor.",
+      error: "INVALID_EXCHANGE_RATES_QUERY", message: "Invalid exchange rate type, source, or page cursor.",
     });
     res.json(await listExchangeRatesPage(pool, req.auth.personId, {
-      type: query.data.type, beforeRateId: query.data.cursor,
+      type: query.data.type, beforeRateId: query.data.cursor, sourceId: query.data.sourceId,
     }));
   } catch (error) { next(error); }
 });
+
+app.get("/api/exchange-rate-sources", requireAuth, async (req, res, next) => {
+  try { res.json({ sources: await listRateSources(pool, req.auth.personId) }); } catch (error) { next(error); }
+});
+
+app.post("/api/exchange-rate-sources", requireAuth, async (req, res, next) => {
+  try { res.status(201).json({ source: await createRateSource(pool, req.auth.personId, req.body) }); } catch (error) { next(error); }
+});
+
+app.patch("/api/exchange-rate-sources/:id", requireAuth, async (req, res, next) => {
+  try {
+    const sourceId = rateListId.safeParse(req.params.id);
+    if (!sourceId.success) return res.status(400).json({ message: "Invalid exchange rate source ID." });
+    res.json({ source: await updateRateSource(pool, req.auth.personId, sourceId.data, req.body) });
+  } catch (error) { next(error); }
+});
+
+const rateSourceCsv = express.raw({ type: "text/csv", limit: "16mb" });
+for (const action of ["preview", "import"]) {
+  app.post(`/api/exchange-rate-sources/:id/${action}`, requireAuth, rateSourceCsv, async (req, res, next) => {
+    try {
+      const sourceId = rateListId.safeParse(req.params.id);
+      if (!sourceId.success) return res.status(400).json({ message: "Invalid exchange rate source ID." });
+      res.json(await importRateSourceCsv({
+        pool, personId: req.auth.personId, sourceId: sourceId.data, csv: req.body, preview: action === "preview",
+      }));
+    } catch (error) { next(error); }
+  });
+}
 
 app.post("/api/currencies", requireAuth, async (req, res, next) => {
   try {

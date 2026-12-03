@@ -44,6 +44,7 @@ async function dataCounts(connection, personId, excludedPlanId = null) {
        (SELECT COUNT(*) FROM currencies WHERE owner_person_id = ?) AS custom_currency_count,
        (SELECT COUNT(*) FROM tags WHERE owner_person_id = ?) AS tag_count,
        (SELECT COUNT(*) FROM xrates WHERE owner_person_id = ?) AS exchange_rate_count,
+       (SELECT COUNT(*) FROM xrate_sources WHERE owner_person_id = ?) AS rate_source_count,
        (SELECT COUNT(*) FROM accounting_transaction_import_jobs WHERE owner_person_id = ?) AS import_job_count,
        (SELECT COUNT(*) FROM accounting_transaction_import_items i
           JOIN accounting_transaction_import_jobs j ON j.import_job_id = i.import_job_id
@@ -52,7 +53,7 @@ async function dataCounts(connection, personId, excludedPlanId = null) {
        (SELECT COUNT(*) FROM accounting_import_plans
          WHERE owner_person_id = ? AND (? IS NULL OR import_plan_id <> ?)) AS saved_plan_count`,
     [personId, personId, personId, personId, personId, personId, personId, personId, personId, personId,
-      personId, personId, personId, excludedPlanId, excludedPlanId],
+      personId, personId, personId, personId, excludedPlanId, excludedPlanId],
   );
   const row = rows[0] ?? {};
   return Object.fromEntries(Object.entries(row).map(([key, value]) => [key.replace(/_([a-z])/g, (_match, letter) => letter.toUpperCase()), Number(value)]));
@@ -151,6 +152,7 @@ export async function commitUserDeletion({ pool, personId, deletionPlanId, previ
         WHERE t.owner_person_id = ?`, [personId],
     );
     await connection.query("DELETE FROM xrates WHERE owner_person_id = ?", [personId]);
+    await connection.query("DELETE FROM xrate_sources WHERE owner_person_id = ?", [personId]);
     await connection.query("UPDATE transactions SET reversal_of_transaction_id = NULL WHERE owner_person_id = ?", [personId]);
     await connection.query("DELETE FROM transactions WHERE owner_person_id = ?", [personId]);
     await connection.query("DELETE FROM account_balance_assertions WHERE owner_person_id = ?", [personId]);

@@ -7,6 +7,32 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0036: exchange-rate-import-sources
+CREATE TABLE IF NOT EXISTS xrate_sources (
+  xrate_source_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT 'Stable identifier for one saved reference price feed and CSV mapping.',
+  owner_person_id INT NOT NULL COMMENT 'Ledger that owns the source.',
+  source_name VARCHAR(120) NOT NULL COMMENT 'User-facing name of the price feed.',
+  source_url VARCHAR(2048) NULL COMMENT 'Optional provider or download URL supplied by the ledger owner.',
+  source_notes VARCHAR(2000) NULL COMMENT 'Optional provenance, download instructions, or price and timestamp conventions.',
+  from_currency_id INT NOT NULL COMMENT 'Currency or security priced by this feed.',
+  to_currency_id INT NOT NULL COMMENT 'Currency in which the price of one source unit is quoted.',
+  timestamp_column VARCHAR(120) NOT NULL COMMENT 'Exact CSV header for the observation timestamp.',
+  price_column VARCHAR(120) NOT NULL COMMENT 'Exact CSV header for the price of one source unit.',
+  timestamp_format ENUM('iso','utc','unix_seconds','unix_milliseconds') NOT NULL COMMENT 'Interpretation of the timestamp column, before normalization to UTC.',
+  interval_minutes INT NULL COMMENT 'Optional expected interval in minutes between observations, used to identify gaps in an import preview.',
+  FOREIGN KEY (owner_person_id) REFERENCES people2_people (person_id),
+  FOREIGN KEY (from_currency_id) REFERENCES currencies (currency_id),
+  FOREIGN KEY (to_currency_id) REFERENCES currencies (currency_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  COMMENT='Owner-managed provenance and reusable CSV mappings for reference exchange rates.';
+
+ALTER TABLE xrates
+  ADD COLUMN IF NOT EXISTS xrate_source_id INT NULL COMMENT 'Saved source that supplied this imported reference rate, when recorded.',
+  ADD KEY IF NOT EXISTS xrates_source_date_IDX (xrate_source_id, ValidAt),
+  ADD CONSTRAINT xrates_source_FK FOREIGN KEY IF NOT EXISTS xrates_source_FK
+    (xrate_source_id) REFERENCES xrate_sources (xrate_source_id);
+-- end migration 0036
+
 -- migration 0035: recurrence-tag-schedules
 ALTER TABLE tags
   ADD COLUMN IF NOT EXISTS recurrence_cadence ENUM('weekly','monthly','quarterly','semiannual','annual') NULL DEFAULT NULL
