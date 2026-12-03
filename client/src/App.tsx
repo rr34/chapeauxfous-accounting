@@ -6,6 +6,7 @@ import { findUnambiguousSuspenseTransferPairs } from "./suspense-transfer-pairs"
 import { knownBalanceOrderForSameDate, sameDateChronologicalOrder } from "./register-row-order";
 import StatementWorkspace from "./StatementWorkspace";
 import InvoiceWorkspace from "./InvoiceWorkspace";
+import ExchangeRatesWorkspace from "./ExchangeRatesWorkspace";
 import LedgerInvoicePaymentPicker, { isInvoiceDeposit } from "./LedgerInvoicePaymentPicker";
 import type { InvoicePaymentCredit, InvoicePaymentReturn, InvoicePaymentTarget } from "./InvoicePaymentForm";
 import AccountCombobox from "./AccountCombobox";
@@ -23,6 +24,17 @@ import type {
 } from "./types";
 
 const tokenKey = "cf-accounting-token";
+type WorkspaceView = "chart" | "account" | "activity" | "statements" | "misfits" | "invoices" | "exchange-rates";
+const workspaceHashes: Partial<Record<WorkspaceView, string>> = {
+  misfits: "#import-misfits", invoices: "#invoices", "exchange-rates": "#exchange-rates",
+};
+
+function linkedWorkspaceFromHash(hash: string): WorkspaceView | undefined {
+  if (hash === workspaceHashes.misfits) return "misfits";
+  if (hash.split("?")[0] === workspaceHashes.invoices) return "invoices";
+  if (hash === workspaceHashes["exchange-rates"]) return "exchange-rates";
+}
+
 const recentAccountsKey = (personId: number) => `cf-accounting-recent-accounts-${personId}`;
 const today = () => new Date().toISOString().slice(0, 10);
 const currencyLabel = (currency: Currency) => currency.displayName === currency.code
@@ -4131,9 +4143,8 @@ export default function App() {
     scope: "all" | "selected"; transactionIds: number[]; deleteAccounts: boolean;
     deleteImportHistory: boolean;
   } | null>(null);
-  const [workspaceView, setWorkspaceView] = useState<"chart" | "account" | "activity" | "misfits" | "statements" | "invoices">(
-    () => window.location.hash.split("?")[0] === "#invoices" ? "invoices"
-      : window.location.hash === "#import-misfits" ? "misfits" : "chart",
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(
+    () => linkedWorkspaceFromHash(window.location.hash) ?? "chart",
   );
   const [pendingInvoicePayment, setPendingInvoicePayment] = useState<InvoicePaymentTarget | null>(null);
   const [paymentReturn, setPaymentReturn] = useState<InvoicePaymentReturn | null>(null);
@@ -4200,20 +4211,16 @@ export default function App() {
 
   function selectAccount(account: Account) {
     rememberAccount(account);
-    setWorkspaceView("account");
-    if (window.location.hash === "#import-misfits" || window.location.hash.split("?")[0] === "#invoices") {
-      window.history.pushState(null, "", `${window.location.pathname}${window.location.search}`);
-    }
-    revealMainContent();
+    selectWorkspaceView("account");
   }
 
-  function selectWorkspaceView(view: "chart" | "activity" | "misfits" | "statements" | "invoices") {
+  function selectWorkspaceView(view: WorkspaceView) {
     setWorkspaceView(view);
-    const viewHash = view === "misfits" ? "#import-misfits" : view === "invoices" ? "#invoices" : "";
-    const currentHash = window.location.hash.split("?")[0];
-    if (viewHash && viewHash !== currentHash) {
-      window.history.pushState(null, "", viewHash);
-    } else if (!viewHash && ["#import-misfits", "#invoices"].includes(currentHash)) {
+    const current = linkedWorkspaceFromHash(window.location.hash);
+    const viewHash = workspaceHashes[view];
+    if (viewHash) {
+      if (view !== current) window.history.pushState(null, "", viewHash);
+    } else if (current) {
       window.history.pushState(null, "", `${window.location.pathname}${window.location.search}`);
     }
     revealMainContent();
@@ -4265,14 +4272,8 @@ export default function App() {
 
   useEffect(() => {
     const syncViewFromUrl = () => {
-      const misfits = window.location.hash === "#import-misfits";
-      if (misfits) {
-        setWorkspaceView("misfits");
-      } else if (window.location.hash.split("?")[0] === "#invoices") {
-        setWorkspaceView("invoices");
-      } else {
-        setWorkspaceView((current) => current === "misfits" || current === "invoices" ? "chart" : current);
-      }
+      const linked = linkedWorkspaceFromHash(window.location.hash);
+      setWorkspaceView((current) => linked ?? (workspaceHashes[current] ? "chart" : current));
     };
     window.addEventListener("popstate", syncViewFromUrl);
     window.addEventListener("hashchange", syncViewFromUrl);
@@ -4401,6 +4402,8 @@ export default function App() {
           onClick={() => selectWorkspaceView("activity")}>Transactions</button>
         <button className={workspaceView === "invoices" ? "active" : ""} aria-pressed={workspaceView === "invoices"}
           onClick={() => pendingInvoicePayment ? finishPaymentBrowse() : selectWorkspaceView("invoices")}>Invoices</button>
+        <button type="button" className={workspaceView === "exchange-rates" ? "active" : ""}
+          aria-pressed={workspaceView === "exchange-rates"} onClick={() => selectWorkspaceView("exchange-rates")}>Exchange Rates</button>
         <button className={workspaceView === "misfits" ? "active" : ""} aria-pressed={workspaceView === "misfits"}
           onClick={() => selectWorkspaceView("misfits")}>Import issues
           {unresolvedMisfits > 0 && <span>{unresolvedMisfits}</span>}</button>
@@ -4419,6 +4422,11 @@ export default function App() {
             paymentReturn={paymentReturn} onPaymentReturnHandled={setPaymentReturn} onFindPayment={beginPaymentBrowse} onOpenPosting={async (id) => {
             const { transaction } = await api<{ transaction: TransactionDetail }>(`/transactions/${id}`, {}, token);
             openTransactionInRegister(transaction);
+          }} />
+          : workspaceView === "exchange-rates"
+          ? <ExchangeRatesWorkspace token={token} onOpenTransaction={async (id, signal) => {
+            const { transaction } = await api<{ transaction: TransactionDetail }>(`/transactions/${id}`, { signal }, token);
+            if (!signal.aborted) openTransactionInRegister(transaction);
           }} />
           : workspaceView === "misfits"
           ? <ImportMisfits jobs={importJobs} accounts={accounts} currencies={currencies} token={token} onChanged={refresh} />

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   createReferenceRates,
+  listExchangeRatesPage,
   listReferenceRatesPage,
   referenceRateCanonicalJsonSchema,
 } from "../src/reference-rates.js";
@@ -30,6 +31,37 @@ test("reference rate listing is owner-scoped and pageable", async () => {
   assert.equal(result.rates[0].fromUnits, "100000000");
   assert.equal(result.rates[0].toUnits, "6123456");
   assert.equal(result.nextCursor, null);
+});
+
+test("the exchange rates workspace pages both rate types without losing unit precision", async () => {
+  const reference = { ...rateRow, xrate_id: 150, xrate_type: "reference", transaction_id: null, TransactionDate: null };
+  const transaction = { ...rateRow, xrate_id: 149, xrate_type: "transaction", ValidAt: null,
+    transaction_id: "9007199254740993", TransactionDate: "2026-08-19", to_units: "9223372036854775807" };
+  const pool = { async query(sql, values) {
+    assert.match(sql, /WHERE x\.owner_person_id = \?/);
+    assert.match(sql, /AND t\.owner_person_id = x\.owner_person_id/);
+    assert.match(sql, /ORDER BY x\.xrate_id DESC LIMIT \?/);
+    if (values.length === 2) {
+      assert.deepEqual(values, [7, 101]);
+      return [[reference, transaction, ...Array.from({ length: 99 }, (_, index) => ({
+        ...reference, xrate_id: 148 - index,
+      }))]];
+    }
+    assert.match(sql, /AND x\.xrate_type = \? AND x\.xrate_id < \?/);
+    assert.deepEqual(values, [7, "reference", 51, 101]);
+    return [[{ ...reference, xrate_id: 50 }]];
+  } };
+  const first = await listExchangeRatesPage(pool, 7);
+  assert.equal(first.rates.length, 100);
+  assert.equal(first.nextCursor, "51");
+  assert.equal(first.rates[0].validAt, "2026-08-18T14:32:00.000Z");
+  assert.deepEqual(first.rates[1], {
+    ...first.rates[0], id: 149, type: "transaction", validAt: null,
+    transactionId: "9007199254740993", transactionDate: "2026-08-19", toUnits: "9223372036854775807",
+  });
+  const next = await listExchangeRatesPage(pool, 7, { type: "reference", beforeRateId: 51 });
+  assert.deepEqual(next.rates.map((rate) => rate.id), [50]);
+  assert.equal(next.nextCursor, null);
 });
 
 test("a price batch reuses prior rates, rounds to currency scale, and replays exactly", async () => {

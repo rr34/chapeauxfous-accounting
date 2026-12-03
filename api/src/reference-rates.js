@@ -271,10 +271,9 @@ function isoTimestamp(value) {
   return text.endsWith("Z") ? text : `${text}Z`;
 }
 
-function mapRate(row) {
+function mapRateAmounts(row) {
   return {
     id: Number(row.xrate_id),
-    validAt: isoTimestamp(row.ValidAt),
     fromUnits: String(row.from_units),
     fromCurrencyId: Number(row.from_currency_id),
     fromCurrencyCode: String(row.from_currency_code).trim(),
@@ -286,14 +285,50 @@ function mapRate(row) {
   };
 }
 
-const rateSelect = `
-  SELECT x.xrate_id, x.ValidAt, x.from_units, x.from_currency_id,
+function mapRate(row) {
+  return { ...mapRateAmounts(row), validAt: isoTimestamp(row.ValidAt) };
+}
+
+const rateColumns = `x.xrate_id, x.ValidAt, x.from_units, x.from_currency_id,
          fc.CurrencyAbbreviation AS from_currency_code, fc.scale AS from_scale,
          x.to_units, x.to_currency_id,
-         tc.CurrencyAbbreviation AS to_currency_code, tc.scale AS to_scale
+         tc.CurrencyAbbreviation AS to_currency_code, tc.scale AS to_scale`;
+const rateTables = `
     FROM xrates x
     JOIN currencies fc ON fc.currency_id = x.from_currency_id
     JOIN currencies tc ON tc.currency_id = x.to_currency_id`;
+const rateSelect = `SELECT ${rateColumns} ${rateTables}`;
+
+export async function listExchangeRatesPage(pool, personId, { type, beforeRateId } = {}) {
+  const pageSize = 100;
+  const filters = ["x.owner_person_id = ?"];
+  const values = [personId];
+  if (type != null) {
+    filters.push("x.xrate_type = ?");
+    values.push(type);
+  }
+  if (beforeRateId != null) {
+    filters.push("x.xrate_id < ?");
+    values.push(beforeRateId);
+  }
+  const [rows] = await pool.query(
+    `SELECT ${rateColumns}, x.xrate_type, t.transaction_id, t.TransactionDate
+       ${rateTables}
+       LEFT JOIN transactions t ON t.transaction_id = x.transaction_id
+         AND t.owner_person_id = x.owner_person_id
+       WHERE ${filters.join(" AND ")}
+       ORDER BY x.xrate_id DESC LIMIT ?`,
+    [...values, pageSize + 1],
+  );
+  const rates = rows.slice(0, pageSize).map((row) => ({
+    ...mapRateAmounts(row),
+    validAt: row.ValidAt == null ? null : isoTimestamp(row.ValidAt),
+    type: row.xrate_type,
+    transactionId: row.transaction_id == null ? null : String(row.transaction_id),
+    transactionDate: row.TransactionDate,
+  }));
+  return { rates, nextCursor: rows.length > pageSize ? String(rates.at(-1).id) : null };
+}
 
 export async function getReferenceRate(pool, personId, rateId) {
   const resolvedRateId = positiveId(rateId, "reference_rate_id");
