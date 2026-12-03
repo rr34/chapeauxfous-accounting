@@ -23,7 +23,7 @@ import {
   listTransactions, listTransactionsPage, recordAccountView, updateAccount, updateTransaction, verifyAllPostedTransactions,
 } from "./accounting.js";
 import { createCurrency, listCurrencies, updateCurrency } from "./currencies.js";
-import { listExchangeRatesPage } from "./reference-rates.js";
+import { exchangeRateSortKeys, listExchangeRatesPage } from "./reference-rates.js";
 import { createRateSource, importRateSourceCsv, listRateSources, updateRateSource } from "./exchange-rate-sources.js";
 import { commitAccountDeletion, previewAccountDeletion } from "./account-delete.js";
 import { commitTransactionDeletion, previewTransactionDeletion } from "./transaction-delete.js";
@@ -252,16 +252,19 @@ const exchangeRatesQuery = z.object({
   type: z.enum(["reference", "transaction"]).optional(),
   cursor: rateListId.optional(),
   sourceId: rateListId.optional(),
+  sort: z.enum(exchangeRateSortKeys).optional(),
+  direction: z.enum(["asc", "desc"]).optional(),
 });
 
 app.get("/api/exchange-rates", requireAuth, async (req, res, next) => {
   try {
     const query = exchangeRatesQuery.safeParse(req.query);
     if (!query.success) return res.status(400).json({
-      error: "INVALID_EXCHANGE_RATES_QUERY", message: "Invalid exchange rate type, source, or page cursor.",
+      error: "INVALID_EXCHANGE_RATES_QUERY", message: "Invalid exchange rate filter, sort, or page cursor.",
     });
     res.json(await listExchangeRatesPage(pool, req.auth.personId, {
-      type: query.data.type, beforeRateId: query.data.cursor, sourceId: query.data.sourceId,
+      type: query.data.type, cursorRateId: query.data.cursor, sourceId: query.data.sourceId,
+      sort: query.data.sort, direction: query.data.direction,
     }));
   } catch (error) { next(error); }
 });

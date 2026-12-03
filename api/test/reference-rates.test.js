@@ -40,26 +40,29 @@ test("the exchange rates workspace pages both rate types without losing unit pre
   const pool = { async query(sql, values) {
     assert.match(sql, /WHERE x\.owner_person_id = \?/);
     assert.match(sql, /AND t\.owner_person_id = x\.owner_person_id/);
-    assert.match(sql, /ORDER BY x\.xrate_id DESC LIMIT \?/);
     if (values.length === 2) {
+      assert.match(sql, /ORDER BY \(COALESCE\(t\.TransactionDate, x\.ValidAt\) IS NULL\), COALESCE\(t\.TransactionDate, x\.ValidAt\) DESC, x\.xrate_id DESC LIMIT \?/);
       assert.deepEqual(values, [7, 101]);
-      return [[reference, transaction, ...Array.from({ length: 99 }, (_, index) => ({
+      return [[transaction, reference, ...Array.from({ length: 99 }, (_, index) => ({
         ...reference, xrate_id: 148 - index,
       }))]];
     }
-    assert.match(sql, /AND x\.xrate_type = \? AND x\.xrate_id < \?/);
-    assert.deepEqual(values, [7, "reference", 51, 101]);
+    assert.match(sql, /WHERE x\.owner_person_id = \? AND x\.xrate_id = \?/);
+    assert.match(sql, /OR s\.source_name > anchor\.sort_value/);
+    assert.match(sql, /s\.source_name <=> anchor\.sort_value AND x\.xrate_id < anchor\.xrate_id/);
+    assert.match(sql, /ORDER BY \(s\.source_name IS NULL\), s\.source_name ASC, x\.xrate_id DESC LIMIT \?/);
+    assert.deepEqual(values, [7, 51, 7, "reference", 101]);
     return [[{ ...reference, xrate_id: 50 }]];
   } };
   const first = await listExchangeRatesPage(pool, 7);
   assert.equal(first.rates.length, 100);
   assert.equal(first.nextCursor, "51");
-  assert.equal(first.rates[0].validAt, "2026-08-18T14:32:00.000Z");
-  assert.deepEqual(first.rates[1], {
-    ...first.rates[0], id: 149, type: "transaction", validAt: null,
+  assert.equal(first.rates[1].validAt, "2026-08-18T14:32:00.000Z");
+  assert.deepEqual(first.rates[0], {
+    ...first.rates[1], id: 149, type: "transaction", validAt: null,
     transactionId: "9007199254740993", transactionDate: "2026-08-19", toUnits: "9223372036854775807",
   });
-  const next = await listExchangeRatesPage(pool, 7, { type: "reference", beforeRateId: 51 });
+  const next = await listExchangeRatesPage(pool, 7, { type: "reference", cursorRateId: 51, sort: "source", direction: "asc" });
   assert.deepEqual(next.rates.map((rate) => rate.id), [50]);
   assert.equal(next.nextCursor, null);
 });

@@ -260,7 +260,8 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 :is(.invoice-table, .exchange-rates-table) { width: 100%; border-collapse: collapse; background: white; font-size: .875rem; }
 :is(.invoice-table, .exchange-rates-table) :is(th, td) { padding: .55rem .75rem; text-align: left; border-bottom: 1px solid #e5e9e3; }
 :is(.invoice-table, .exchange-rates-table) th { position: sticky; top: 0; background: #eef2ec; color: #526158; white-space: nowrap; }
-.invoice-table th button { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 700; }
+:is(.invoice-table, .exchange-rates-table) th button { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 700; }
+.exchange-rates-table th button:hover, .exchange-rates-table th button:focus-visible { text-decoration: underline; }
 :is(.invoice-table, .exchange-rates-table) tbody tr:last-child td { border-bottom: 0; }
 :is(.invoice-table, .exchange-rates-table) tbody tr:hover { background: #f5f8f3; }
 :is(.invoice-table, .exchange-rates-table) .link-button { padding: 0; text-decoration: underline; }

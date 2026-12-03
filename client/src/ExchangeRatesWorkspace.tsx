@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { formatRegisterDate } from "./LedgerTransactionRows";
-import { unitsToGroupedDecimal } from "./money";
+import { formatExchangeRate, unitsToGroupedDecimal } from "./money";
 import ExchangeRateSources, { type RateSource } from "./ExchangeRateSources";
 import type { Currency } from "./types";
 
@@ -21,12 +21,26 @@ type ExchangeRate = {
   sourceName: string | null;
 };
 type ExchangeRatesPage = { rates: ExchangeRate[]; nextCursor: string | null };
+const rateColumns = [
+  ["date", "Date"], ["type", "Type"], ["from", "From"], ["to", "To"],
+  ["forward", "Forward rate"], ["inverse", "Inverse rate"], ["source", "Source"], ["transaction", "Transaction"],
+] as const;
+type RateSort = typeof rateColumns[number][0];
+type SortDirection = "asc" | "desc";
 
 function rateDate(rate: Pick<ExchangeRate, "transactionDate" | "validAt">) {
   if (rate.transactionDate) return formatRegisterDate(rate.transactionDate);
   if (!rate.validAt) return "—";
   const [date, time] = rate.validAt.split("T");
   return `${formatRegisterDate(date)} ${time.replace(/(?:\.0+)?Z$/, "")} UTC`;
+}
+
+function ratePair(rate: ExchangeRate, inverse = false) {
+  const from = { units: rate.fromUnits, scale: rate.fromScale, code: rate.fromCurrencyCode };
+  const to = { units: rate.toUnits, scale: rate.toScale, code: rate.toCurrencyCode };
+  const [base, quote] = inverse ? [to, from] : [from, to];
+  const value = formatExchangeRate(base.units, base.scale, quote.units, quote.scale);
+  return value == null ? "—" : `1 ${base.code} = ${value} ${quote.code}`;
 }
 
 export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransaction }: {
@@ -40,6 +54,7 @@ export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransa
   const [sourcePanel, setSourcePanel] = useState(false);
   const [sourceLoadError, setSourceLoadError] = useState("");
   const [sourceRevision, setSourceRevision] = useState(0);
+  const [sort, setSort] = useState<{ column: RateSort; direction: SortDirection }>({ column: "date", direction: "desc" });
   const [cursors, setCursors] = useState<string[]>([]);
   const [page, setPage] = useState<ExchangeRatesPage | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -47,6 +62,7 @@ export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransa
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [transactionError, setTransactionError] = useState("");
   const openRequest = useRef<AbortController | null>(null);
+  const tableScroll = useRef<HTMLDivElement>(null);
   const cursor = cursors.at(-1);
 
   useEffect(() => {
@@ -55,14 +71,15 @@ export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransa
     if (type) query.set("type", type);
     if (cursor) query.set("cursor", cursor);
     if (sourceId) query.set("sourceId", sourceId);
-    const path = query.size ? `/exchange-rates?${query}` : "/exchange-rates";
-    api<ExchangeRatesPage>(path, { signal: controller.signal }, token).then((result) => {
+    query.set("sort", sort.column);
+    query.set("direction", sort.direction);
+    api<ExchangeRatesPage>(`/exchange-rates?${query}`, { signal: controller.signal }, token).then((result) => {
       if (!controller.signal.aborted) setPage(result);
     }).catch((error) => {
       if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : "Unable to load exchange rates.");
     });
     return () => controller.abort();
-  }, [token, type, cursor, sourceId, retry]);
+  }, [token, type, cursor, sourceId, retry, sort]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -84,6 +101,14 @@ export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransa
     setPage(null);
     setLoadError("");
     setTransactionError("");
+    if (tableScroll.current) tableScroll.current.scrollTop = 0;
+  }
+
+  function changeSort(column: RateSort) {
+    const direction = sort.column === column ? (sort.direction === "asc" ? "desc" : "asc")
+      : column === "date" ? "desc" : "asc";
+    setSort({ column, direction });
+    changePage([]);
   }
 
   async function openTransaction(id: string) {
@@ -148,34 +173,37 @@ export default function ExchangeRatesWorkspace({ token, currencies, onOpenTransa
         </select>
       </label>}
     </div>
-    {loadError ? <div>
-      <p role="alert">{loadError}</p>
-      <button type="button" className="secondary" onClick={() => { setLoadError(""); setRetry(retry + 1); }}>Retry</button>
-    </div> : !page ? <p className="register-message" role="status">Loading exchange rates…</p>
-      : !page.rates.length ? <p className="register-message">No exchange rates found.</p>
-      : <div className="exchange-rates-table-wrap">
+    <div className="exchange-rates-table-wrap" ref={tableScroll}>
         <table className="exchange-rates-table" aria-labelledby="exchange-rates-title">
           <thead><tr>
-            <th scope="col">Date</th>
-            <th scope="col">Type</th>
-            <th scope="col" className="amount">From</th>
-            <th scope="col" className="amount">To</th>
-            <th scope="col">Source</th>
-            <th scope="col">Transaction</th>
+            {rateColumns.map(([column, label]) => <th key={column} scope="col"
+              className={column === "from" || column === "to" ? "amount" : undefined}
+              aria-sort={sort.column === column ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
+              <button type="button" disabled={openingId != null} onClick={() => changeSort(column)}>
+                {label}{sort.column === column && <span aria-hidden="true"> {sort.direction === "asc" ? "▲" : "▼"}</span>}
+              </button>
+            </th>)}
           </tr></thead>
-          <tbody>{page.rates.map(({ transactionId, ...rate }) => <tr key={rate.id}>
+          <tbody>{page?.rates.map((rate) => <tr key={rate.id}>
             <td>{rateDate(rate)}</td>
             <td>{rate.type === "reference" ? "Reference" : "Transaction"}</td>
             <td className="amount">{unitsToGroupedDecimal(rate.fromUnits, rate.fromScale)} {rate.fromCurrencyCode}</td>
             <td className="amount">{unitsToGroupedDecimal(rate.toUnits, rate.toScale)} {rate.toCurrencyCode}</td>
+            <td>{ratePair(rate)}</td>
+            <td>{ratePair(rate, true)}</td>
             <td>{rate.sourceName ?? "—"}</td>
-            <td>{transactionId && <button type="button" className="link-button" disabled={openingId != null}
-              onClick={() => void openTransaction(transactionId)}>
-              {openingId === transactionId ? "Opening…" : `Open #${transactionId}`}
+            <td>{rate.transactionId && <button type="button" className="link-button" disabled={openingId != null}
+              onClick={() => { if (rate.transactionId) void openTransaction(rate.transactionId); }}>
+              {openingId === rate.transactionId ? "Opening…" : `Open #${rate.transactionId}`}
             </button>}</td>
           </tr>)}</tbody>
         </table>
-      </div>}
+    </div>
+    {loadError ? <div>
+      <p role="alert">{loadError}</p>
+      <button type="button" className="secondary" onClick={() => { setLoadError(""); setRetry(retry + 1); }}>Retry</button>
+    </div> : !page ? <p className="register-message" role="status">Loading exchange rates…</p>
+      : !page.rates.length && <p className="register-message">No exchange rates found.</p>}
     {transactionError && <p role="alert">{transactionError}</p>}
     {(cursors.length > 0 || page?.nextCursor) && <div className="exchange-rates-pagination">
       <button type="button" className="secondary" disabled={!cursors.length || openingId != null}

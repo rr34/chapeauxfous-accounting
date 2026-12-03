@@ -300,17 +300,55 @@ const rateTables = `
     JOIN currencies tc ON tc.currency_id = x.to_currency_id`;
 const rateSelect = `SELECT ${rateColumns} ${rateTables}`;
 
-export async function listExchangeRatesPage(pool, personId, { type, beforeRateId, sourceId } = {}) {
+const exchangeRateTables = `${rateTables}
+  LEFT JOIN transactions t ON t.transaction_id = x.transaction_id AND t.owner_person_id = x.owner_person_id
+  LEFT JOIN xrate_sources s ON s.xrate_source_id = x.xrate_source_id AND s.owner_person_id = x.owner_person_id`;
+
+function majorUnitAmount(units, scale) {
+  return `(${units} * CAST(IF(${scale} = 0, '1', CONCAT('0.', REPEAT('0', ${scale} - 1), '1')) AS DECIMAL(19,18)))`;
+}
+
+const fromAmount = majorUnitAmount("x.from_units", "fc.scale");
+const toAmount = majorUnitAmount("x.to_units", "tc.scale");
+const exchangeRateSorts = Object.freeze({
+  date: "COALESCE(t.TransactionDate, x.ValidAt)",
+  type: "CAST(x.xrate_type AS CHAR)",
+  from: fromAmount,
+  to: toAmount,
+  forward: `((${toAmount} + 0e0) / NULLIF(${fromAmount}, 0))`,
+  inverse: `((${fromAmount} + 0e0) / NULLIF(${toAmount}, 0))`,
+  source: "s.source_name",
+  transaction: "t.transaction_id",
+});
+export const exchangeRateSortKeys = Object.freeze(Object.keys(exchangeRateSorts));
+
+export async function listExchangeRatesPage(pool, personId, {
+  type, cursorRateId, sourceId, sort = "date", direction = "desc",
+} = {}) {
+  if (!Object.hasOwn(exchangeRateSorts, sort) || !["asc", "desc"].includes(direction)) {
+    throw applicationError("Invalid exchange rate sort.", 400, "INVALID_EXCHANGE_RATE_SORT");
+  }
   const pageSize = 100;
+  const sortValue = exchangeRateSorts[sort];
+  const sortDirection = direction === "asc" ? "ASC" : "DESC";
   const filters = ["x.owner_person_id = ?"];
-  const values = [personId];
+  const values = [];
+  let cursorJoin = "";
+  if (cursorRateId != null) {
+    cursorJoin = `CROSS JOIN (
+      SELECT ${sortValue} AS sort_value, x.xrate_id ${exchangeRateTables}
+       WHERE x.owner_person_id = ? AND x.xrate_id = ?
+    ) anchor`;
+    values.push(personId, cursorRateId);
+    const comparison = direction === "asc" ? ">" : "<";
+    filters.push(`((${sortValue} IS NULL AND anchor.sort_value IS NOT NULL)
+      OR ${sortValue} ${comparison} anchor.sort_value
+      OR (${sortValue} <=> anchor.sort_value AND x.xrate_id < anchor.xrate_id))`);
+  }
+  values.push(personId);
   if (type != null) {
     filters.push("x.xrate_type = ?");
     values.push(type);
-  }
-  if (beforeRateId != null) {
-    filters.push("x.xrate_id < ?");
-    values.push(beforeRateId);
   }
   if (sourceId != null) {
     filters.push("s.xrate_source_id = ?");
@@ -318,13 +356,10 @@ export async function listExchangeRatesPage(pool, personId, { type, beforeRateId
   }
   const [rows] = await pool.query(
     `SELECT ${rateColumns}, x.xrate_type, t.transaction_id, t.TransactionDate, s.source_name
-       ${rateTables}
-       LEFT JOIN transactions t ON t.transaction_id = x.transaction_id
-         AND t.owner_person_id = x.owner_person_id
-       LEFT JOIN xrate_sources s ON s.xrate_source_id = x.xrate_source_id
-         AND s.owner_person_id = x.owner_person_id
+       ${exchangeRateTables}
+       ${cursorJoin}
        WHERE ${filters.join(" AND ")}
-       ORDER BY x.xrate_id DESC LIMIT ?`,
+       ORDER BY (${sortValue} IS NULL), ${sortValue} ${sortDirection}, x.xrate_id DESC LIMIT ?`,
     [...values, pageSize + 1],
   );
   const rates = rows.slice(0, pageSize).map((row) => ({

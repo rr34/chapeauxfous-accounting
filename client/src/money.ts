@@ -44,6 +44,22 @@ export function unitsToGroupedDecimal(value: string, scale: number): string {
   return fractional === undefined ? groupedWhole : `${groupedWhole}.${fractional}`;
 }
 
+export function formatExchangeRate(fromUnits: string, fromScale: number, toUnits: string, toScale: number): string | null {
+  const numerator = BigInt(toUnits) * 10n ** BigInt(fromScale);
+  const denominator = BigInt(fromUnits) * 10n ** BigInt(toScale);
+  if (numerator <= 0n || denominator <= 0n) return null;
+  const whole = numerator / denominator;
+  let places = Math.max(0, 12 - whole.toString().length);
+  if (whole === 0n) {
+    places = 11;
+    for (let shifted = numerator; shifted < denominator; shifted *= 10n) places += 1;
+  }
+  const scaled = numerator * 10n ** BigInt(places);
+  const rounded = (scaled + denominator / 2n) / denominator;
+  const display = unitsToGroupedDecimal(rounded.toString(), places);
+  return places === 0 ? display : display.replace(/\.?0+$/, "");
+}
+
 export function parseTags(value: string): Array<{ key: string; value: string }> {
   if (!value.trim()) return [];
   return value.split(",").map((part) => {
