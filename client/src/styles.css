@@ -155,6 +155,9 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-actions, .invoice-inline-form { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
 .ledger-search-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .8rem; }
 .ledger-search-controls > label { max-width: 20rem; }
+.ledger-search-results { display: grid; gap: .75rem; margin: 1rem 0; }
+.ledger-search-results > .transaction-detail { border: 1px solid #e0e4dd; border-radius: 8px; }
+.ledger-search-results .detail-title { flex-wrap: wrap; gap: .5rem 1rem; overflow-wrap: anywhere; }
 .transaction-tags, .detail-line .transaction-tags {
   display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .45rem; margin: .35rem 0;
   font-size: .78rem; min-width: 0;

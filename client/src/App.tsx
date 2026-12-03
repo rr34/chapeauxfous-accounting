@@ -15,7 +15,6 @@ import { TaggedTransactionGroup, tagName, TransactionTags, useTransactionTags } 
 import TransactionDetailView, { type DisplayLine } from "./TransactionDetailView";
 import { formatRegisterDate, GroupedLedgerTransaction, LedgerPostingRow, LedgerTransactionRow,
   movementEffectClass, signedAccountMovement } from "./LedgerTransactionRows";
-import TransactionGroupView from "./TransactionGroupView";
 import { LookAhead, RecurrenceSetup, type RecurrenceRequest } from "./RecurringTransactions";
 import type {
   Account, AccountLedgerEntry, ApiTokenCredential, BalanceAssertion, CreatedApiToken, Currency,
@@ -2065,9 +2064,9 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
     setQuery(text ? { text } : null);
   }
 
-  function renderTransaction(transaction: TransactionDetail, grouped = false) {
+  function renderTransaction(transaction: TransactionDetail) {
     return <LedgerTransactionDetail key={transaction.id} transaction={transaction} accounts={accounts} token={token}
-      group={grouped ? {} : undefined} paymentPicker={paymentPicker} onOpenInvoiceLinks={onOpenInvoiceLinks}
+      paymentPicker={paymentPicker} onOpenInvoiceLinks={onOpenInvoiceLinks}
       onOpenInRegister={onOpenInRegister} onDelete={onDelete} onBrowseTag={onBrowseTag} matchedTagId={null}
       onRecurrence={onRecurrence} onTagsChanged={() => setTagsRevision((revision) => revision + 1)} />;
   }
@@ -2094,10 +2093,12 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
     </select></label></div>
     {tagError && <p className="error" role="alert">{tagError}</p>}
     {query ? <>
-      <TransactionGroupView transactions={search?.transactions ?? []} transactionKey={(transaction) => transaction.id}
-        renderTransaction={(transaction) => renderTransaction(transaction, true)}
-        loadingMessage={searchBusy ? "Searching transactions…" : undefined}
-        emptyMessage="No matching transactions." error={searchError} />
+      {Boolean(search?.transactions.length) && <div className="ledger-search-results">
+        {search?.transactions.map(renderTransaction)}
+      </div>}
+      {searchBusy && <p role="status">Searching transactions…</p>}
+      {searchError && <p className="error" role="alert">{searchError}</p>}
+      {!searchBusy && !searchError && search?.transactions.length === 0 && <p className="muted">No matching transactions.</p>}
       {search?.nextCursor && <button type="button" className="secondary" disabled={searchBusy}
         onClick={() => {
           if (searchController.current && search.nextCursor) {
