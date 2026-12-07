@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ClipboardEvent } from "react";
 import { api, downloadEvidenceFile, uploadEvidenceFile } from "./api";
 import { unitsToDecimal } from "./money";
 import type { Account, BalanceAssertion, StatementImportJob } from "./types";
+
+const evidenceImageTypes = ["image/png", "image/jpeg", "image/webp"];
 
 function fullPaths(accounts: Account[]) {
   const byId = new Map(accounts.map((account) => [account.id, account]));
@@ -107,18 +110,37 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
     setBusy("upload"); setError(""); setNotice("");
     try {
       const lowerName = sourceFile.name.toLowerCase();
-      const isBinaryEvidence = ["application/pdf", "image/png", "image/jpeg", "image/webp"]
+      const isBinaryEvidence = ["application/pdf", ...evidenceImageTypes]
         .includes(sourceFile.type) || /\.(pdf|png|jpe?g|webp)$/u.test(lowerName);
       const isText = ["text/plain", "text/csv", "application/csv"].includes(sourceFile.type)
         || lowerName.endsWith(".txt") || lowerName.endsWith(".csv");
       if (!isBinaryEvidence && !isText) throw new Error("Choose a PDF, PNG, JPEG, WebP, TXT, or CSV file.");
       const result = await uploadEvidenceFile<{ job: StatementImportJob }>(account.id, sourceFile, token);
       setStatementJobs((current) => [result.job, ...current]);
-      setSourceFile(null);
-      if (sourceFileInput.current) sourceFileInput.current.value = "";
+      clearSourceFile();
       setNotice("The original file evidence is saved in Accounting. Nothing has been posted.");
     } catch (nextError) { setError(message(nextError)); }
     finally { setBusy(""); }
+  }
+
+  function clearSourceFile() {
+    setSourceFile(null);
+    if (sourceFileInput.current) sourceFileInput.current.value = "";
+  }
+
+  function pasteSourceImage(event: ClipboardEvent<HTMLElement>) {
+    if (activeStatementJob || busy) return;
+    const image = Array.from(event.clipboardData.files).find((file) => file.type.startsWith("image/"));
+    if (!image) return;
+    event.preventDefault();
+    if (!evidenceImageTypes.includes(image.type)) {
+      setError("Paste a PNG, JPEG, or WebP image.");
+      return;
+    }
+    if (sourceFileInput.current) sourceFileInput.current.value = "";
+    setSourceFile(image);
+    setError("");
+    setNotice("");
   }
 
   async function saveTransactionText() {
@@ -149,7 +171,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
         copiedResetTimer.current = null;
       }, 3000);
       setNotice(kind === "statement"
-        ? "Statement handoff copied. The agent will retrieve the complete PDF from Accounting."
+        ? "Statement handoff copied. The agent will retrieve the saved evidence from Accounting."
         : "Transaction-list handoff copied. The agent may discard irrelevant copied text and will prepare only the dated movements it can support.");
     } catch {
       setHandoffCopied("");
@@ -193,9 +215,9 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   return <section className="statement-workspace card">
     <div className="section-heading"><div><p className="eyebrow">Agent import workflow</p>
       <h2>Import transactions for one account</h2></div></div>
-    <p className="muted">Save a statement PDF or noisy copied transaction text in Accounting. Your agent retrieves that exact evidence, creates a pending review in the selected account, and leaves posting for your explicit approval.</p>
+    <p className="muted">Your agent retrieves the evidence you save in Accounting and prepares a review for the selected account. You approve posting after review.</p>
     <div className="statement-layout">
-      <section className="statement-import-panel">
+      <section className="statement-import-panel" onPaste={pasteSourceImage}>
         <h3>Destination account</h3>
         <label>Account receiving these movements<select value={accountId} onChange={(event) => {
           const value = event.target.value;
@@ -213,13 +235,18 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
         {!activeStatementJob && <>
           <label>Evidence file (PDF, image, TXT, or CSV)<input ref={sourceFileInput} type="file"
             accept="application/pdf,image/png,image/jpeg,image/webp,text/plain,text/csv,.pdf,.png,.jpg,.jpeg,.webp,.txt,.csv"
+            disabled={Boolean(busy)}
             onChange={(event) => setSourceFile(event.target.files?.[0] ?? null)} /></label>
-          <button type="button" className="primary" disabled={!account || !sourceFile || Boolean(busy)}
-            onClick={() => void uploadSourceEvidence()}>{busy === "upload" ? "Uploading…" : "Save uploaded file"}</button>
-          <p className="muted">Or paste text directly below. Uploaded files and pasted text can each be interpreted as a statement or as a transaction list.</p>
-          <label>Copied evidence text<textarea rows={10} value={transactionText}
+          <label>Paste a screenshot or copied text<textarea rows={10} value={transactionText}
             placeholder="Paste statement details or a transaction list here. Extra headings, categories, formatting, and unrelated text are okay."
             onChange={(event) => setTransactionText(event.target.value)} /></label>
+          <div aria-live="polite">{sourceFile && <div className="statement-file">
+            <strong>{sourceFile.name}</strong>
+            <div className="statement-evidence-actions"><button type="button" className="link-button"
+              disabled={Boolean(busy)} onClick={clearSourceFile}>Remove selected file</button></div>
+          </div>}</div>
+          <button type="button" className="primary" disabled={!account || !sourceFile || Boolean(busy)}
+            onClick={() => void uploadSourceEvidence()}>{busy === "upload" ? "Uploading…" : "Save evidence file"}</button>
           <button type="button" className="secondary" disabled={!account || !transactionText.trim() || Boolean(busy)}
             onClick={() => void saveTransactionText()}>{busy === "text-upload" ? "Saving…" : "Save pasted text"}</button>
         </>}
