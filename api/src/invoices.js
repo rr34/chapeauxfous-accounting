@@ -9,7 +9,7 @@ import { assertInvoiceLinesUnreconciled, invoiceTransaction, postInvoiceLedger, 
   saveInvoiceLedgerDraft, setInvoiceAdvancePosting, updateInvoiceLedgerDate } from "./invoice-ledger.js";
 import { validateInvoiceReceiptRefs } from "./invoice-receipts.js";
 import { findInvoicePaymentCredits, invoiceMinorToLedgerUnits, invoicePaymentInput, linkInvoiceDeposit, linkInvoicePayment, previewInvoiceDeposit,
-  paymentReceivable, readInvoicePayments, recordInvoicePayment } from "./invoice-payments.js";
+  ledgerUnitsToInvoiceMinor, paymentReceivable, readInvoicePayments, recordInvoicePayment } from "./invoice-payments.js";
 
 const policies = {
   ach_only: ["us_bank_account"],
@@ -871,11 +871,31 @@ export function createInvoiceService(pool, {
       WHERE ${conditions.join(" AND ")}
       ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     [...params, limit + 1, offset]);
+    const page = rows.slice(0, limit);
+    const splitsByInvoice = new Map(page.map(({ invoice_id }) => [invoice_id, []]));
+    if (page.length) {
+      const [splits] = await pool.execute(`SELECT i.invoice_id, i.currency, a.account_id, a.AccountName AS account_name,
+        c.scale, SUM(li.amount_units) AS amount_units
+        FROM accounting_invoices i
+        JOIN transactions t ON t.transaction_id = i.ledger_transaction_id AND t.owner_person_id = i.owner_person_id
+        JOIN line_items li ON li.transaction_id = t.transaction_id AND li.account_id <> i.receivable_account_id
+        JOIN accounts a ON a.account_id = li.account_id AND a.owner_person_id = i.owner_person_id
+        JOIN currencies c ON c.currency_id = a.account_currency_id
+        WHERE i.owner_person_id = ? AND i.invoice_id IN (${page.map(() => "?").join(", ")})
+        GROUP BY i.invoice_id, i.currency, a.account_id, a.AccountName, c.scale
+        ORDER BY a.AccountName, a.account_id`, [owner, ...page.map(({ invoice_id }) => invoice_id)]);
+      for (const split of splits) {
+        splitsByInvoice.get(split.invoice_id).push({
+          accountId: Number(split.account_id), accountName: split.account_name,
+          amountMinor: ledgerUnitsToInvoiceMinor(-BigInt(split.amount_units), split.currency, Number(split.scale)),
+        });
+      }
+    }
     return {
-      objects: rows.slice(0, limit).map((row) => ({
+      objects: page.map((row) => ({
         id: row.invoice_id, invoiceNumber: Number(row.invoice_number), postingDate: row.posting_date,
         payerName: row.payer_name, payerEmail: row.payer_email, status: row.invoice_status,
-        amountMinor: Number(row.amount_minor), currency: row.currency,
+        amountMinor: Number(row.amount_minor), currency: row.currency, splitAccounts: splitsByInvoice.get(row.invoice_id),
       })),
       nextOffset: rows.length > limit ? offset + limit : null,
     };

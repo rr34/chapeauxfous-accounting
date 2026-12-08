@@ -25,17 +25,29 @@ const accounts = [
   { account_id: 13, type: "income", name: "Revenue", is_suspense: 0, account_currency_id: 1, scale: 2 },
 ];
 
-test("invoice table filters posted ledger dates and invoice fields before paginating", async () => {
+test("invoice table filters before paginating and totals ledger splits by account on the returned page", async () => {
   const row = { invoice_id: id, invoice_number: "27", posting_date: "2026-11-15",
     payer_name: "Acme", payer_email: null, invoice_status: "paid", amount_minor: "500", currency: "USD" };
+  const invoiceIds = [id, ...Array.from({ length: 25 }, (_, index) => `${id.slice(0, -2)}${String(index).padStart(2, "0")}`)];
   const service = createInvoiceService({ async execute(sql, params) {
+    if (sql.includes("SUM(li.amount_units)")) {
+      assert.match(sql, /li.transaction_id = t.transaction_id AND li.account_id <> i.receivable_account_id/);
+      assert.match(sql, /WHERE i.owner_person_id = \? AND i.invoice_id IN/);
+      assert.match(sql, /GROUP BY i.invoice_id, i.currency, a.account_id/);
+      assert.deepEqual(params, [7, ...invoiceIds.slice(0, 25)]);
+      return [[
+        { invoice_id: id, currency: "USD", account_id: "14", account_name: "Advance", amount_units: "500", scale: 3 },
+        { invoice_id: id, currency: "USD", account_id: "13", account_name: "Labor", amount_units: "-3000", scale: 3 },
+        { invoice_id: id, currency: "USD", account_id: "12", account_name: "Materials", amount_units: "-2500", scale: 3 },
+      ]];
+    }
     assert.match(sql, /LEFT JOIN transactions t ON t.transaction_id = i.ledger_transaction_id/);
     assert.match(sql, /t.owner_person_id = i.owner_person_id AND t.TransactionState = 'posted'/);
     assert.match(sql, /WHERE i.owner_person_id = \? AND t.TransactionDate >= \? AND t.TransactionDate <= \?/);
     assert.match(sql, /i.invoice_number = \?.*LOCATE.*i.invoice_status = \?/);
     assert.match(sql, /ORDER BY \(t.TransactionDate\) IS NULL, t.TransactionDate ASC, i.invoice_number DESC LIMIT \? OFFSET \?/);
     assert.deepEqual(params, [7, "2026-11-01", "2026-11-30", 27, "Acme", "paid", 26, 25]);
-    return [Array.from({ length: 26 }, (_, index) => ({ ...row, invoice_number: String(27 + index) }))];
+    return [invoiceIds.map((invoice_id, index) => ({ ...row, invoice_id, invoice_number: String(27 + index) }))];
   } });
   const result = await service.listTable(7, invoiceTableQuery.parse({
     sort: "postingDate", direction: "asc", offset: "25", postedFrom: "2026-11-01",
@@ -44,7 +56,13 @@ test("invoice table filters posted ledger dates and invoice fields before pagina
   assert.equal(result.nextOffset, 50);
   assert.equal(result.objects.length, 25);
   assert.deepEqual(result.objects[0], { id, invoiceNumber: 27, postingDate: "2026-11-15",
-    payerName: "Acme", payerEmail: null, status: "paid", amountMinor: 500, currency: "USD" });
+    payerName: "Acme", payerEmail: null, status: "paid", amountMinor: 500, currency: "USD",
+    splitAccounts: [
+      { accountId: 14, accountName: "Advance", amountMinor: -50 },
+      { accountId: 13, accountName: "Labor", amountMinor: 300 },
+      { accountId: 12, accountName: "Materials", amountMinor: 250 },
+    ] });
+  assert.deepEqual(result.objects[1].splitAccounts, []);
   assert.equal(invoiceTableQuery.safeParse({ sort: "unknown" }).success, false);
   assert.equal(invoiceTableQuery.safeParse({ postedFrom: "2026-11-30", postedThrough: "2026-11-01" }).success, false);
 });

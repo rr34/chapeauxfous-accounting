@@ -270,6 +270,12 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
   .invoice-header-payment { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .invoice-list { margin: 0; padding: 0; list-style: none; }
+.invoice-account-amounts { display: grid; gap: .2rem; margin: 0; }
+.invoice-account-amounts > div { display: grid; grid-template-columns: minmax(7rem, 1fr) auto; gap: .75rem; }
+.invoice-account-amounts dt { overflow-wrap: anywhere; }
+.invoice-account-amounts dd { margin: 0; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.invoice-account-summary { width: min(100%, 32rem); }
+.invoice-account-summary h3 { margin: 0 0 .35rem; }
 :is(.invoice-table-wrap, .exchange-rates-table-wrap) { overflow: auto; min-width: 0; min-height: 0; border: 1px solid #e0e4dd; border-radius: 8px; }
 :is(.invoice-table, .exchange-rates-table) { width: 100%; border-collapse: collapse; background: white; font-size: .875rem; }
 :is(.invoice-table, .exchange-rates-table) :is(th, td) { padding: .55rem .75rem; text-align: left; border-bottom: 1px solid #e5e9e3; }

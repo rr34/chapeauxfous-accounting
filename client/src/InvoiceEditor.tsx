@@ -18,6 +18,19 @@ export function invoiceCurrencyScale(currency: string) {
   return new Intl.NumberFormat(undefined, { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2;
 }
 
+type InvoiceAccountAmount = { accountId?: number; accountName: string; amountMinor: number };
+
+export function InvoiceAccountAmounts({ amounts, currency }: { amounts: InvoiceAccountAmount[]; currency: string }) {
+  const format = new Intl.NumberFormat(undefined, { style: "currency", currency });
+  const divisor = 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2);
+  return <dl className="invoice-account-amounts">
+    {[...amounts].sort((left, right) => left.accountName.localeCompare(right.accountName)).map((amount) =>
+      <div key={amount.accountId ?? "default"}>
+        <dt>{amount.accountName}</dt><dd>{format.format(amount.amountMinor / divisor)}</dd>
+      </div>)}
+  </dl>;
+}
+
 export const blankInvoiceLine = (): EditableInvoiceLine => ({ key: crypto.randomUUID(), description: "", amount: "" });
 
 export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
@@ -80,12 +93,29 @@ export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock
   const editingLocked = busy || Boolean(confirmation);
   const lineLimit = creating ? 100 : 501;
   const started = draft.lines.some((line) => line.description.trim() || line.amount.trim() || line.receiptRef);
-  const total = (() => {
+  const { total, accountAmounts } = (() => {
     try {
       const scale = invoiceCurrencyScale(draft.currency);
-      const amount = draft.lines.reduce((sum, line) => sum + Number(decimalToUnits(line.amount.trim() || "0", scale)), 0);
-      return new Intl.NumberFormat(undefined, { style: "currency", currency: draft.currency }).format(amount / 10 ** scale);
-    } catch { return "Invalid total"; }
+      const suspenseAccounts = selectable.filter((account) => account.suspense && account.id !== draft.receivableAccountId);
+      const defaultAccountId = suspenseAccounts.length === 1 ? suspenseAccounts[0].id : undefined;
+      const totals = new Map<number | undefined, bigint>();
+      let amount = 0n;
+      for (const line of draft.lines) {
+        if (!line.amount.trim() && !line.description.trim()) continue;
+        const units = BigInt(decimalToUnits(line.amount.trim() || "0", scale));
+        const accountId = line.accountId ?? defaultAccountId;
+        totals.set(accountId, (totals.get(accountId) ?? 0n) + units);
+        amount += units;
+      }
+      const format = new Intl.NumberFormat(undefined, { style: "currency", currency: draft.currency });
+      return {
+        total: format.format(Number(amount) / 10 ** scale),
+        accountAmounts: Array.from(totals, ([accountId, units]) => ({
+          accountId, accountName: accountId == null ? defaultLineAccountLabel : accountNames.get(accountId) ?? `Account #${accountId}`,
+          amountMinor: Number(units),
+        })),
+      };
+    } catch { return { total: "Invalid total", accountAmounts: [] }; }
   })();
   const setLine = (key: string, changes: Partial<EditableInvoiceLine>) =>
     onChange({ ...draft, lines: draft.lines.map((line) => line.key === key ? { ...line, ...changes } : line) });
@@ -190,6 +220,10 @@ export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock
           <button className="secondary" type="button" disabled={draft.lines.length >= lineLimit} onClick={addLine}>Add line</button>
         </div>}
       </fieldset>
+      {accountAmounts.length > 0 && <div className="invoice-account-summary">
+        <h3>Split account totals</h3>
+        <InvoiceAccountAmounts amounts={accountAmounts} currency={draft.currency} />
+      </div>}
       {creating && <p className="muted">You only need one line to start. Payer, due date, and prices can be filled in later.</p>}
       {editLock && <p className="muted">{editLock}</p>}
       {details}

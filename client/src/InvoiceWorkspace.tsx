@@ -4,7 +4,7 @@ import { api, fetchInvoicePdf, uploadInvoiceReceipt } from "./api";
 import { decimalToUnits, unitsToDecimal } from "./money";
 import type { Account } from "./types";
 import InvoiceAdvanceForm, { type AppliedInvoiceAdvance, type InvoiceAdvanceOption } from "./InvoiceAdvanceForm";
-import InvoiceEditor, { blankInvoiceLine, invoiceCurrencyScale as scale,
+import InvoiceEditor, { blankInvoiceLine, InvoiceAccountAmounts, invoiceCurrencyScale as scale,
   type InvoiceDraftFields, type InvoiceReceiptOption, type PaymentMethods } from "./InvoiceEditor";
 import InvoicePaymentForm, { type InvoicePayment, type InvoicePaymentCredit, type InvoicePaymentReturn,
   type InvoicePaymentTarget } from "./InvoicePaymentForm";
@@ -32,7 +32,7 @@ type Invoice = {
 };
 type Draft = InvoiceDraftFields & { invoice: Invoice | null };
 type InvoiceRow = Pick<Invoice, "id" | "invoiceNumber" | "payerName" | "payerEmail" | "status" | "amountMinor" | "currency">
-  & { postingDate: string | null };
+  & { postingDate: string | null; splitAccounts: { accountId: number; accountName: string; amountMinor: number }[] };
 type Page = { objects: InvoiceRow[]; nextOffset: number | null };
 const sortColumns = [
   ["postingDate", "Posting date"], ["invoiceNumber", "Invoice number"], ["customer", "Customer"], ["status", "Payment status"],
@@ -593,7 +593,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
               {label} <span aria-hidden="true">{active ? (sort.direction === "asc" ? "↑" : "↓") : "↕"}</span>
             </button>
           </th>;
-        })}<th scope="col" className="amount">Total</th></tr></thead>
+        })}<th scope="col">Split accounts</th><th scope="col" className="amount">Total</th></tr></thead>
         <tbody>
           {page.objects.map((invoice) => <tr key={invoice.id}>
             <td>{invoice.postingDate ?? "Unposted"}</td>
@@ -602,9 +602,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
               onClick={() => void run(() => openInvoice(invoice.id))}>#{invoice.invoiceNumber}</button></td>
             <td>{invoice.payerName || invoice.payerEmail || "—"}</td>
             <td>{statusLabel(invoice.status)}</td>
+            <td>{invoice.splitAccounts?.length ? <InvoiceAccountAmounts currency={invoice.currency}
+              amounts={invoice.splitAccounts.map((split) => ({
+                ...split, accountName: fullAccountNames.get(split.accountId) ?? split.accountName,
+              }))} /> : <span className="muted">—</span>}</td>
             <td className="amount">{money(invoice.amountMinor, invoice.currency)}</td>
           </tr>)}
-          {!busy && page.objects.length === 0 && <tr><td colSpan={5}>No invoices found.</td></tr>}
+          {!busy && page.objects.length === 0 && <tr><td colSpan={6}>No invoices found.</td></tr>}
         </tbody>
       </table>
     </div>
