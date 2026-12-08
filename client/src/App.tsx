@@ -573,7 +573,7 @@ type TransactionRate = Omit<TransactionDetail["rates"][number], "id"> & {
 const spreadMemo = /^Spread(?: · |$)/;
 type EditableLine = { id: number | null; accountId: string; amount: string; value: string; memo: string;
   rateDecimal: string; rateDirection: RateDirection; rateChanges: "amount" | "value"; autoBalance: boolean;
-  pendingMovement?: string; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole };
+  movementInput?: string; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole };
 type EditableImportRecord = Omit<CanonicalImportRecord, "value_decimal"> & {
   value_decimal: string | null;
   editorKey: string;
@@ -906,7 +906,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const fee = entries.filter(({ line, account }) => line.exchangeRole === "fee" || account?.type === "expense");
     if (new Set(movements.map(({ account }) => account?.currencyId)).size < 2 || initialTransaction?.invoiceLinks?.length) return null;
     const extra = entries.filter((entry) => !movements.includes(entry) && !fee.includes(entry)
-      && (entry.line.accountId || entry.line.memo || entry.line.pendingMovement || (!entry.line.autoBalance && entry.line.amount)));
+      && (entry.line.accountId || entry.line.memo || entry.line.movementInput || (!entry.line.autoBalance && entry.line.amount)));
     return { movements, expenses: fee, extra, fee: fee.length === 1 ? fee[0] : undefined };
   }
 
@@ -1033,7 +1033,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   function addFee() {
     setLines((current) => {
-      const blank = current.findIndex((line) => !line.accountId && !line.memo && !line.pendingMovement
+      const blank = current.findIndex((line) => !line.accountId && !line.memo && !line.movementInput
         && (line.autoBalance || (!line.amount && !line.value)));
       const fee = { ...blankLine(), memo: "Stated fee", exchangeRole: "fee" as const };
       return blank === -1 ? [...current, fee] : current.map((line, index) => index === blank ? fee : line);
@@ -1113,25 +1113,34 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function updateLine(index: number, patch: Partial<EditableLine>) {
-    const enteringMovement = Object.hasOwn(patch, "pendingMovement");
+    const enteringMovement = Object.hasOwn(patch, "movementInput");
     const manualValue = enteringMovement || Object.hasOwn(patch, "amount") || Object.hasOwn(patch, "value");
     setLines((current) => {
       const line = current[index];
       const consumeBlank = isRegisterEdit && line.autoBalance
         && (Boolean(patch.accountId) || Object.hasOwn(patch, "memo") || manualValue);
       const chosenAccount = Object.hasOwn(patch, "accountId") ? accountMap.get(Number(patch.accountId)) : null;
+      const previousAccount = accountMap.get(Number(line.accountId));
       const needsNativeAmount = line.autoBalance && chosenAccount
         && chosenAccount.currencyId !== resolvedValuationCurrencyId;
-      let amount = patch.amount ?? line.amount;
-      let pendingMovement = patch.pendingMovement ?? line.pendingMovement;
-      if (enteringMovement || needsNativeAmount) amount = "";
-      if (chosenAccount && pendingMovement != null) {
-        const movement = decimalParts(pendingMovement) ? normalizeDecimalInput(pendingMovement) : pendingMovement.trim();
-        amount = postingAmountFromMovement(movement, chosenAccount.type);
-        pendingMovement = undefined;
+      let amount = needsNativeAmount ? "" : patch.amount ?? line.amount;
+      let movementInput = patch.movementInput ?? line.movementInput;
+      let value = enteringMovement && line.autoBalance ? "" : patch.value ?? line.value;
+      const reassigningMovement = layout !== "standard" && !line.autoBalance && chosenAccount
+        && chosenAccount.id !== previousAccount?.id;
+      if (reassigningMovement && previousAccount) {
+        movementInput ??= accountMovementInput(line.amount, previousAccount.type);
+        if (chosenAccount.currencyId !== previousAccount.currencyId) value = "";
+        else if (debitIncreasesAccount(chosenAccount.type) !== debitIncreasesAccount(previousAccount.type)) {
+          value = reversePostingSign(value);
+        }
       }
-      const edited = synchronizeLine({ ...line, ...patch, amount, pendingMovement,
-        value: enteringMovement && line.autoBalance ? "" : patch.value ?? line.value,
+      if ((enteringMovement || reassigningMovement) && movementInput != null) {
+        const account = chosenAccount ?? previousAccount;
+        const movement = decimalParts(movementInput) ? normalizeDecimalInput(movementInput) : movementInput.trim();
+        amount = account ? postingAmountFromMovement(movement, account.type) : "";
+      }
+      const edited = synchronizeLine({ ...line, ...patch, amount, value, movementInput,
         rateSource: Object.hasOwn(patch, "accountId") && patch.accountId !== line.accountId
           ? "implied" : line.rateSource,
         autoBalance: consumeBlank || manualValue ? false : line.autoBalance });
@@ -1155,10 +1164,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       aria-label={`Signed amount for ${accountName}, line ${index + 1}`}
       placeholder="± amount"
       title={lineAccount ? undefined : "Positive increases the account you select. Negative decreases it."}
-      value={lineAccount ? accountMovementInput(line.amount, lineAccount.type) : line.pendingMovement ?? ""}
-      onChange={(event) => updateLine(index, lineAccount
-        ? { amount: postingAmountFromMovement(event.target.value, lineAccount.type) }
-        : { pendingMovement: event.target.value })} />;
+      value={line.movementInput ?? (lineAccount ? accountMovementInput(line.amount, lineAccount.type) : "")}
+      onChange={(event) => updateLine(index, { movementInput: event.target.value })} />;
   }
 
   function updateLineRate(index: number, rateDecimal: string) {
@@ -1169,7 +1176,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         const amount = line.rateDirection === "value-per-amount"
           ? decimalQuotientToScale(line.value, rateDecimal, account?.scale ?? 2)
           : decimalProductToScale(line.value, rateDecimal, account?.scale ?? 2);
-        return { ...line, rateDecimal, amount: amount ?? line.amount, rateSource: "edited" };
+        return { ...line, rateDecimal, amount: amount ?? line.amount,
+          movementInput: amount != null && !sameDecimalInput(amount, line.amount) ? undefined : line.movementInput,
+          rateSource: "edited" };
       }
       const value = line.rateDirection === "value-per-amount"
         ? decimalProductToScale(line.amount, rateDecimal, valuationCurrency?.scale ?? 2)
@@ -1206,7 +1215,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     || activeLines.some((line, index) => {
       const saved = savedDraft.lines[index];
       if (line.id !== saved.id || line.accountId !== saved.accountId || line.memo !== saved.memo
-        || (line.pendingMovement ?? "") !== (saved.pendingMovement ?? "")
+        || (!line.accountId && (line.movementInput ?? "") !== (saved.movementInput ?? ""))
         || !sameDecimalInput(line.amount, saved.amount) || !sameDecimalInput(line.value, saved.value)) return true;
       if (line.rateSource !== "edited") return false;
       const savedRate = line.rateDirection === saved.rateDirection
@@ -1255,7 +1264,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const liveStatus = isExchange ? exchangeError || `Exchange balances in ${receivedAccount?.currencyCode}.`
     : !valuationCurrency ? "Choose the transaction value currency."
     : unassignedBalancingLine ? `Assign an account to the ${lines.at(-1)?.value} ${valuationCurrency.code} balancing line.`
-    : firstIncompleteLine >= 0 && activeLines[firstIncompleteLine].pendingMovement
+    : firstIncompleteLine >= 0 && !activeLines[firstIncompleteLine].accountId && activeLines[firstIncompleteLine].movementInput
       ? `Choose an account for split ${firstIncompleteLine + 1}.`
     : firstIncompleteLine >= 0 ? `Complete the account, amount, and value for split ${firstIncompleteLine + 1}.`
     : !hasEnoughLines ? "Add a balancing split; only a zero-value quantity adjustment may contain one split."
@@ -1433,7 +1442,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <td>{isThisAccount && registerMovementInput(line, index)}</td>
             <td>{!isThisAccount && registerMovementInput(line, index)}</td>
             <td><div className="split-account-field">
-              <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId}
+              <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId} clearOnType={false}
                 choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} placeholder={line.autoBalance ? "Unassigned — choose account" : undefined}
                 onChange={(accountId) => updateLine(index, { accountId })} />
               {!line.autoBalance && (!isSelectedAccountLine || (isExchange && shape != null
@@ -1524,7 +1533,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           <td>{!isThisAccount && registerMovementInput(line, index)}</td>
           <td><div className="split-account-field">{index === 0 && initialAccount
             ? <span className="register-fixed-account">{fullNames.get(initialAccount.id) ?? initialAccount.name}</span>
-            : <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId}
+            : <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId} clearOnType={false}
                 choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />}
             <button type="button" className="quiet" aria-label={`Remove line ${index + 1}`}
               disabled={index === 0 || lines.length <= 1}
