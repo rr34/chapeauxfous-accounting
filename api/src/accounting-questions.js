@@ -224,7 +224,7 @@ async function requireOwnedPostedLine(connection, personId, lineItemId) {
   return rows[0];
 }
 
-async function currentQuestionStatus(connection, personId, lineItemId) {
+export async function currentQuestionStatus(connection, personId, lineItemId) {
   const [rows] = await connection.query(
     `SELECT tag.tag_value
        FROM lineitems_tags_join tagged
@@ -234,6 +234,14 @@ async function currentQuestionStatus(connection, personId, lineItemId) {
     [lineItemId, personId, accountingQuestionTagKeys.status],
   );
   return rows.at(-1)?.tag_value ?? null;
+}
+
+export async function markAccountingQuestionResolved(connection, { personId, lineItemId, resolution, targetAccountId }) {
+  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.status, "resolved");
+  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.resolution, resolution);
+  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.resolvedAt, new Date().toISOString());
+  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.targetAccountId,
+    targetAccountId == null ? null : String(targetAccountId));
 }
 
 export async function openAccountingQuestion({ pool, personId, lineItemId, audience, prompt }) {
@@ -295,12 +303,7 @@ export async function resolveAccountingQuestionWithConnection(connection, { pers
     "UPDATE transactions SET UpdatedAt = CURRENT_TIMESTAMP() WHERE transaction_id = ? AND owner_person_id = ?",
     [Number(line.transaction_id), personId],
   );
-  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.status, "resolved");
-  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.resolution, resolution);
-  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.resolvedAt,
-    new Date().toISOString());
-  await replaceQuestionTag(connection, personId, lineItemId, accountingQuestionTagKeys.targetAccountId,
-    String(targetAccountId));
+  await markAccountingQuestionResolved(connection, { personId, lineItemId, resolution, targetAccountId });
   await validateTransaction(connection, Number(line.transaction_id), personId, { lock: true });
   return { question: await getAccountingQuestion(connection, personId, lineItemId), changed: true };
 }

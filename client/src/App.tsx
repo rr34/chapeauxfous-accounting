@@ -18,6 +18,7 @@ import TransactionDetailView, { type DisplayLine } from "./TransactionDetailView
 import { formatRegisterDate, GroupedLedgerTransaction, LedgerPostingRow, LedgerTransactionRow,
   movementEffectClass, signedAccountMovement } from "./LedgerTransactionRows";
 import { LookAhead, RecurrenceSetup, type RecurrenceRequest } from "./RecurringTransactions";
+import PastSplitReview from "./PastSplitReview";
 import type {
   Account, AccountLedgerEntry, ApiTokenCredential, BalanceAssertion, CreatedApiToken, Currency,
   CanonicalImportRecord, CurrencyType, EvidenceFile, LedgerInvoiceLink, LedgerTag, TransactionDetail, TransactionImportException,
@@ -2710,6 +2711,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   const [importReviewError, setImportReviewError] = useState("");
   const [importReviewBusy, setImportReviewBusy] = useState("");
   const [suspenseReviewOpen, setSuspenseReviewOpen] = useState(false);
+  const [pastSplitLineId, setPastSplitLineId] = useState<number | null>(null);
   const [openSuspenseQuestions, setOpenSuspenseQuestions] = useState<RegisterAccountingQuestion[]>([]);
   const [selectedSuspenseLineIds, setSelectedSuspenseLineIds] = useState<Set<number>>(() => new Set());
   const [identifiedSuspenseTransfers, setIdentifiedSuspenseTransfers] = useState<SuspenseTransferSelection[]>([]);
@@ -3941,7 +3943,11 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   {entry.purchaseEvidence.sourceNames.length
                     ? ` · ${entry.purchaseEvidence.sourceNames.join(" + ")}` : ""}
                 </small>}
-                {selectingTransactionId === entry.transactionId && <small>Opening transaction…</small>}</>}
+                {selectingTransactionId === entry.transactionId && <small>Opening transaction…</small>}
+                {account.suspense && entry.reconciliationState !== "reconciled" && !entry.purchaseEvidence
+                  && !paymentPicker && !bulkEditing && !selectedTransaction &&
+                  <button type="button" className="link-button past-split-action" disabled={Boolean(suspenseReviewBusy)}
+                    onClick={(event) => { event.stopPropagation(); setPastSplitLineId(entry.lineItemId); }}>Use a past split</button>}</>}
               accountAmountClass={movementEffectClass(row.totalAmountUnits, account.type)}
               accountAmount={<>{signedAccountMovement(row.totalAmountUnits, account)}
                 {paymentPicker && view !== "journal" && entry.splits.filter((line) => line.accountId === account.id
@@ -3974,6 +3980,16 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
       && <div className="register-actions"><button className="primary"
       onClick={() => setShowNewTransaction(true)}>＋ New transaction</button></div>}
   </section>
+    {pastSplitLineId != null && <PastSplitReview key={pastSplitLineId} lineItemId={pastSplitLineId} accounts={accounts}
+      token={token} onClose={() => setPastSplitLineId(null)} onApplied={({ transactionId, lineItemIds }) => {
+        setPastSplitLineId(null);
+        setOpenSuspenseQuestions((current) => current.filter((question) => question.lineItemId !== pastSplitLineId));
+        setSelectedSuspenseLineIds((current) => new Set([...current].filter((id) => id !== pastSplitLineId)));
+        if (suspenseTransferFollowUp?.remainingLineItemId === pastSplitLineId) setSuspenseTransferFollowUp(null);
+        setSuspenseReviewError("");
+        setSuspenseReviewNotice(`Saved ${lineItemIds.length} replacement ${lineItemIds.length === 1 ? "split" : "splits"} on transaction #${transactionId}.`);
+        void onChanged().catch(() => setSuspenseReviewError("The splits were saved. Reload the register to see the updated postings."));
+      }} />}
     {showAccountEditor && <AccountEditDialog key={account.id} account={account} accounts={accounts} currencies={currencies}
       token={token} onClose={() => setShowAccountEditor(false)} onChanged={onChanged} />}
     {deletingTransactionId != null && <TransactionDeletionDialog scope="selected"

@@ -58,6 +58,7 @@ import {
   restartPurchaseEvidenceJob,
 } from "./purchase-evidence-jobs.js";
 import { mergeSuspenseTransferPair } from "./suspense-transfer-merge.js";
+import { applyPastSuspenseSplit, listPastSuspenseSplits, pinPastSuspenseSplit } from "./suspense-past-splits.js";
 import {
   commitTransactionImportJob,
   excludeTransactionImportException,
@@ -540,6 +541,26 @@ app.post("/api/accounting-questions/merge-transfer", requireAuth, async (req, re
       lineItemIds: req.body?.lineItemIds,
       retainedTransactionId: req.body?.retainedTransactionId,
     }));
+  } catch (error) { next(error); }
+});
+
+app.get("/api/accounting-questions/:lineItemId/past-splits", requireAuth, async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    res.json(await listPastSuspenseSplits(pool, req.auth.personId, req.params.lineItemId, req.query.text));
+  } catch (error) { next(error); }
+});
+
+app.post("/api/accounting-questions/:lineItemId/past-splits", requireAuth, async (req, res, next) => {
+  try {
+    res.json(await applyPastSuspenseSplit({ pool, personId: req.auth.personId, rawLineItemId: req.params.lineItemId, input: req.body }));
+  } catch (error) { next(error); }
+});
+
+app.put("/api/accounting-questions/:lineItemId/past-splits/:transactionId/pin", requireAuth, async (req, res, next) => {
+  try {
+    res.json(await pinPastSuspenseSplit({ pool, personId: req.auth.personId, rawLineItemId: req.params.lineItemId,
+      rawTransactionId: req.params.transactionId, pinned: req.body?.pinned }));
   } catch (error) { next(error); }
 });
 

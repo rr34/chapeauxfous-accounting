@@ -332,6 +332,18 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-advance-option input { margin: 0; width: auto; }
 .invoice-advance-option small { display: block; }
 .invoice-advance-option:has(:checked) { background: #edf4eb; border-color: #758e78; }
+.past-split-action { display: block; padding: .25rem 0 0; }
+.past-split-review, .past-split-preview { display: grid; gap: .65rem; }
+.past-split-review p { margin: 0; }
+.past-split-target small { display: block; margin-top: .2rem; }
+.past-split-review .invoice-actions label { flex: 1 1 18rem; }
+.past-split-candidates { display: grid; gap: .35rem; min-width: 0; max-height: min(17rem, 35dvh); overflow: auto; border: 0; padding: .2rem; }
+.past-split-preview h3 { margin: 0; }
+.past-split-line { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(6rem, .6fr) minmax(0, 1fr) auto; gap: .4rem; }
+@media (max-width: 600px) {
+  .past-split-line { grid-template-columns: minmax(0, 1fr) minmax(5rem, .6fr) auto; }
+  .past-split-line > input[aria-label^="Memo"] { grid-column: 1 / 3; grid-row: 2; }
+}
 .workspace-navigation { display: grid; gap: .5rem; }
 .invoice-payment-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .45rem .65rem; border-left: 3px solid #69876c; background: #e8f0e5; }
 .ledger-invoice-payment, .ledger-invoice-payment-splits { display: grid; justify-items: start; gap: .45rem; padding: .35rem 0; }
