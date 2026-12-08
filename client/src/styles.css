@@ -318,6 +318,17 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
   .invoice-payment-amount { grid-column: 2; grid-row: 1; }
 }
 .invoice-confirmation { display: grid; gap: .7rem; border-top: 1px solid #dce2da; padding-top: .7rem; }
+.invoice-advance-status { margin: 0; }
+.invoice-advance-status:empty { display: none; }
+.invoice-advance-results legend { margin-bottom: .4rem; font-weight: 700; }
+.invoice-advance-options { display: grid; gap: .35rem; max-height: min(17rem, 40dvh); overflow: auto; padding: 2px; }
+.invoice-advance-results .invoice-advance-option {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .6rem;
+  padding: .5rem .65rem; border: 1px solid #dce2da; border-radius: 7px; cursor: pointer; overflow-wrap: anywhere;
+}
+.invoice-advance-option input { margin: 0; width: auto; }
+.invoice-advance-option small { display: block; }
+.invoice-advance-option:has(:checked) { background: #edf4eb; border-color: #758e78; }
 .workspace-navigation { display: grid; gap: .5rem; }
 .invoice-payment-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .45rem .65rem; border-left: 3px solid #69876c; background: #e8f0e5; }
 .ledger-invoice-payment, .ledger-invoice-payment-splits { display: grid; justify-items: start; gap: .45rem; padding: .35rem 0; }

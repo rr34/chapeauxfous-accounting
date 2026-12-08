@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { api } from "./api";
 import { decimalToUnits, unitsToDecimal } from "./money";
 
 export type InvoiceAdvanceOption = {
@@ -20,16 +21,52 @@ export type InvoiceAdvanceInput = {
   amount_minor: number;
 };
 
-export default function InvoiceAdvanceForm({ options, total, currency, scale, postingDate, busy,
-  accountNames, onSearch, onPost, onCancel }: {
-  options: InvoiceAdvanceOption[]; total: number; currency: string; scale: number; postingDate: string; busy: boolean;
-  accountNames: Map<number, string>; onSearch: (number?: number) => void;
+type AdvanceLookup =
+  | { status: "loading" }
+  | { status: "ready"; options: InvoiceAdvanceOption[] }
+  | { status: "error"; message: string };
+
+export default function InvoiceAdvanceForm({ invoiceId, token, total, currency, scale, postingDate, busy,
+  accountNames, onPost, onCancel }: {
+  invoiceId: string; token: string; total: number; currency: string; scale: number; postingDate: string; busy: boolean;
+  accountNames: Map<number, string>;
   onPost: (date: string, input: InvoiceAdvanceInput) => void; onCancel: () => void;
 }) {
+  const searchInput = useRef<HTMLInputElement>(null);
+  const choiceName = useId();
   const [search, setSearch] = useState("");
+  const [request, setRequest] = useState<{ invoiceNumber?: number }>({});
+  const [lookup, setLookup] = useState<AdvanceLookup>({ status: "loading" });
   const [choice, setChoice] = useState("");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(postingDate);
+
+  useEffect(() => { searchInput.current?.focus(); }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = request.invoiceNumber == null ? "" : `?invoiceNumber=${request.invoiceNumber}`;
+    void api<{ options: InvoiceAdvanceOption[] }>(`/invoices/${invoiceId}/advance-options${query}`,
+      { signal: controller.signal }, token).then(({ options }) => {
+      if (!controller.signal.aborted) setLookup({ status: "ready", options });
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setLookup({ status: "error", message: error instanceof Error ? error.message : "Could not load advances." });
+      }
+    });
+    return () => controller.abort();
+  }, [invoiceId, request, token]);
+
+  function findAdvances(invoiceNumber?: number) {
+    setChoice("");
+    setAmount("");
+    setLookup({ status: "loading" });
+    setRequest({ invoiceNumber });
+  }
+
+  const options = lookup.status === "ready" ? lookup.options : [];
+  const searchNumber = Number(search);
+  const validSearch = /^[1-9]\d*$/.test(search.trim()) && Number.isSafeInteger(searchNumber);
+  const searchLabel = request.invoiceNumber == null ? "recent advances" : `invoice #${request.invoiceNumber}`;
   const optionKey = (option: InvoiceAdvanceOption) => `${option.sourceInvoiceId}/${option.sourceInvoiceLineId}`;
   const selected = options.find((option) => optionKey(option) === choice);
   const money = (minor: number) => new Intl.NumberFormat(undefined, { style: "currency", currency }).format(minor / 10 ** scale);
@@ -42,28 +79,45 @@ export default function InvoiceAdvanceForm({ options, total, currency, scale, po
   return <section className="invoice-confirmation" aria-label="Apply advance">
     <h3>Apply advance</h3>
     <div className="invoice-actions">
-      <label>Original invoice number<input inputMode="numeric" value={search} disabled={busy}
-        onChange={(event) => setSearch(event.target.value)} /></label>
-      <button type="button" className="secondary" disabled={busy || !/^[1-9]\d*$/.test(search.trim())
-        || !Number.isSafeInteger(Number(search))} onClick={() => onSearch(Number(search))}>Find invoice</button>
+      <label>Original invoice number<input ref={searchInput} inputMode="numeric" value={search} disabled={busy}
+        onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => {
+          if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          if (validSearch) findAdvances(searchNumber);
+        }} /></label>
+      <button type="button" className="secondary" disabled={busy || !validSearch}
+        onClick={() => findAdvances(searchNumber)}>Find invoice</button>
       <button type="button" className="secondary" disabled={busy}
-        onClick={() => { setSearch(""); onSearch(); }}>Recent advances</button>
+        onClick={() => { setSearch(""); findAdvances(); }}>Recent advances</button>
     </div>
-    {options.length === 0 ? <p>No available advances found for this customer and currency.</p> :
-      <label>Advance<select value={selected ? choice : ""} disabled={busy} onChange={(event) => {
-        const key = event.target.value;
-        const option = options.find((item) => optionKey(item) === key);
-        setChoice(key);
-        setAmount(option ? unitsToDecimal(String(Math.min(total, option.availableMinor)), scale) : "");
-        if (option) setDate((current) => current >= option.date ? current : option.date);
-      }}>
-        <option value="">Choose an advance</option>
-        {options.map((option) => <option key={optionKey(option)} value={optionKey(option)}>
-          #{option.sourceInvoiceNumber} · {option.description || "Customer advance"}
-          {accountNames.get(option.accountId) ? ` · ${accountNames.get(option.accountId)}` : ""}
-          {" · "}{money(option.availableMinor)} available
-        </option>)}
-      </select></label>}
+    <p role="status" className="invoice-advance-status">
+      {busy ? "Posting invoice…" : lookup.status === "loading" ? `Looking up ${searchLabel}…` :
+        lookup.status === "ready" ? (options.length > 0
+          ? `${options.length} available advance ${options.length === 1 ? "line" : "lines"} found.`
+          : request.invoiceNumber == null ? "No recent advances available for this customer and currency."
+            : `No advance available on invoice #${request.invoiceNumber} for this customer and currency.`) : ""}
+    </p>
+    {lookup.status === "error" && <p className="error" role="alert">Could not find {searchLabel}. {lookup.message}</p>}
+    {options.length > 0 && <fieldset disabled={busy} className="invoice-advance-results">
+      <legend>{request.invoiceNumber == null ? "Recent available advances" : `Available on invoice #${request.invoiceNumber}`}</legend>
+      <div className="invoice-advance-options">
+        {options.map((option) => {
+          const key = optionKey(option);
+          const account = accountNames.get(option.accountId);
+          return <label className="invoice-advance-option" key={key}>
+            <input type="radio" name={choiceName} checked={choice === key} onChange={() => {
+              setChoice(key);
+              setAmount(unitsToDecimal(String(Math.min(total, option.availableMinor)), scale));
+              setDate((current) => current >= option.date ? current : option.date);
+            }} />
+            <span><strong>#{option.sourceInvoiceNumber} · {option.description || "Customer advance"}</strong>
+              {account && <small>{account}</small>}
+            </span>
+            <span>{money(option.availableMinor)} available</span>
+          </label>;
+        })}
+      </div>
+    </fieldset>}
     {selected && <>
       <label>Amount to apply ({currency})<input inputMode="decimal" value={amount} disabled={busy}
         onChange={(event) => setAmount(event.target.value)} /></label>
