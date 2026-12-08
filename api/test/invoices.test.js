@@ -25,6 +25,27 @@ const accounts = [
   { account_id: 13, type: "income", name: "Revenue", is_suspense: 0, account_currency_id: 1, scale: 2 },
 ];
 
+test("payer suggestions reuse recent name and email pairs from the owner's invoices", async () => {
+  const service = createInvoiceService({ async execute(sql, values) {
+    assert.match(sql, /WHERE owner_person_id = \? AND \(\? IS NULL OR invoice_id <> \?\)/);
+    assert.match(sql, /LOCATE\(LOWER\(\?\), LOWER\(COALESCE\(payer_email, ''\)\)\)/);
+    assert.match(sql, /GROUP BY LOWER\(TRIM\(COALESCE\(payer_name, ''\)\)\), LOWER\(TRIM\(COALESCE\(payer_email, ''\)\)\)/);
+    assert.match(sql, /ORDER BY latest_invoice_number DESC LIMIT 12/);
+    assert.match(sql, /WHERE i.owner_person_id = \?/);
+    assert.deepEqual(values, [7, id, id, "acme", "acme", "acme", 7]);
+    return [[
+      { payer_name: "Acme", payer_email: "billing@acme.example" },
+      { payer_name: "Acme", payer_email: "ap@acme.example" },
+      { payer_name: "Acme East", payer_email: null },
+    ]];
+  } });
+  assert.deepEqual(await service.pastPayers(7, { text: "acme", excludeInvoiceId: id }), [
+    { name: "Acme", email: "billing@acme.example" },
+    { name: "Acme", email: "ap@acme.example" },
+    { name: "Acme East", email: "" },
+  ]);
+});
+
 test("invoice table filters before paginating and totals ledger splits by account on the returned page", async () => {
   const row = { invoice_id: id, invoice_number: "27", posting_date: "2026-11-15",
     payer_name: "Acme", payer_email: null, invoice_status: "paid", amount_minor: "500", currency: "USD" };

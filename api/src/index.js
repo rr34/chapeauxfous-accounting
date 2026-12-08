@@ -144,6 +144,12 @@ app.get("/api/invoices", ...invoiceRoute((owner, req) => invoices.list(owner, {
   text: z.string().trim().min(1).max(255).optional().parse(req.query.text),
 })));
 app.get("/api/invoices/table", ...invoiceRoute((owner, req) => invoices.listTable(owner, invoiceTableQuery.parse(req.query))));
+app.get("/api/invoices/past-payers", ...invoiceRoute(async (owner, req) => ({
+  payers: await invoices.pastPayers(owner, {
+    text: z.string().trim().min(1).max(500).optional().parse(req.query.text),
+    excludeInvoiceId: invoiceId.optional().parse(req.query.excludeInvoiceId),
+  }),
+})));
 app.get("/api/invoice-receipts", ...invoiceRoute((owner, req) => listInvoiceReceipts(pool, owner,
   z.coerce.number().int().positive().optional().parse(req.query.cursor))));
 app.post("/api/invoice-receipts", requireAuth,

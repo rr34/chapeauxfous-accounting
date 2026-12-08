@@ -839,6 +839,25 @@ export function createInvoiceService(pool, {
     };
   }
 
+  async function pastPayers(owner, { text, excludeInvoiceId } = {}) {
+    const [rows] = await pool.execute(`SELECT TRIM(i.payer_name) AS payer_name, TRIM(i.payer_email) AS payer_email
+      FROM accounting_invoices i
+      JOIN (
+        SELECT MAX(invoice_number) AS latest_invoice_number
+        FROM accounting_invoices
+        WHERE owner_person_id = ? AND (? IS NULL OR invoice_id <> ?)
+          AND (NULLIF(TRIM(payer_name), '') IS NOT NULL OR NULLIF(TRIM(payer_email), '') IS NOT NULL)
+          AND (? IS NULL OR LOCATE(LOWER(?), LOWER(COALESCE(payer_name, ''))) > 0
+            OR LOCATE(LOWER(?), LOWER(COALESCE(payer_email, ''))) > 0)
+        GROUP BY LOWER(TRIM(COALESCE(payer_name, ''))), LOWER(TRIM(COALESCE(payer_email, '')))
+        ORDER BY latest_invoice_number DESC LIMIT 12
+      ) recent ON recent.latest_invoice_number = i.invoice_number
+      WHERE i.owner_person_id = ?
+      ORDER BY i.invoice_number DESC`, [owner, excludeInvoiceId ?? null, excludeInvoiceId ?? null,
+      text ?? null, text ?? null, text ?? null, owner]);
+    return rows.map((row) => ({ name: row.payer_name || "", email: row.payer_email || "" }));
+  }
+
   async function listTable(owner, { sort, direction, offset, postedFrom, postedThrough, invoiceNumber, customer, status, text }) {
     const sortColumn = {
       postingDate: "t.TransactionDate",
@@ -1140,5 +1159,5 @@ export function createInvoiceService(pool, {
   const readSavedInvoice = (owner, id) => withPoolTransaction(pool, async (db) =>
     invoiceObject(db, await getRow(db, owner, id), { includePdfDate: true }));
   return { saveDraft, saveEdits, issue, advanceOptions, returnToDraft, paymentCredits, paymentDeposit, applyPayment, unapplyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
-    list, listTable, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
+    list, listTable, pastPayers, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
 }

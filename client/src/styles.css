@@ -232,6 +232,9 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-create-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
 .invoice-header-row { display: grid; gap: .6rem; align-items: start; }
 .invoice-header-payer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.invoice-header-payer .account-combobox { display: grid; gap: .35rem; }
+.invoice-header-payer .account-combobox-list button { flex-wrap: wrap; gap: .25rem .5rem; }
+.invoice-header-payer .account-combobox-list small { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .invoice-header-payment { grid-template-columns: minmax(8.5rem, 1fr) minmax(0, .8fr) minmax(0, 1.65fr) minmax(8.5rem, 1fr) minmax(0, .85fr); }
 .invoice-header-account { grid-template-columns: minmax(0, 1fr) 6rem; }
 .invoice-header-row label, .invoice-header-row input, .invoice-header-row select { min-width: 0; }

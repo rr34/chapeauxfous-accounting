@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import AccountCombobox from "./AccountCombobox";
+import InvoicePayerFields from "./InvoicePayerFields";
 import { accountFullNames } from "./account-names";
 import { decimalToUnits } from "./money";
 import type { Account } from "./types";
@@ -65,10 +66,10 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
   </dialog>;
 }
 
-export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock, paymentStatus, busy, error,
+export default function InvoiceEditor({ draft, creating, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
   accounts, receipts, hasMoreReceipts, onMoreReceipts, onReceiptChange, onUploadReceipt,
   dirty, actions, details, confirmation, onChange, onClose, onSave }: {
-  draft: InvoiceDraftFields; creating: boolean; editLock?: string;
+  draft: InvoiceDraftFields; creating: boolean; invoiceId?: string; token: string; editLock?: string;
   accounts: Account[];
   receipts: InvoiceReceiptOption[]; hasMoreReceipts: boolean; onMoreReceipts: () => void;
   onReceiptChange: (lineId: string, receiptRef: string | null) => void;
@@ -126,12 +127,9 @@ export default function InvoiceEditor({ draft, creating, invoiceNumber, editLock
     eyebrow={creating ? "Payments" : undefined} busy={busy} onClose={onClose}>
     <form className="invoice-editor-form" onSubmit={onSave}>
       <fieldset disabled={editingLocked}>
-        <div className="invoice-header-row invoice-header-payer">
-          <label>Payer name<input value={draft.payer} maxLength={500} readOnly={!editable}
-            onChange={(event) => onChange({ ...draft, payer: event.target.value })} /></label>
-          <label>Payer email<input type="email" value={draft.email} maxLength={320} readOnly={!editable}
-            onChange={(event) => onChange({ ...draft, email: event.target.value })} /></label>
-        </div>
+        <InvoicePayerFields payer={{ name: draft.payer, email: draft.email }} token={token} invoiceId={invoiceId}
+          readOnly={!editable} disabled={editingLocked}
+          onChange={({ name, email }) => onChange({ ...draft, payer: name, email })} />
         <div className="invoice-header-row invoice-header-payment">
           <label>Posting date<input type="date" value={draft.postingDate} required readOnly={!editable}
             onChange={(event) => onChange({ ...draft, postingDate: event.target.value })} /></label>

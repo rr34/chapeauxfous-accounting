@@ -357,6 +357,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     {busy && <p role="status">Working…</p>}
     {draft && <InvoiceEditor key={draft.invoice?.id ?? "new"} draft={draft}
       creating={!draft.invoice}
+      invoiceId={draft.invoice?.id} token={token}
       invoiceNumber={draft.invoice?.invoiceNumber}
       accounts={accounts} editLock={invoiceEditLock(draft.invoice)}
       receipts={receipts.objects} hasMoreReceipts={receipts.nextCursor != null}
