@@ -14,7 +14,7 @@ export async function invoiceTransaction(db, row, lock = false) {
 }
 
 // Older imported ledger lines lack Accounting invoice-line UUIDs.
-function invoiceLineId(line) {
+export function invoiceLineId(line) {
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(line.source_id ?? "")) {
     return line.source_id;
   }
@@ -46,7 +46,10 @@ export async function readLedgerInvoiceLinks(db, owner, transactionId) {
 export async function readInvoiceLines(db, row, transaction, lock = false) {
   if (!transaction) return [];
   const [lines] = await db.execute(`SELECT li.line_item_id, li.source_id, li.memo AS description,
-      li.account_id, li.amount_units, li.reconciliation_state, li.invoice_receipt_ref AS receipt_ref, c.scale
+      li.account_id, li.amount_units, li.reconciliation_state, li.invoice_receipt_ref AS receipt_ref, c.scale,
+      a.AccountType AS account_type, a.archived_at, a.is_suspense, a.is_placeholder
+      ${Number(row.advance_drawn_minor) > 0 ? `, (SELECT SUM(i.advance_amount_minor) FROM accounting_invoices i
+        WHERE i.advance_source_line_item_id = li.line_item_id) AS advance_drawn_minor` : ""}
     FROM line_items li JOIN accounts a USING (account_id)
     JOIN currencies c ON c.currency_id = a.account_currency_id
     WHERE li.transaction_id = ? AND li.account_id <> ?
@@ -142,9 +145,30 @@ export async function assertInvoiceLinesUnreconciled(db, transaction, editingLin
   }
 }
 
-export async function postInvoiceLedger(db, row, transactionDate) {
+export async function setInvoiceAdvancePosting(db, row, line, amountMinor, sourceInvoiceNumber) {
+  const transactionId = row.ledger_transaction_id;
+  const units = invoiceMinorToLedgerUnits(amountMinor, row.currency, Number(line.scale));
+  // Keep the invoice's one A/R line, including a zero line for a fully covered invoice.
+  const [updated] = await db.execute(`UPDATE line_items SET amount_units = ?, value_units = ?
+    WHERE transaction_id = ? AND account_id = ?`,
+  [String(units), String(units), transactionId, row.receivable_account_id]);
+  if (updated.affectedRows !== 1) throw new Error("Invoice must have one receivable posting.");
+  if (sourceInvoiceNumber == null) {
+    const [removed] = await db.execute("DELETE FROM line_items WHERE transaction_id = ? AND source_id = ?",
+      [transactionId, row.invoice_id]);
+    if (removed.affectedRows !== 1) throw new Error("Invoice advance posting is missing.");
+  } else {
+    const advance = String(invoiceMinorToLedgerUnits(row.advance_amount_minor, row.currency, Number(line.scale)));
+    await db.execute(`INSERT INTO line_items (transaction_id, account_id, amount_units, value_units, memo, source_id)
+      VALUES (?, ?, ?, ?, ?, ?)`, [transactionId, line.account_id, advance, advance,
+      `Advance applied from invoice #${sourceInvoiceNumber}`, row.invoice_id]);
+  }
+}
+
+export async function postInvoiceLedger(db, row, transactionDate, { fullyCovered = false } = {}) {
   const transaction = await invoiceTransaction(db, row, true);
-  if (!transaction || transaction.TransactionState !== "draft" || BigInt(row.amount_minor) <= 0n) {
+  const total = BigInt(row.amount_minor);
+  if (!transaction || transaction.TransactionState !== "draft" || total < 0n || (total === 0n && !fullyCovered)) {
     throw Object.assign(new Error("The invoice needs a balanced draft posting and a positive total."),
       { code: "INVOICE_POSTING_TOTAL_INVALID", status: 400 });
   }

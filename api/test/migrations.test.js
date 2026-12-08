@@ -17,8 +17,11 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 35 }, (_, index) => index + 1));
-  const recurrenceMigration = migrations.at(-1);
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 37 }, (_, index) => index + 1));
+  const advanceMigration = migrations.find((migration) => migration.version === 37);
+  assert.match(advanceMigration.sql, /ADD COLUMN IF NOT EXISTS advance_amount_minor BIGINT UNSIGNED/);
+  assert.match(advanceMigration.sql, /\(advance_source_line_item_id\) REFERENCES line_items \(line_item_id\)/);
+  const recurrenceMigration = migrations.find((migration) => migration.version === 35);
   assert.match(recurrenceMigration.sql, /^ALTER TABLE tags/m);
   assert.doesNotMatch(recurrenceMigration.sql, /CREATE TABLE/);
   for (const column of ["recurrence_cadence", "recurrence_anchor_date", "recurrence_template_transaction_id", "recurrence_active"]) {

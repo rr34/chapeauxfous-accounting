@@ -217,6 +217,10 @@ app.post("/api/invoices/:id/prepare-send", ...invoiceRoute((owner, req) =>
 app.post("/api/invoices/:id/issue", ...invoiceRoute(async (owner, req) => ({
   invoice: await invoices.issue(owner, invoiceId.parse(req.params.id), invoiceIssue.parse(req.body)),
 })));
+app.get("/api/invoices/:id/advance-options", ...invoiceRoute(async (owner, req) => ({
+  options: await invoices.advanceOptions(owner, invoiceId.parse(req.params.id),
+    z.coerce.number().int().positive().optional().parse(req.query.invoiceNumber)),
+})));
 app.post("/api/invoices/:id/return-to-draft", ...invoiceRoute(async (owner, req) => ({
   invoice: await invoices.returnToDraft(owner, invoiceId.parse(req.params.id), req.body),
 })));

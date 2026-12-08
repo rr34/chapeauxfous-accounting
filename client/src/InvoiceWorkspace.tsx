@@ -3,6 +3,7 @@ import { accountFullNames } from "./account-names";
 import { api, fetchInvoicePdf, uploadInvoiceReceipt } from "./api";
 import { decimalToUnits, unitsToDecimal } from "./money";
 import type { Account } from "./types";
+import InvoiceAdvanceForm, { type AppliedInvoiceAdvance, type InvoiceAdvanceOption } from "./InvoiceAdvanceForm";
 import InvoiceEditor, { blankInvoiceLine, invoiceCurrencyScale as scale,
   type InvoiceDraftFields, type InvoiceReceiptOption, type PaymentMethods } from "./InvoiceEditor";
 import InvoicePaymentForm, { type InvoicePayment, type InvoicePaymentCredit, type InvoicePaymentReturn,
@@ -10,7 +11,8 @@ import InvoicePaymentForm, { type InvoicePayment, type InvoicePaymentCredit, typ
 
 type StripeConnection = { configured: boolean; stripeAccountId: string | null;
   webhookConfigured?: boolean; missingConnectSettings?: string[] };
-type InvoiceLine = { id: string; description: string; amountMinor: number; accountId: number; receiptRef: string | null };
+type InvoiceLine = { id: string; description: string; amountMinor: number; accountId: number;
+  receiptRef: string | null; availableAdvanceMinor?: number };
 type Invoice = {
   id: string; invoiceNumber: number; revision: string; displayName: string;
   status: "draft" | "open" | "paid" | "void" | "uncollectible"; payerName: string | null;
@@ -25,6 +27,8 @@ type Invoice = {
   postingTransactionId?: number | null;
   hasReconciledLines?: boolean;
   payments?: InvoicePayment[];
+  appliedAdvance?: AppliedInvoiceAdvance;
+  advanceDrawnMinor?: number;
 };
 type Draft = InvoiceDraftFields & { invoice: Invoice | null };
 type InvoiceRow = Pick<Invoice, "id" | "invoiceNumber" | "payerName" | "payerEmail" | "status" | "amountMinor" | "currency">
@@ -68,13 +72,16 @@ function canPostLocally(invoice: Invoice) {
 }
 
 function canReturnToDraft(invoice: Invoice) {
-  return invoice.status === "open" && invoice.postingTransactionId != null && !invoice.hasReconciledLines
+  return (invoice.status === "open" || (invoice.status === "paid" && Boolean(invoice.appliedAdvance)))
+    && invoice.postingTransactionId != null && !invoice.hasReconciledLines
     && !invoice.stripeInvoiceId && !invoice.sentAt && !invoice.adoptedAt && !invoice.sendPending
     && !invoice.sendReviewRequired && invoice.amountPaidMinor === 0 && !invoice.payments?.length;
 }
 
 function invoiceEditLock(invoice: Invoice | null) {
   if (invoice?.hasReconciledLines) return "This invoice has reconciled ledger lines. Undo reconciliation before editing.";
+  if (invoice?.appliedAdvance) return "Return this invoice to draft to change its advance or billing details.";
+  if (invoice?.advanceDrawnMinor) return "This advance is in use. Release its applications before editing this invoice.";
   if (invoice?.sendPending && invoice.postingTransactionId == null) {
     return "Resolve the pending Stripe send before editing its unposted ledger draft.";
   }
@@ -144,6 +151,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const [receipts, setReceipts] = useState<ReceiptPage>({ objects: [], nextCursor: null });
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [issueDate, setIssueDate] = useState<string | null>(null);
+  const [advanceOptions, setAdvanceOptions] = useState<InvoiceAdvanceOption[] | null>(null);
   const [returningToDraft, setReturningToDraft] = useState(false);
   const [applyingPayment, setApplyingPayment] = useState(false);
   const [unapplyingPayment, setUnapplyingPayment] = useState<InvoicePayment | null>(null);
@@ -273,6 +281,16 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     setApplyingPayment(false);
     setUnapplyingPayment(null);
     setPaymentCredit(null);
+    setAdvanceOptions(null);
+  }
+
+  function findAdvances(invoice: Invoice, invoiceNumber?: number) {
+    void run(async () => {
+      const query = invoiceNumber ? `?invoiceNumber=${invoiceNumber}` : "";
+      const { options } = await api<{ options: InvoiceAdvanceOption[] }>(
+        `/invoices/${invoice.id}/advance-options${query}`, {}, token);
+      setAdvanceOptions(options);
+    });
   }
 
   async function reloadAfterChange(invoice: Invoice, message: string) {
@@ -316,12 +334,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     });
   }
 
-  const disabled = busy || paymentReturn !== null || confirm !== null || issueDate !== null
+  const disabled = busy || paymentReturn !== null || confirm !== null || issueDate !== null || advanceOptions !== null
     || applyingPayment || returningToDraft || unapplyingPayment !== null;
   const postingTransactionId = selected?.postingTransactionId;
   const dirty = Boolean(draft && (!draft.invoice || JSON.stringify(draft) !== JSON.stringify(invoiceDraft(draft.invoice))));
   const closeEditor = () => {
     setDraft(null); setSelected(null); setConfirm(null); setIssueDate(null); setReturningToDraft(false);
+    setAdvanceOptions(null);
     setApplyingPayment(false); setUnapplyingPayment(null); setPaymentCredit(null); setError("");
   };
   return <section className="account-register invoice-workspace" aria-label="Invoices">
@@ -378,17 +397,22 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
             setSelected(null);
             setError("");
           }}>Copy to new draft</button> : null}
-        {canPostLocally(selected) && !selected.hasReconciledLines && selected.amountMinor > 0 && selected.payerName && !confirm && issueDate === null &&
+        {canPostLocally(selected) && !selected.hasReconciledLines && selected.amountMinor > 0 && selected.payerName
+          && !confirm && issueDate === null && advanceOptions === null && <>
           <button className="secondary" type="button" disabled={busy || dirty} onClick={() => {
             setIssueDate(selected.postingDate || localDate());
             setError("");
-          }}>Post invoice</button>}
+          }}>Post invoice</button>
+          <button className="secondary" type="button" disabled={busy || dirty}
+            onClick={() => findAdvances(selected)}>Apply advance</button>
+        </>}
         {selected.status === "open" && selected.amountRemainingMinor > 0 && postingTransactionId != null
           && !selected.stripeInvoiceId && !applyingPayment &&
           <button className="primary" type="button" disabled={disabled || dirty}
             onClick={() => { setApplyingPayment(true); setError(""); }}>Payments</button>}
         {connection?.configured && connection.stripeAccountId && !selected.sentAt && !selected.adoptedAt
-          && !selected.sendReviewRequired && (selected.status === "draft" || selected.sendPending) && !confirm && issueDate === null &&
+          && !selected.sendReviewRequired && (selected.status === "draft" || selected.sendPending)
+          && !confirm && issueDate === null && advanceOptions === null &&
           <button className="primary" type="button" disabled={busy || dirty} onClick={() => void run(async () => {
             const result = await api<{ nextAction: Confirmation }>(`/invoices/${selected.id}/prepare-send`, json({}), token);
             setConfirm(result.nextAction);
@@ -405,6 +429,23 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       details={<>
         {selected?.sendReviewRequired && <p className="error">Review the previous delivery attempt before sending this invoice.</p>}
         {selected?.refreshFailed && <p className="error">Stripe could not be refreshed. Showing the last saved status.</p>}
+        {selected?.appliedAdvance && <div>
+          <h3>Advance applied</h3>
+          <p><strong>{money(selected.appliedAdvance.amountMinor, selected.currency)}</strong> from{" "}
+            <button type="button" className="secondary" disabled={disabled || dirty}
+              onClick={() => void run(() => openInvoice(selected.appliedAdvance!.sourceInvoiceId))}>
+              Invoice #{selected.appliedAdvance.sourceInvoiceNumber}
+            </button>
+            {" · "}{money(selected.appliedAdvance.availableMinor, selected.currency)} remaining on this advance
+          </p>
+        </div>}
+        {selected?.advanceDrawnMinor ? <p>{money(selected.advanceDrawnMinor, selected.currency)} applied to work invoices.</p> : null}
+        {selected?.lines?.some((line) => line.availableAdvanceMinor) && <div>
+          <h3>Available advances</h3>
+          <ul>{selected.lines.filter((line) => line.availableAdvanceMinor).map((line) => <li key={line.id}>
+            {line.description || fullAccountNames.get(line.accountId)} · {money(line.availableAdvanceMinor!, selected.currency)}
+          </li>)}</ul>
+        </div>}
         {selected?.payments && selected.payments.length > 0 && <div>
           <h3>Payments</h3>
           <ul className="invoice-list invoice-payment-list">{selected.payments.map((payment) => {
@@ -420,7 +461,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
                 </span>
                 <strong className="invoice-payment-amount">{money(payment.amountMinor, selected.currency)}</strong>
               </button>
-              {!selected.stripeInvoiceId && (selected.status === "open" || selected.status === "paid") &&
+              {!selected.stripeInvoiceId && !selected.advanceDrawnMinor && (selected.status === "open" || selected.status === "paid") &&
                 <div className="invoice-payment-actions">
                   <button type="button" className="secondary" disabled={disabled || dirty}
                     aria-label={`Unapply payment of ${money(payment.amountMinor, selected.currency)} on ${payment.date}`}
@@ -437,7 +478,18 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         {selected && !selected.stripeInvoiceId && selected.amountPaidMinor > selected.amountMinor &&
           <p className="muted">{money(selected.amountPaidMinor - selected.amountMinor, selected.currency)} paid above the current invoice total.</p>}
       </>}
-      confirmation={applyingPayment && selected ? <InvoicePaymentForm key={paymentCredit?.lineItemId ?? "record"} currency={selected.currency}
+      confirmation={advanceOptions !== null && selected ? <InvoiceAdvanceForm options={advanceOptions}
+        total={selected.amountMinor} currency={selected.currency} scale={scale(selected.currency)}
+        postingDate={selected.postingDate || localDate()} accountNames={fullAccountNames} busy={busy}
+        onSearch={(invoiceNumber) => findAdvances(selected, invoiceNumber)}
+        onCancel={() => { setAdvanceOptions(null); setError(""); }}
+        onPost={(date, advance) => void run(async () => {
+          const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${selected.id}/issue`,
+            json({ revision: selected.revision, issue_date: date, advance }), token);
+          setAdvanceOptions(null);
+          await Promise.all([reloadAfterChange(invoice, "Advance applied and invoice posted."), onPostingChanged()]);
+        })}
+      /> : applyingPayment && selected ? <InvoicePaymentForm key={paymentCredit?.lineItemId ?? "record"} currency={selected.currency}
         scale={scale(selected.currency)} remaining={selected.amountRemainingMinor} revision={selected.revision}
         receivableAccountId={selected.receivableAccountId} accounts={accounts} today={localDate()} busy={busy}
         credit={paymentCredit}
@@ -476,6 +528,8 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         </div>
         : returningToDraft && selected ? <div className="invoice-confirmation" role="group" aria-label="Return to draft">
           <p>Return invoice #{selected.invoiceNumber} to Draft? Its ledger lines will stop counting toward posted balances until you post or send it again.</p>
+          {selected.appliedAdvance && <p>{money(selected.appliedAdvance.amountMinor, selected.currency)}
+            {" "}will be available again on advance invoice #{selected.appliedAdvance.sourceInvoiceNumber}.</p>}
           <div className="invoice-actions">
             <button className="primary" type="button" disabled={busy} onClick={() => void run(async () => {
               const { invoice } = await api<{ invoice: Invoice }>(`/invoices/${selected.id}/return-to-draft`,

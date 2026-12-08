@@ -560,6 +560,14 @@ test("the MCP exposes scoped tool and object contracts", async () => {
   assert.deepEqual(objectInputContracts.list_account_objects, [
     { path: "/account_id", objectType: "accounting.account", value: "id", allowUnbound: true },
   ]);
+  assert.deepEqual(objectInputContracts.issue_invoice, [
+    { path: "/invoice_id", objectType: "accounting.invoice", value: "id" },
+    { path: "/advance/source_invoice_id", objectType: "accounting.invoice", value: "id" },
+  ]);
+  const issueInvoiceTool = tools.tools.find((tool) => tool.name === "issue_invoice");
+  assert.deepEqual(issueInvoiceTool.inputSchema.properties.advance.required,
+    ["source_invoice_id", "source_invoice_line_id", "amount_minor"]);
+  assert.ok(issueInvoiceTool.outputSchema.properties.invoice.properties.appliedAdvance);
   assert.deepEqual(objectInputContracts.list_transaction_objects, [
     { path: "/account_id", objectType: "accounting.account", value: "id" },
     { path: "/transaction_id", objectType: "accounting.transaction", value: "id", allowUnbound: true },

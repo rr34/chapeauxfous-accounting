@@ -103,6 +103,148 @@ test("historical invoices show ledger payment links without an app-issued postin
   ]);
 });
 
+test("work invoices draw down paid deferred revenue on their posting date and can release it", async () => {
+  const owner = 7;
+  const sourceId = randomUUID();
+  const workId = randomUUID();
+  const laterId = randomUUID();
+  const sourceLineId = randomUUID();
+  const sourceDate = "2026-11-10";
+  const workDate = "2026-12-01";
+  const invoice = (invoice_id, invoice_number, amount_minor, invoice_status = "draft") => ({
+    invoice_id, invoice_number, owner_person_id: owner, ledger_transaction_id: invoice_number,
+    receivable_account_id: 11, payer_name: "Customer", payer_email: "payer@example.com", currency: "USD",
+    amount_minor, amount_paid_minor: invoice_status === "paid" ? amount_minor : 0, advance_drawn_minor: 0,
+    amount_remaining_minor: invoice_status === "paid" ? 0 : null, invoice_status, revision: randomUUID(),
+  });
+  const line = (line_item_id, account_id, amount, account_type, source_id = null, description = "") => ({
+    line_item_id, account_id, amount_units: String(amount), value_units: String(amount), account_type, source_id, description,
+    account_owner_person_id: owner, account_currency_id: 1, scale: 3, is_placeholder: 0, is_suspense: 0,
+    reconciliation_state: "unreconciled", receipt_ref: null,
+  });
+  const receipt = { payment_id: randomUUID(), transaction_id: 9, TransactionDate: sourceDate, amount_minor: 100000 };
+  let state = {
+    invoices: Object.fromEntries([invoice(sourceId, 1, 100000, "paid"), invoice(workId, 2, 30000), invoice(laterId, 3, 75000)]
+      .map((row) => [row.invoice_id, row])),
+    postings: {
+      1: { transaction_id: 1, TransactionState: "posted", TransactionDate: sourceDate, valuation_currency_id: 1 },
+      2: { transaction_id: 2, TransactionState: "draft", TransactionDate: workDate, valuation_currency_id: 1 },
+      3: { transaction_id: 3, TransactionState: "draft", TransactionDate: workDate, valuation_currency_id: 1 },
+    },
+    lines: {
+      1: [line(11, 11, 1000000, "asset"), line(12, 12, -1000000, "liability", sourceLineId, "Advance")],
+      2: [line(21, 11, 300000, "asset"), line(22, 13, -300000, "income", randomUUID(), "Completed work")],
+      3: [line(31, 11, 750000, "asset"), line(32, 13, -750000, "income", randomUUID(), "More work")],
+    },
+  };
+  let snapshot;
+  let failPost = false;
+  const db = {
+    getConnection: async () => db,
+    async beginTransaction() { snapshot = structuredClone(state); },
+    async commit() { snapshot = null; },
+    async rollback() { state = snapshot; snapshot = null; },
+    release() {},
+    async query(sql, [transactionId]) {
+      if (sql.includes("FROM transactions")) return [[state.postings[transactionId]]];
+      if (sql.includes("FROM line_items")) return [state.lines[transactionId]];
+      assert.match(sql, /FROM xrates/);
+      return [[]];
+    },
+    async execute(sql, args) {
+      const { invoices, postings, lines } = state;
+      if (sql.startsWith("SELECT * FROM accounting_invoices")) return [[{ ...invoices[args[1]] }]];
+      if (sql.startsWith("SELECT i.*, t.transaction_id")) return [[{ ...invoices[sourceId], ...postings[1] }]];
+      if (sql.startsWith("SELECT i.invoice_id, i.invoice_number")) return [[{
+        ...lines[1][1], invoice_id: sourceId, invoice_number: 1, drawn_minor: invoices[sourceId].advance_drawn_minor,
+      }]];
+      if (sql.includes("FROM transactions")) return [[{ ...postings[args[1]] }]];
+      if (sql.startsWith("SELECT li.line_item_id, li.reconciliation_state")) return [lines[args[0]]];
+      if (sql.includes("li.invoice_receipt_ref")) return [lines[args[0]].filter((item) => item.account_id !== args[1])
+        .map((item) => ({ ...item, advance_drawn_minor: item.line_item_id === 12 ? invoices[sourceId].advance_drawn_minor : 0 }))];
+      if (sql.startsWith("SELECT p.payment_id")) return [args[0] === sourceId ? [receipt] : []];
+      if (sql.startsWith("SELECT payment_id FROM")) return [args[0] === sourceId ? [receipt] : []];
+      assert.ok(snapshot, "Ledger and invoice writes run in a transaction");
+      if (sql.startsWith("UPDATE line_items SET amount_units")) {
+        const [amount, value, transactionId, account] = args;
+        const ar = lines[transactionId].find((item) => item.account_id === account);
+        [ar.amount_units, ar.value_units] = [amount, value];
+      } else if (sql.startsWith("INSERT INTO line_items")) {
+        const [transactionId, account, amount, value, memo, source] = args;
+        assert.equal(amount, value);
+        lines[transactionId].push(line(transactionId * 10 + 3, account, amount, "liability", source, memo));
+      } else if (sql.startsWith("DELETE FROM line_items")) {
+        lines[args[0]] = lines[args[0]].filter((item) => item.source_id !== args[1]);
+      } else if (sql.startsWith("UPDATE transactions")) {
+        const posting = postings[args.at(-2)];
+        if (sql.includes("'posted'")) {
+          posting.TransactionDate = args[0];
+          posting.TransactionState = "posted";
+          if (failPost) throw new Error("Posting failed");
+        } else posting.TransactionState = "draft";
+      } else {
+        const row = invoices[args.at(-1)];
+        if (sql.includes("advance_drawn_minor = advance_drawn_minor")) {
+          row.advance_drawn_minor += (sql.includes(" + ") ? 1 : -1) * Number(args[0]);
+          row.revision = args[1];
+        } else if (sql.includes("advance_source_line_item_id = NULL")) {
+          Object.assign(row, { advance_source_line_item_id: null, advance_amount_minor: 0, amount_minor: args[0] });
+        } else if (sql.includes("advance_source_line_item_id = ?")) {
+          [row.invoice_status, row.amount_minor, row.amount_remaining_minor,
+            row.advance_source_line_item_id, row.advance_amount_minor, row.revision] = args;
+        } else {
+          assert.match(sql, /SET invoice_status = 'draft'/);
+          Object.assign(row, { invoice_status: "draft", amount_remaining_minor: null, revision: args[0] });
+        }
+      }
+      return [{ affectedRows: 1 }];
+    },
+  };
+  const invoices = createInvoiceService(db, { env: {} });
+  const issue = (id, amount) => ({ revision: state.invoices[id].revision, issue_date: workDate, advance: {
+    source_invoice_id: sourceId, source_invoice_line_id: sourceLineId, amount_minor: amount,
+  } });
+  const originalLines = structuredClone(state.lines[1]);
+  assert.equal((await invoices.advanceOptions(owner, workId, 1))[0].availableMinor, 100000);
+  const first = issue(workId, 30000);
+  state.invoices[workId].payer_email = "other@example.com";
+  await assert.rejects(invoices.issue(owner, workId, first), { code: "INVOICE_ADVANCE_UNAVAILABLE" });
+  state.invoices[workId].payer_email = "payer@example.com";
+  await assert.rejects(invoices.issue(owner, workId, { ...first, issue_date: "2026-11-01" }), { code: "INVOICE_ADVANCE_DATE_INVALID" });
+  failPost = true;
+  await assert.rejects(invoices.issue(owner, workId, first), /Posting failed/);
+  assert.equal(state.lines[2].length, 2);
+  assert.equal(state.invoices[sourceId].advance_drawn_minor, 0);
+  failPost = false;
+  const posted = await invoices.issue(owner, workId, first);
+  assert.equal(posted.status, "paid");
+  assert.equal(posted.amountPaidMinor, 0);
+  assert.equal(posted.amountRemainingMinor, 0);
+  assert.equal(posted.appliedAdvance.availableMinor, 70000);
+  assert.deepEqual(state.lines[2].map((item) => [item.account_id, item.amount_units]), [[11, "0"], [13, "-300000"], [12, "300000"]]);
+  assert.match(invoicePdfHtml(posted, "Accounting"), /Advance applied from invoice #1/);
+  assert.match(invoicePdfHtml(posted, "Accounting"), /Balance due<\/strong><strong>\$0\.00/);
+  assert.equal((await invoices.issue(owner, workId, first)).revision, posted.revision);
+  await assert.rejects(invoices.unapplyPayment(owner, sourceId, receipt.payment_id,
+    { revision: state.invoices[sourceId].revision }), { code: "INVOICE_ADVANCE_LOCKED" });
+  await assert.rejects(invoices.issue(owner, laterId, issue(laterId, 75000)), { code: "INVOICE_ADVANCE_UNAVAILABLE" });
+  const partial = await invoices.issue(owner, laterId, issue(laterId, 70000));
+  assert.equal(partial.status, "open");
+  assert.equal(partial.amountRemainingMinor, 5000);
+  assert.equal(partial.appliedAdvance.availableMinor, 0);
+  await assert.rejects(invoices.advanceOptions(owner, workId, 1), { code: "INVOICE_ADVANCE_UNAVAILABLE" });
+  const restored = await invoices.returnToDraft(owner, workId, { revision: posted.revision });
+  assert.equal(restored.amountMinor, 30000);
+  assert.equal(restored.appliedAdvance, undefined);
+  assert.equal(restored.status, "draft");
+  assert.equal((await invoices.advanceOptions(owner, workId, 1))[0].availableMinor, 30000);
+  assert.deepEqual(state.lines[1], originalLines);
+  const original = await invoices.readSavedInvoice(owner, sourceId);
+  assert.equal(original.amountPaidMinor, 100000);
+  assert.equal(original.advanceDrawnMinor, 70000);
+  assert.equal(original.payments[0].id, receipt.payment_id);
+});
+
 test("new and existing receipts settle a posted invoice in partial amounts", async () => {
   const id = randomUUID();
   const owner = 7;

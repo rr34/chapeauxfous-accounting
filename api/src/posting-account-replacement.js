@@ -30,7 +30,8 @@ export async function replacePostingAccount({ pool, personId, sourceAccountId, t
   return withPoolTransaction(pool, async (connection) => {
     // Invoice edits lock the invoice first, then its transaction and ledger lines.
     const [invoices] = await connection.query(
-      `SELECT invoice_id, ledger_transaction_id, receivable_account_id, currency, revision
+      `SELECT invoice_id, ledger_transaction_id, receivable_account_id, currency, revision,
+              advance_source_line_item_id, advance_drawn_minor
          FROM accounting_invoices WHERE owner_person_id = ? AND ledger_transaction_id IN (${placeholders})
         ORDER BY invoice_id${lock}`, [personId, ...ids]);
     const invoiceByTransaction = new Map(invoices.map((invoice) => [String(invoice.ledger_transaction_id), invoice]));
@@ -95,6 +96,7 @@ export async function replacePostingAccount({ pool, personId, sourceAccountId, t
       const receivableId = Number(invoice?.receivable_account_id);
       const receivable = accountById.get(receivableId);
       const protectedInvoiceLine = Boolean(Number(split.applied_payment) || sourceAccountId === receivableId
+        || invoice?.advance_source_line_item_id || Number(invoice?.advance_drawn_minor) > 0
         || (!invoice && invoiceSourced.has(transactionId)));
       const invalidInvoiceDestination = Boolean(invoice && !protectedInvoiceLine && (targetAccountId === receivableId
         || invoiceCurrency?.currency_type !== "iso_4217" || invoiceCurrency.CurrencyAbbreviation.trim() !== invoice.currency

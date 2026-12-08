@@ -21,7 +21,7 @@ import { LookAhead, RecurrenceSetup, type RecurrenceRequest } from "./RecurringT
 import type {
   Account, AccountLedgerEntry, ApiTokenCredential, BalanceAssertion, CreatedApiToken, Currency,
   CanonicalImportRecord, CurrencyType, EvidenceFile, LedgerInvoiceLink, LedgerTag, TransactionDetail, TransactionImportException,
-  TransactionImportJob, TransactionImportReview, TransactionSummary, User,
+  TransactionImportJob, TransactionImportReview, User,
 } from "./types";
 
 const tokenKey = "cf-accounting-token";
@@ -2265,10 +2265,10 @@ function InvoiceLinksButton({ links, onOpen }: {
   }}>{links.length === 1 ? `Open invoice #${links[0].invoiceNumber}` : "Open linked invoices"}</button>;
 }
 
-function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, onOpenInRegister, onVerify, onDelete, verification,
+function Ledger({ accounts, ledgerRevision, selected, onClearSelection, onOpenInRegister, onVerify, onDelete, verification,
   token, paymentPicker, onOpenInvoiceLinks, onBrowseTag, onRecurrence, onLookAhead, recurrenceRevision }: {
   accounts: Account[];
-  transactions: TransactionSummary[]; selected: TransactionDetail | null; onSelect: (id: number) => void; onClearSelection: () => void;
+  ledgerRevision: number; selected: TransactionDetail | null; onClearSelection: () => void;
   onOpenInRegister: (transaction: TransactionDetail) => void; onVerify: () => void;
   onDelete: (id: number) => void; verification: string;
   token: string; paymentPicker: OpenPaymentPicker | null;
@@ -2320,7 +2320,7 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
     setSearch(null);
     void findTransactions(query.text, controller.signal);
     return () => { controller.abort(); searchController.current = null; };
-  }, [query, token, transactions, recurrenceRevision]);
+  }, [query, token, ledgerRevision, recurrenceRevision]);
 
   function submitSearch(text: string) {
     searchController.current?.abort();
@@ -2337,7 +2337,7 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
       onOpenInRegister={onOpenInRegister} onDelete={onDelete} onBrowseTag={onBrowseTag} matchedTagId={null}
       onRecurrence={onRecurrence} onTagsChanged={() => setTagsRevision((revision) => revision + 1)} />;
   }
-  return <section className="ledger card"><div className="section-heading"><div><p className="eyebrow">Ledger</p><h2>Transactions</h2></div>
+  return <section className="ledger card"><div className="section-heading"><div><p className="eyebrow">Ledger</p><h2>Search</h2></div>
     <div className="invoice-actions">
       <button type="button" className="secondary" onClick={onLookAhead}>Look ahead</button>
       <button className="secondary" onClick={onVerify}>Verify ledger</button>
@@ -2372,14 +2372,7 @@ function Ledger({ accounts, transactions, selected, onSelect, onClearSelection, 
             void findTransactions(query.text, searchController.current.signal, search.nextCursor);
           }
         }}>More results</button>}
-    </> : <div className="ledger-layout">
-      <div className="transaction-list">{transactions.map((transaction) => <button key={transaction.id}
-        className={`transaction-row ${selected?.id === transaction.id ? "selected" : ""}`} onClick={() => onSelect(transaction.id)}>
-        <span>{transaction.date}</span><strong>{transaction.description || "Untitled transaction"}</strong><small>{transaction.lineItemCount} lines · {transaction.state}</small>
-      </button>)}</div>
-      {selected ? renderTransaction(selected)
-        : <div className="transaction-detail"><p className="empty-state">Select a transaction to see its complete balanced entry.</p></div>}
-    </div>}
+    </> : selected && <div className="ledger-search-results">{renderTransaction(selected)}</div>}
   </section>;
 }
 
@@ -4438,7 +4431,7 @@ export default function App() {
   const [currencies, setCurrencies] = useState<Currency[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [assertions, setAssertions] = useState<BalanceAssertion[]>([]);
-  const [transactions, setTransactions] = useState<TransactionSummary[]>([]);
+  const [ledgerRevision, setLedgerRevision] = useState(0);
   const [importJobs, setImportJobs] = useState<TransactionImportJob[]>([]);
   const [selected, setSelected] = useState<TransactionDetail | null>(null);
   const [taggedGroup, setTaggedGroup] = useState<LedgerTag | null>(null);
@@ -4608,15 +4601,14 @@ export default function App() {
 
   async function refresh() {
     if (!token) return;
-    const [currencyResult, accountResult, assertionResult, transactionResult, importJobResult] = await Promise.all([
+    const [currencyResult, accountResult, assertionResult, importJobResult] = await Promise.all([
       api<{ currencies: Currency[] }>("/currencies", {}, token),
       api<{ accounts: Account[] }>("/accounts", {}, token),
       api<{ assertions: BalanceAssertion[] }>("/balance-assertions", {}, token),
-      api<{ transactions: TransactionSummary[] }>("/transactions", {}, token),
       api<{ jobs: TransactionImportJob[] }>("/transaction-import-jobs", {}, token),
     ]);
     setCurrencies(currencyResult.currencies); setAccounts(accountResult.accounts);
-    setAssertions(assertionResult.assertions); setTransactions(transactionResult.transactions);
+    setAssertions(assertionResult.assertions); setLedgerRevision((revision) => revision + 1);
     setImportJobs(importJobResult.jobs);
   }
   useEffect(() => { if (token && user) void refresh(); }, [token, user]);
@@ -4647,7 +4639,7 @@ export default function App() {
   function logout() {
     localStorage.removeItem(tokenKey); setToken(null); setUser(null); setSelectedAccountId(null);
     setRecentAccountState({ personId: null, ids: [] });
-    setImportJobs([]); setTransactions([]); setSelected(null); setTaggedGroup(null); setWorkspaceView("chart");
+    setImportJobs([]); setSelected(null); setTaggedGroup(null); setWorkspaceView("chart");
     setShowAppMenu(false); setShowAgentAccess(false); setShowAccountData(false); setDeletionRequest(null);
     setOpenRegisterTransaction(null);
     setPendingInvoicePayment(null); setPaymentReturn(null); setInvoiceLinkChoices([]);
@@ -4722,7 +4714,7 @@ export default function App() {
         <button className={workspaceView === "statements" ? "active" : ""} aria-pressed={workspaceView === "statements"}
           onClick={() => selectWorkspaceView("statements")}>Import</button>
         <button className={workspaceView === "activity" ? "active" : ""} aria-pressed={workspaceView === "activity"}
-          onClick={() => selectWorkspaceView("activity")}>Transactions</button>
+          onClick={() => selectWorkspaceView("activity")}>Search</button>
         <button className={workspaceView === "invoices" ? "active" : ""} aria-pressed={workspaceView === "invoices"}
           onClick={() => pendingInvoicePayment ? finishPaymentBrowse() : selectWorkspaceView("invoices")}>Invoices</button>
         <button type="button" className={workspaceView === "exchange-rates" ? "active" : ""}
@@ -4774,7 +4766,7 @@ export default function App() {
           : <Ledger onBrowseTag={setTaggedGroup}
               onRecurrence={setRecurrenceReview} recurrenceRevision={recurrenceRevision}
               onLookAhead={() => setLookAhead({ accountId: null })}
-              accounts={accounts} transactions={transactions} selected={selected} onSelect={(id) => void selectTransaction(id)}
+              accounts={accounts} ledgerRevision={ledgerRevision} selected={selected}
               token={token} paymentPicker={paymentPicker} onClearSelection={clearLedgerSelection}
               onOpenInvoiceLinks={openLedgerInvoiceLinks}
               onOpenInRegister={openTransactionInRegister}

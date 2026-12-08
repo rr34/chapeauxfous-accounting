@@ -7,6 +7,18 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0037: invoice-advance-applications
+ALTER TABLE accounting_invoices
+  ADD COLUMN IF NOT EXISTS advance_source_line_item_id BIGINT NULL
+    COMMENT 'Deferred revenue credit line on the original paid invoice used by this work invoice.',
+  ADD COLUMN IF NOT EXISTS advance_amount_minor BIGINT UNSIGNED NOT NULL DEFAULT 0
+    COMMENT 'Minor units of deferred revenue applied on this work invoice posting.',
+  ADD COLUMN IF NOT EXISTS advance_drawn_minor BIGINT UNSIGNED NOT NULL DEFAULT 0
+    COMMENT 'Total minor units drawn from this advance invoice by posted work invoices.',
+  ADD CONSTRAINT accounting_invoice_advance_source_fk FOREIGN KEY IF NOT EXISTS accounting_invoice_advance_source_fk
+    (advance_source_line_item_id) REFERENCES line_items (line_item_id);
+-- end migration 0037
+
 -- migration 0036: exchange-rate-import-sources
 CREATE TABLE IF NOT EXISTS xrate_sources (
   xrate_source_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT 'Stable identifier for one saved reference price feed and CSV mapping.',

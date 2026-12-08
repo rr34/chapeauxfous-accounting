@@ -424,7 +424,9 @@ export async function updateAccount({ personId, accountId, name, description, pl
     const becomingPlaceholder = !Boolean(account.is_placeholder) && isPlaceholder;
     if (currencyChanged || becomingPlaceholder || type !== account.AccountType || (isSuspense && !Boolean(account.is_suspense))) {
       const [invoices] = await connection.query(
-        "SELECT invoice_id FROM accounting_invoices WHERE receivable_account_id = ? LIMIT 1",
+        `SELECT i.invoice_id FROM accounting_invoices i
+          LEFT JOIN line_items advance ON advance.line_item_id = i.advance_source_line_item_id
+          WHERE ? IN (i.receivable_account_id, advance.account_id) LIMIT 1`,
         [resolvedAccountId],
       );
       if (invoices.length) {

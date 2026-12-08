@@ -461,7 +461,7 @@ export const accountingCapabilityManifest = Object.freeze({
       title: "Invoices and Stripe payments",
       summary: "Draft, post, send, adopt, and track invoices and Stripe collection.",
       aliases: ["invoice", "invoices", "billing", "get paid", "stripe", "accounts receivable"],
-      guidance: "Use payer name and email snapshots. Draft account assignments are prospective. Use issue_invoice for an explicit request to post and issue an invoice without Stripe. Prepare Stripe sending only on an explicit send request and execute the exact provider handoff after confirmation. Adopt an existing Stripe invoice by its exact ID. Keep collection status distinct from ledger posting.",
+      guidance: "Use payer name and email snapshots. Draft account assignments are prospective. Use issue_invoice for an explicit request to post and issue an invoice without Stripe. For a work invoice funded by an advance, read the paid source invoice and its available advance line first. Prepare Stripe sending only on an explicit send request and execute the exact provider handoff after confirmation. Adopt an existing Stripe invoice by its exact ID. Keep collection status distinct from ledger posting.",
       tools: ["list_invoices", "create_invoice", "update_invoice", "assign_invoice_accounts", "issue_invoice",
         "list_invoice_payment_credits", "record_invoice_payment", "link_invoice_payment",
         "prepare_invoice_send", "send_invoice", "adopt_stripe_invoice", "get_stripe_setup"],

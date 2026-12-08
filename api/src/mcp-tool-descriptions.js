@@ -8,7 +8,7 @@ const descriptions = {
   create_invoice: mutate("Create an editable customer invoice draft using supplied names, amounts, and optional source references.", ["CREATE"]),
   update_invoice: mutate("Update an existing draft using its current revision and complete line list.", ["UPDATE"]),
   assign_invoice_accounts: mutate("Change invoice account assignments and reclassify the matching ledger lines on posted invoices.", ["UPDATE"]),
-  issue_invoice: mutate("Issue the saved invoice and post its balanced receivable transaction on the selected date.", ["EXECUTE"]),
+  issue_invoice: mutate("Issue and post the saved invoice on the selected date, optionally drawing down a paid advance from deferred revenue.", ["EXECUTE"]),
   list_invoice_payment_credits: read("Find available ledger receipt credits for an exact locally issued invoice."),
   record_invoice_payment: mutate("Post a newly recorded receipt and apply it to a locally issued invoice.", ["EXECUTE"]),
   link_invoice_payment: mutate("Apply an existing ledger receipt to a locally issued invoice.", ["EXECUTE"]),
