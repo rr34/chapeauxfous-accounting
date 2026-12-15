@@ -43,17 +43,19 @@ export async function readLedgerInvoiceLinks(db, owner, transactionId) {
   }));
 }
 
-export async function readInvoiceLines(db, row, transaction, lock = false) {
+export async function readInvoiceLines(db, row, transaction, lock = false, { legacyOrder = false } = {}) {
   if (!transaction) return [];
   const [lines] = await db.execute(`SELECT li.line_item_id, li.source_id, li.memo AS description,
       li.account_id, li.amount_units, li.reconciliation_state, li.invoice_receipt_ref AS receipt_ref, c.scale,
       a.AccountType AS account_type, a.archived_at, a.is_suspense, a.is_placeholder
+      ${legacyOrder ? "" : ", li.invoice_quantity_millionths, li.invoice_unit_price_minor"}
       ${Number(row.advance_drawn_minor) > 0 ? `, (SELECT SUM(i.advance_amount_minor) FROM accounting_invoices i
         WHERE i.advance_source_line_item_id = li.line_item_id) AS advance_drawn_minor` : ""}
     FROM line_items li JOIN accounts a USING (account_id)
     JOIN currencies c ON c.currency_id = a.account_currency_id
     WHERE li.transaction_id = ? AND li.account_id <> ?
-    ORDER BY li.line_item_id${lock ? " FOR UPDATE" : ""}`, [transaction.transaction_id, row.receivable_account_id]);
+    ORDER BY ${legacyOrder ? "" : "li.invoice_position IS NULL, li.invoice_position, "}li.line_item_id${lock ? " FOR UPDATE" : ""}`,
+  [transaction.transaction_id, row.receivable_account_id]);
   return lines.map((line, index) => ({
     ...line, invoice_line_id: invoiceLineId(line), description: line.description ?? "", position: index + 1,
     amount_minor: ledgerUnitsToInvoiceMinor(-BigInt(line.amount_units), row.currency, Number(line.scale)),
@@ -74,6 +76,26 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
     receiptRef: line.receipt_ref ?? null,
   }));
   const arLine = { accountId: accounts.receivableId, amountUnits: units(row.amount_minor), memo: row.description };
+  const reorder = existing.some((line, index) => line && index > 0
+    && (!existing[index - 1] || existing[index - 1].position > line.position));
+  async function savePresentation(transactionId, index) {
+    const input = lines[index];
+    const previous = existing[index];
+    const pricing = input.pricing;
+    const clearPrice = previous?.invoice_quantity_millionths != null
+      && (pricing === null || (pricing === undefined && Number(previous.amount_minor) !== input.amount_minor));
+    const where = previous ? "line_item_id = ?" : "source_id = ?";
+    const identity = previous?.line_item_id ?? billingLines[index].sourceId;
+    if (reorder) {
+      await db.execute(`UPDATE line_items SET invoice_position = ? WHERE transaction_id = ? AND ${where}`,
+      [index + 1, transactionId, identity]);
+    }
+    if (pricing || clearPrice) {
+      await db.execute(`UPDATE line_items SET invoice_quantity_millionths = ?, invoice_unit_price_minor = ?
+        WHERE transaction_id = ? AND ${where}`,
+      [pricing?.quantity_millionths ?? null, pricing?.unit_price_minor ?? null, transactionId, identity]);
+    }
+  }
   let transactionId = row.ledger_transaction_id;
   if (transactionId == null) {
     const result = await createTransaction({ personId: owner, transactionDate: postingDate ?? row.created_at.slice(0, 10),
@@ -87,6 +109,7 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
       await db.execute("UPDATE line_items SET invoice_receipt_ref = ? WHERE transaction_id = ? AND source_id = ?",
         [line.receiptRef, transactionId, line.sourceId]);
     }
+    for (const index of lines.keys()) await savePresentation(transactionId, index);
     return;
   }
   const transaction = edit?.transaction ?? await invoiceTransaction(db, row, true);
@@ -110,6 +133,7 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
         VALUES (?, ?, ?, ?, ?, ?, ?)`, [transactionId, line.accountId, line.amountUnits, line.amountUnits,
         line.memo, line.sourceId, line.receiptRef]);
     }
+    await savePresentation(transactionId, index);
   }
   const dateUpdate = edit && postingDate != null ? ", TransactionDate = ?" : "";
   await db.execute(`UPDATE transactions SET description = ?, valuation_currency_id = ?${dateUpdate}, UpdatedAt = CURRENT_TIMESTAMP()

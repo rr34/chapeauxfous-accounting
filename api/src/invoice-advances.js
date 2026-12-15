@@ -34,12 +34,13 @@ export async function findInvoiceAdvances(db, row, invoiceNumber) {
         THEN LOWER(TRIM(i.payer_email)) = ?
         ELSE LOWER(TRIM(i.payer_name)) = ? END)
       AND (? IS NULL OR i.invoice_number = ?)
+      AND (i.project_invoice_kind IS NULL OR i.project_invoice_kind <> 'advance' OR i.project_id = ?)
       AND EXISTS (SELECT 1 FROM line_items li JOIN accounts a USING (account_id)
         WHERE li.transaction_id = t.transaction_id AND a.AccountType = 'liability'
           AND a.archived_at IS NULL AND a.is_placeholder = 0 AND a.is_suspense = 0 AND li.amount_units < 0)
     ORDER BY i.invoice_number DESC LIMIT 50`, [row.owner_person_id, row.currency, row.invoice_id,
     normalizedPayer(row.payer_email), normalizedPayer(row.payer_email), normalizedPayer(row.payer_name),
-    invoiceNumber ?? null, invoiceNumber ?? null]);
+    invoiceNumber ?? null, invoiceNumber ?? null, row.project_id ?? null]);
   const options = await Promise.all(sources.map(async (source) => {
     if (!sameInvoicePayer(source, row)) return [];
     const lines = await readInvoiceLines(db, source, source);

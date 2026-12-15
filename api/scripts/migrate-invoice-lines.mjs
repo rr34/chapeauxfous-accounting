@@ -89,7 +89,7 @@ export async function migrateInvoiceLines(connection) {
         if (!invoice.ledger_transaction_id) continue;
         const transaction = await invoiceTransaction(db, invoice);
         await validateTransaction(db, Number(transaction.transaction_id), Number(invoice.owner_person_id), { lock: true });
-        const projected = await readInvoiceLines(db, invoice, transaction);
+        const projected = await readInvoiceLines(db, invoice, transaction, false, { legacyOrder: true });
         requireMatch(projected.reduce((sum, line) => sum + BigInt(line.amount_minor), 0n) === total,
           invoice, "the projected ledger lines do not equal the invoice total.");
         const refs = (items) => items.map((line) => line.receipt_ref).filter(Boolean).sort();

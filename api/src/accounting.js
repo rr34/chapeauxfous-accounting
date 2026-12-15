@@ -49,6 +49,7 @@ function mapAccount(row) {
   return {
     id: Number(row.account_id), name: row.AccountName, description: row.description,
     placeholder: Boolean(row.is_placeholder), suspense: Boolean(row.is_suspense),
+    ...(row.is_receivable != null ? { receivable: Boolean(row.is_receivable) } : {}),
     parentAccountId: row.parent_account_id == null ? null : Number(row.parent_account_id),
     type: row.AccountType, currencyId: Number(row.account_currency_id), currencyCode: row.CurrencyAbbreviation.trim(),
     scale: Number(row.scale), balanceUnits: normalBalanceUnits(row.AccountType, row.balance_units),
@@ -60,7 +61,7 @@ function mapAccount(row) {
 
 export async function listAccounts(pool, personId) {
   const [rows] = await pool.query(
-    `SELECT a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense,
+    `SELECT a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense, a.is_receivable,
             a.parent_account_id, a.AccountType,
             a.account_currency_id, c.CurrencyAbbreviation, c.scale,
             COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' THEN li.amount_units ELSE 0 END), 0) AS balance_units,
@@ -72,7 +73,7 @@ export async function listAccounts(pool, personId) {
        LEFT JOIN line_items li ON li.account_id = a.account_id
        LEFT JOIN transactions t ON t.transaction_id = li.transaction_id AND t.owner_person_id = a.owner_person_id
       WHERE a.owner_person_id = ?
-      GROUP BY a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense,
+      GROUP BY a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense, a.is_receivable,
                a.parent_account_id, a.AccountType,
                a.account_currency_id, c.CurrencyAbbreviation, c.scale, a.archived_at, a.last_viewed_at
       ORDER BY a.account_id`,
@@ -86,7 +87,7 @@ export async function listAccountsPage(pool, personId, { limit = 100, afterAccou
   const cursor = afterAccountId == null ? 0 : Number(afterAccountId);
   if (!Number.isInteger(cursor) || cursor < 0) throw applicationError("Account cursor is invalid.", 400, "INVALID_CURSOR");
   const [rows] = await pool.query(
-    `SELECT a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense,
+    `SELECT a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense, a.is_receivable,
             a.parent_account_id, a.AccountType,
             a.account_currency_id, c.CurrencyAbbreviation, c.scale,
             COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' THEN li.amount_units ELSE 0 END), 0) AS balance_units,
@@ -98,7 +99,7 @@ export async function listAccountsPage(pool, personId, { limit = 100, afterAccou
        LEFT JOIN line_items li ON li.account_id = a.account_id
        LEFT JOIN transactions t ON t.transaction_id = li.transaction_id AND t.owner_person_id = a.owner_person_id
       WHERE a.owner_person_id = ? AND a.account_id > ?
-      GROUP BY a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense,
+      GROUP BY a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense, a.is_receivable,
                a.parent_account_id, a.AccountType,
                a.account_currency_id, c.CurrencyAbbreviation, c.scale, a.archived_at, a.last_viewed_at
       ORDER BY a.account_id
@@ -327,7 +328,23 @@ async function requireAvailableSuspenseDesignation(connection, personId, currenc
     409, "SUSPENSE_ACCOUNT_ALREADY_DESIGNATED", { accountId: Number(rows[0].account_id), currencyId });
 }
 
-export async function createAccount({ personId, name, description, placeholder = false, suspense = false,
+function validateReceivableDesignation(receivable, type, placeholder, suspense) {
+  if (receivable !== undefined && typeof receivable !== "boolean") {
+    throw applicationError("Receivable designation must be true or false.", 400, "INVALID_RECEIVABLE_DESIGNATION");
+  }
+  if (receivable && (type !== "asset" || placeholder || suspense)) {
+    throw applicationError("A receivable must be a postable asset account without a suspense designation.",
+      400, "INVALID_RECEIVABLE_ACCOUNT");
+  }
+}
+
+function requireReceivableCurrency(currency) {
+  if (currency.type !== "iso_4217") {
+    throw applicationError("A receivable account must use an ISO currency.", 400, "INVALID_RECEIVABLE_CURRENCY");
+  }
+}
+
+export async function createAccount({ personId, name, description, placeholder = false, suspense = false, receivable,
   parentAccountId, type, currencyId }, runInTransaction = withTransaction) {
   const accountName = String(name ?? "").trim();
   const accountDescription = String(description ?? "").trim() || null;
@@ -341,6 +358,8 @@ export async function createAccount({ personId, name, description, placeholder =
     400, "INVALID_SUSPENSE_DESIGNATION");
   if (suspense === true && isPlaceholder) throw applicationError(
     "A suspense account must be postable.", 400, "SUSPENSE_ACCOUNT_NOT_POSTABLE");
+  validateReceivableDesignation(receivable, type, isPlaceholder, suspense);
+  const isReceivable = receivable ?? (type === "asset" && !isPlaceholder && !suspense && accountName.toLowerCase() === "accounts receivable");
   return runInTransaction(async (connection) => {
     if (suspense === true) {
       await connection.query("SELECT person_id FROM people2_people WHERE person_id = ? FOR UPDATE", [personId]);
@@ -353,7 +372,8 @@ export async function createAccount({ personId, name, description, placeholder =
       );
       if (!parentRows.length) throw applicationError("Parent account not found.", 404, "PARENT_ACCOUNT_NOT_FOUND");
     }
-    await requireAccessibleCurrency(connection, personId, resolvedCurrencyId);
+    const currency = await requireAccessibleCurrency(connection, personId, resolvedCurrencyId);
+    if (isReceivable) requireReceivableCurrency(currency);
     const [result] = await connection.query(
       `INSERT INTO accounts
         (owner_person_id, AccountName, description, is_placeholder, is_suspense, parent_account_id, AccountType, account_currency_id)
@@ -361,12 +381,14 @@ export async function createAccount({ personId, name, description, placeholder =
       [personId, accountName, accountDescription, isPlaceholder, suspense === true,
         parentAccountId ?? null, type, resolvedCurrencyId],
     );
-    return { id: Number(result.insertId) };
+    const id = Number(result.insertId);
+    if (isReceivable) await connection.query("UPDATE accounts SET is_receivable = 1 WHERE account_id = ?", [id]);
+    return { id };
   });
 }
 
 export async function updateAccount({ personId, accountId, name, description, placeholder = false,
-  suspense, parentAccountId, type, currencyId }, runInTransaction = withTransaction) {
+  suspense, receivable, parentAccountId, type, currencyId }, runInTransaction = withTransaction) {
   const resolvedAccountId = Number(accountId);
   const accountName = String(name ?? "").trim();
   const accountDescription = String(description ?? "").trim() || null;
@@ -389,7 +411,7 @@ export async function updateAccount({ personId, accountId, name, description, pl
     await connection.query("SELECT person_id FROM people2_people WHERE person_id = ? FOR UPDATE", [personId]);
     const [accountRows] = await connection.query(
       `SELECT account_id, AccountName, description, is_placeholder, is_suspense, parent_account_id,
-              AccountType, account_currency_id
+              AccountType, account_currency_id, is_receivable
          FROM accounts
         WHERE account_id = ? AND owner_person_id = ?
         FOR UPDATE`,
@@ -398,6 +420,8 @@ export async function updateAccount({ personId, accountId, name, description, pl
     const account = accountRows[0];
     if (!account) throw applicationError("Account not found.", 404, "ACCOUNT_NOT_FOUND");
     const isSuspense = suspense == null ? Boolean(account.is_suspense) : suspense === true;
+    const isReceivable = receivable === undefined ? Boolean(account.is_receivable) : receivable;
+    validateReceivableDesignation(isReceivable, type, isPlaceholder, isSuspense);
     if (isSuspense && isPlaceholder) throw applicationError(
       "A suspense account must be postable.", 400, "SUSPENSE_ACCOUNT_NOT_POSTABLE");
 
@@ -456,7 +480,10 @@ export async function updateAccount({ personId, accountId, name, description, pl
       }
     }
 
-    if (currencyChanged) await requireAccessibleCurrency(connection, personId, resolvedCurrencyId);
+    if (currencyChanged || (isReceivable && !Boolean(account.is_receivable))) {
+      const currency = await requireAccessibleCurrency(connection, personId, resolvedCurrencyId);
+      if (isReceivable) requireReceivableCurrency(currency);
+    }
     if (isSuspense) await requireAvailableSuspenseDesignation(connection, personId, resolvedCurrencyId, resolvedAccountId);
     const [result] = await connection.query(
       `UPDATE accounts
@@ -467,6 +494,10 @@ export async function updateAccount({ personId, accountId, name, description, pl
         type, resolvedCurrencyId, resolvedAccountId, personId],
     );
     if (Number(result.affectedRows) !== 1) throw applicationError("Account not found.", 404, "ACCOUNT_NOT_FOUND");
+    if (isReceivable !== Boolean(account.is_receivable)) {
+      await connection.query("UPDATE accounts SET is_receivable = ? WHERE account_id = ? AND owner_person_id = ?",
+        [isReceivable, resolvedAccountId, personId]);
+    }
     return { updated: true, accountId: resolvedAccountId };
   });
 }

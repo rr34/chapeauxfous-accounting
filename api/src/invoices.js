@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import Stripe from "stripe";
 import { z } from "zod";
+import { pricedInvoiceAmount } from "../../shared/invoice-pricing.mjs";
 import { createTransaction, validateTransaction } from "./accounting.js";
 import { withConnectionTransaction, withPoolTransaction } from "./db.js";
 import { assertAdvanceInvoiceEditable, availableInvoiceAdvance, findInvoiceAdvances, hasAdvanceSourceLines, invoiceAdvanceInput,
@@ -20,7 +21,7 @@ export const invoiceId = z.uuid();
 export const invoiceIssue = z.object({ revision: z.uuid(), issue_date: z.iso.date(), advance: invoiceAdvanceInput.optional() });
 export const invoiceStatus = z.enum(["draft", "open", "paid", "void", "uncollectible"]);
 export const invoiceTableQuery = z.object({
-  sort: z.enum(["postingDate", "invoiceNumber", "customer", "status"]).default("invoiceNumber"),
+  sort: z.enum(["postingDate", "invoiceNumber", "customer", "status", "outstanding"]).default("invoiceNumber"),
   direction: z.enum(["asc", "desc"]).default("desc"),
   offset: z.coerce.number().int().nonnegative().default(0),
   postedFrom: z.iso.date().optional(),
@@ -28,6 +29,7 @@ export const invoiceTableQuery = z.object({
   invoiceNumber: z.coerce.number().int().positive().optional(),
   customer: z.string().trim().min(1).max(500).optional(),
   status: invoiceStatus.optional(),
+  needsAttention: z.literal("true").optional(),
   text: z.string().trim().min(1).max(255).optional(),
 }).refine(({ postedFrom, postedThrough }) => !postedFrom || !postedThrough || postedFrom <= postedThrough, {
   path: ["postedThrough"], message: "The posting date range must end on or after its start.",
@@ -70,6 +72,10 @@ const invoiceAccountEdits = z.object({
   "Choose a date, account, or line description to edit.");
 const invoiceDateEdit = z.object({ revision: z.uuid(), ...invoiceDates })
   .refine(({ posting_date, due_on }) => posting_date != null || due_on !== undefined, "Choose a date to edit.");
+export const invoiceLinePricing = z.object({
+  quantity_millionths: z.number().int().positive().max(999999999999),
+  unit_price_minor: z.number().int().max(99999999).min(-99999999),
+});
 export const invoiceDraft = z.object({
   ...invoicePayer.shape,
   description: z.string().trim().max(1000).nullable().optional(),
@@ -82,8 +88,17 @@ export const invoiceDraft = z.object({
     amount_minor: z.number().int().min(0).max(99999999).default(0),
     account_id: invoiceAccountId.optional(),
     receipt_ref: invoiceReceiptRef.nullable().optional(),
+    pricing: invoiceLinePricing.nullable().optional(),
   })).min(1).max(100),
 });
+
+function validateLinePricing(lines) {
+  for (const { pricing, amount_minor } of lines) {
+    if (pricing && pricedInvoiceAmount(pricing.quantity_millionths, pricing.unit_price_minor) !== BigInt(amount_minor)) {
+      throw fail("The amount must equal the rounded quantity times unit price.", "INVOICE_LINE_PRICING_INVALID", 400);
+    }
+  }
+}
 export const invoiceEditorDraft = invoiceDraft.extend({ posting_date: z.iso.date().optional() });
 const invoiceEdit = invoiceEditorDraft.extend({
   revision: invoiceId,
@@ -135,6 +150,20 @@ async function getRow(db, owner, id, forUpdate = false) {
   return row;
 }
 
+function assertProjectBillingEditable(row) {
+  const projectSnapshot = row.project_id
+    && (row.project_invoice_kind !== "existing" || row.invoice_status !== "draft");
+  if (projectSnapshot) {
+    throw fail("Add new work from the project log.", "PROJECT_BILLING_SNAPSHOT_LOCKED");
+  }
+}
+
+async function assertProjectCanChangePayments(db, row) {
+  if (!row.project_id) return;
+  const [[project]] = await db.execute("SELECT closed_at FROM accounting_invoice_projects WHERE project_id = ?", [row.project_id]);
+  if (project?.closed_at) throw fail("Reopen the project before changing its payments.", "PROJECT_CLOSED");
+}
+
 async function invoiceObject(db, row, { refreshFailed = false, includeLines = true, includePdfDate = false } = {}) {
   const id = row.invoice_id;
   const status = row.invoice_status;
@@ -150,6 +179,7 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
   return {
     id, invoiceNumber, sourceRef: `accounting://invoices/${id}`,
     displayName: `#${invoiceNumber} · ${row.payer_name ?? "Payer not set"} · ${total}`,
+    ...(row.project_id ? { projectId: row.project_id, projectInvoiceKind: row.project_invoice_kind } : {}),
     status, invoiceStatus: status, stripeStatus: row.stripe_status ?? null,
     sendPending: sendPending(row), sendReviewRequired: Boolean(row.send_review_required),
     revision: row.revision, receivableAccountId: Number(row.receivable_account_id), payerName: row.payer_name, payerEmail: row.payer_email,
@@ -171,6 +201,9 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
         id: line.invoice_line_id, sourceRef: `accounting://invoice-lines/${line.invoice_line_id}`,
         position: line.position, description: line.description, amountMinor: Number(line.amount_minor),
         accountId: Number(line.account_id), receiptRef: line.receipt_ref,
+        ...(line.invoice_quantity_millionths != null ? {
+          quantityMillionths: Number(line.invoice_quantity_millionths), unitPriceMinor: Number(line.invoice_unit_price_minor),
+        } : {}),
         ...(canFundAdvance && availableInvoiceAdvance(line) > 0
           ? { availableAdvanceMinor: availableInvoiceAdvance(line) } : {}),
       })),
@@ -218,7 +251,7 @@ async function nextInvoiceNumber(db, owner) {
 async function resolveInvoiceAccounts(db, owner, currency, receivableId, lineAccountIds, retainedArchivedIds = []) {
   const ids = [...new Set([receivableId, ...lineAccountIds].filter((id) => id != null))];
   const [accounts] = await db.execute(`SELECT a.account_id, a.AccountType AS type, a.AccountName AS name,
-    a.is_suspense, a.account_currency_id, c.scale, a.archived_at
+    a.is_suspense, a.is_receivable, a.account_currency_id, c.scale, a.archived_at
     FROM accounts a JOIN currencies c ON c.currency_id = a.account_currency_id
     WHERE a.owner_person_id = ? AND a.is_placeholder = 0
       AND (a.archived_at IS NULL${retainedArchivedIds.length ? ` OR a.account_id IN (${retainedArchivedIds.map(() => "?").join(",")})` : ""})
@@ -226,11 +259,12 @@ async function resolveInvoiceAccounts(db, owner, currency, receivableId, lineAcc
       AND (a.is_suspense = 1 OR a.AccountName = 'Accounts Receivable'${ids.length ? ` OR a.account_id IN (${ids.map(() => "?").join(",")})` : ""})
     ORDER BY a.account_id FOR UPDATE`, [owner, ...retainedArchivedIds, currency, ...ids]);
   const byId = new Map(accounts.map((account) => [Number(account.account_id), account]));
-  const isReceivable = (account) => account?.type === "asset" && !Number(account.is_suspense);
+  const isReceivable = (account) => account?.type === "asset" && !Number(account.is_suspense)
+    && (Number(account.is_receivable) === 1 || retainedArchivedIds.includes(Number(account.account_id)));
   const named = accounts.filter((account) => !account.archived_at && isReceivable(account) && account.name.toLowerCase() === "accounts receivable");
   const receivable = receivableId != null ? byId.get(Number(receivableId)) : named.length === 1 ? named[0] : null;
   if (!isReceivable(receivable)) {
-    throw fail(`Choose an active ${currency} asset account for Accounts Receivable, or create one named Accounts Receivable.`,
+    throw fail(`Choose an active ${currency} account designated for Accounts Receivable.`,
       "INVOICE_RECEIVABLE_ACCOUNT_REQUIRED", 400);
   }
   const suspense = accounts.filter((account) => !account.archived_at && Number(account.is_suspense)
@@ -399,11 +433,18 @@ export function createInvoiceService(pool, {
         throw fail("Only a saved draft can be issued.", "INVOICE_ALREADY_ISSUED");
       }
       if (!row.payer_name) throw fail("Set a payer name before issuing the invoice.", "INVOICE_INCOMPLETE", 400);
+      if (row.project_invoice_kind === "work") {
+        const [[work]] = await db.execute("SELECT MAX(completed_on) AS latest_completion FROM accounting_project_work WHERE billing_invoice_id = ?", [id]);
+        if (work.latest_completion && work.latest_completion > data.issue_date) {
+          throw fail("Post this bill on or after its latest work completion date.", "PROJECT_BILL_DATE_INVALID", 400);
+        }
+      }
       if (data.advance) {
         const { source_invoice_id, source_invoice_line_id, amount_minor } = data.advance;
         if (source_invoice_id === id) throw fail("Choose a different invoice for the advance.", "INVOICE_ADVANCE_UNAVAILABLE");
         const source = await getRow(db, owner, source_invoice_id, true);
-        if (!isPaidAdvanceSource(source) || source.currency !== row.currency || !sameInvoicePayer(source, row)) {
+        if (!isPaidAdvanceSource(source) || source.currency !== row.currency || !sameInvoicePayer(source, row)
+          || (source.project_invoice_kind === "advance" && source.project_id !== row.project_id)) {
           throw fail("Choose a paid advance invoice for this customer in the same currency.", "INVOICE_ADVANCE_UNAVAILABLE");
         }
         const sourcePosting = await invoiceTransaction(db, source, true);
@@ -458,6 +499,7 @@ export function createInvoiceService(pool, {
     const { revision } = z.object({ revision: z.uuid() }).parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
+      assertProjectBillingEditable(row);
       if (row.revision !== revision) {
         throw fail("The invoice changed. Reopen it before returning it to draft.", "INVOICE_REVISION_CONFLICT");
       }
@@ -515,46 +557,50 @@ export function createInvoiceService(pool, {
     return previewInvoiceDeposit(pool, row, await paymentReceivable(pool, row), lineItemId);
   }
 
-  async function applyPayment(owner, id, input) {
+  async function applyPaymentInTransaction(db, owner, id, input) {
     const data = invoicePaymentInput.parse(input);
     const requestHash = createHash("sha256").update(JSON.stringify(data)).digest();
-    return withPoolTransaction(pool, async (db) => {
-      const row = await getRow(db, owner, id, true);
-      const [[existing]] = await db.execute(`SELECT request_sha256 FROM accounting_invoice_payments
-        WHERE invoice_id = ? AND payment_id = ?`, [id, data.request_id]);
-      if (existing) {
-        if (!requestHash.equals(existing.request_sha256)) {
-          throw fail("This payment request was already used with different details.", "INVOICE_PAYMENT_REQUEST_CONFLICT");
-        }
-        const invoice = await invoiceObject(db, row);
-        return { invoice, payment: invoice.payments.find(({ id: paymentId }) => paymentId === data.request_id), idempotentReplay: true };
+    const row = await getRow(db, owner, id, true);
+    const [[existing]] = await db.execute(`SELECT request_sha256 FROM accounting_invoice_payments
+      WHERE invoice_id = ? AND payment_id = ?`, [id, data.request_id]);
+    if (existing) {
+      if (!requestHash.equals(existing.request_sha256)) {
+        throw fail("This payment request was already used with different details.", "INVOICE_PAYMENT_REQUEST_CONFLICT");
       }
-      if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before applying a payment.", "INVOICE_REVISION_CONFLICT");
-      await requirePayableInvoice(db, row);
-      const amount = BigInt(data.amount_minor);
-      const paid = BigInt(row.amount_paid_minor);
-      const remaining = BigInt(row.amount_remaining_minor ?? row.amount_minor);
-      if (amount > remaining) throw fail("The payment exceeds the invoice’s outstanding balance.", "INVOICE_PAYMENT_EXCEEDS_BALANCE", 400);
-      const ar = await paymentReceivable(db, row, true);
-      const units = invoiceMinorToLedgerUnits(amount, row.currency, ar.scale);
-      const { lineItemId } = data.method === "record"
-        ? await recordInvoicePayment(db, row, ar, data, units, postTransaction)
-        : data.method === "deposit" ? await linkInvoiceDeposit(db, row, ar, data, units)
-          : await linkInvoicePayment(db, row, ar, data, units);
-      await db.execute(`INSERT INTO accounting_invoice_payments (payment_id, invoice_id, line_item_id, amount_minor, request_sha256)
-        VALUES (?, ?, ?, ?, ?)`, [data.request_id, id, lineItemId, data.amount_minor, requestHash]);
-      await db.execute(`UPDATE accounting_invoices SET amount_paid_minor = ?, amount_remaining_minor = ?, invoice_status = ?, revision = ?
-        WHERE owner_person_id = ? AND invoice_id = ?`, [String(paid + amount), String(remaining - amount),
-        amount === remaining ? "paid" : "open", randomUUID(), owner, id]);
-      const invoice = await invoiceObject(db, await getRow(db, owner, id));
-      return { invoice, payment: invoice.payments.find((payment) => payment.id === data.request_id), idempotentReplay: false };
-    });
+      const invoice = await invoiceObject(db, row);
+      return { invoice, payment: invoice.payments.find(({ id: paymentId }) => paymentId === data.request_id), idempotentReplay: true };
+    }
+    await assertProjectCanChangePayments(db, row);
+    if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before applying a payment.", "INVOICE_REVISION_CONFLICT");
+    await requirePayableInvoice(db, row);
+    const amount = BigInt(data.amount_minor);
+    const paid = BigInt(row.amount_paid_minor);
+    const remaining = BigInt(row.amount_remaining_minor ?? row.amount_minor);
+    if (amount > remaining) throw fail("The payment exceeds the invoice’s outstanding balance.", "INVOICE_PAYMENT_EXCEEDS_BALANCE", 400);
+    const ar = await paymentReceivable(db, row, true);
+    const units = invoiceMinorToLedgerUnits(amount, row.currency, ar.scale);
+    const { lineItemId } = data.method === "record"
+      ? await recordInvoicePayment(db, row, ar, data, units, postTransaction)
+      : data.method === "deposit" ? await linkInvoiceDeposit(db, row, ar, data, units)
+        : await linkInvoicePayment(db, row, ar, data, units);
+    await db.execute(`INSERT INTO accounting_invoice_payments (payment_id, invoice_id, line_item_id, amount_minor, request_sha256)
+      VALUES (?, ?, ?, ?, ?)`, [data.request_id, id, lineItemId, data.amount_minor, requestHash]);
+    await db.execute(`UPDATE accounting_invoices SET amount_paid_minor = ?, amount_remaining_minor = ?, invoice_status = ?, revision = ?
+      WHERE owner_person_id = ? AND invoice_id = ?`, [String(paid + amount), String(remaining - amount),
+      amount === remaining ? "paid" : "open", randomUUID(), owner, id]);
+    const invoice = await invoiceObject(db, await getRow(db, owner, id));
+    return { invoice, payment: invoice.payments.find((payment) => payment.id === data.request_id), idempotentReplay: false };
+  }
+
+  async function applyPayment(owner, id, input) {
+    return withPoolTransaction(pool, (db) => applyPaymentInTransaction(db, owner, id, input));
   }
 
   async function unapplyPayment(owner, id, paymentId, input) {
     const { revision } = z.object({ revision: z.uuid() }).parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
+      await assertProjectCanChangePayments(db, row);
       if (row.revision !== revision) {
         throw fail("The invoice changed. Reopen it before unapplying the payment.", "INVOICE_REVISION_CONFLICT");
       }
@@ -578,50 +624,55 @@ export function createInvoiceService(pool, {
     });
   }
 
-  async function saveDraft(owner, input, { id = randomUUID(), revision = null } = {}) {
+  async function saveDraftInTransaction(db, owner, input, { id = randomUUID(), revision = null } = {}) {
     const data = invoiceEditorDraft.parse(input);
-    return withPoolTransaction(pool, async (db) => {
-      const total = data.lines.reduce((sum, line) => sum + line.amount_minor, 0);
-      if (total > 99999999) throw fail("The invoice total exceeds the supported limit.", "INVOICE_AMOUNT_LIMIT", 400);
-      const values = [data.payer_name ?? null, data.payer_email ?? null, data.description ?? null,
-        data.currency, data.due_on ?? null, data.payment_methods, total, randomUUID()];
-      let accounts;
-      let existing = [];
-      if (revision == null) {
-        const invoiceNumber = await nextInvoiceNumber(db, owner);
-        await validateInvoiceReceiptRefs(db, owner, data.lines.map((line) => line.receipt_ref));
-        accounts = await resolveInvoiceAccounts(db, owner, data.currency, data.receivable_account_id,
-          data.lines.map((line) => line.account_id));
-        await db.execute(`INSERT INTO accounting_invoices (payer_name, payer_email, description,
-          currency, due_on, payment_methods, amount_minor, revision, owner_person_id, invoice_id, invoice_number, receivable_account_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [...values, owner, id, invoiceNumber, accounts.receivableId]);
-      } else {
-        const row = await getRow(db, owner, id, true);
-        if (row.revision !== revision || row.invoice_status !== "draft" || row.stripe_invoice_id
-          || row.send_started_at || row.send_review_required) {
-          throw fail("The draft changed or sending has started. Read the current invoice.", "INVOICE_REVISION_CONFLICT");
-        }
-        requireInvoiceCurrency(row, data.currency);
-        await validateInvoiceReceiptRefs(db, owner, data.lines.map((line) => line.receipt_ref));
-        const transaction = await invoiceTransaction(db, row, true);
-        existing = await readInvoiceLines(db, row, transaction, true);
-        if (data.lines.length < existing.length) {
-          throw fail("Keep the existing lines in their original positions.", "INVOICE_LINE_REMOVAL_UNSUPPORTED", 400);
-        }
-        accounts = await resolveInvoiceAccounts(db, owner, data.currency,
-          data.receivable_account_id ?? row.receivable_account_id,
-          data.lines.map((line, index) => line.account_id ?? existing[index]?.account_id));
-        await db.execute(`UPDATE accounting_invoices SET payer_name = ?, payer_email = ?, description = ?,
-          currency = ?, due_on = ?, payment_methods = ?, amount_minor = ?, revision = ?, amount_remaining_minor = NULL,
-          receivable_account_id = ? WHERE owner_person_id = ? AND invoice_id = ?`, [...values, accounts.receivableId, owner, id]);
+    validateLinePricing(data.lines);
+    const total = data.lines.reduce((sum, line) => sum + line.amount_minor, 0);
+    if (total > 99999999) throw fail("The invoice total exceeds the supported limit.", "INVOICE_AMOUNT_LIMIT", 400);
+    const values = [data.payer_name ?? null, data.payer_email ?? null, data.description ?? null,
+      data.currency, data.due_on ?? null, data.payment_methods, total, randomUUID()];
+    let accounts;
+    let existing = [];
+    if (revision == null) {
+      const invoiceNumber = await nextInvoiceNumber(db, owner);
+      await validateInvoiceReceiptRefs(db, owner, data.lines.map((line) => line.receipt_ref));
+      accounts = await resolveInvoiceAccounts(db, owner, data.currency, data.receivable_account_id,
+        data.lines.map((line) => line.account_id));
+      await db.execute(`INSERT INTO accounting_invoices (payer_name, payer_email, description,
+        currency, due_on, payment_methods, amount_minor, revision, owner_person_id, invoice_id, invoice_number, receivable_account_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [...values, owner, id, invoiceNumber, accounts.receivableId]);
+    } else {
+      const row = await getRow(db, owner, id, true);
+      assertProjectBillingEditable(row);
+      if (row.revision !== revision || row.invoice_status !== "draft" || row.stripe_invoice_id
+        || row.send_started_at || row.send_review_required) {
+        throw fail("The draft changed or sending has started. Read the current invoice.", "INVOICE_REVISION_CONFLICT");
       }
-      await saveInvoiceLedgerDraft(db, await getRow(db, owner, id), accounts, data.lines, existing, data.posting_date);
-      return invoiceObject(db, await getRow(db, owner, id));
-    });
+      requireInvoiceCurrency(row, data.currency);
+      await validateInvoiceReceiptRefs(db, owner, data.lines.map((line) => line.receipt_ref));
+      const transaction = await invoiceTransaction(db, row, true);
+      existing = await readInvoiceLines(db, row, transaction, true);
+      if (data.lines.length < existing.length) {
+        throw fail("Keep the existing lines in their original positions.", "INVOICE_LINE_REMOVAL_UNSUPPORTED", 400);
+      }
+      accounts = await resolveInvoiceAccounts(db, owner, data.currency,
+        data.receivable_account_id ?? row.receivable_account_id,
+        data.lines.map((line, index) => line.account_id ?? existing[index]?.account_id));
+      await db.execute(`UPDATE accounting_invoices SET payer_name = ?, payer_email = ?, description = ?,
+        currency = ?, due_on = ?, payment_methods = ?, amount_minor = ?, revision = ?, amount_remaining_minor = NULL,
+        receivable_account_id = ? WHERE owner_person_id = ? AND invoice_id = ?`, [...values, accounts.receivableId, owner, id]);
+    }
+    await saveInvoiceLedgerDraft(db, await getRow(db, owner, id), accounts, data.lines, existing, data.posting_date);
+    return invoiceObject(db, await getRow(db, owner, id));
+  }
+
+  async function saveDraft(owner, input, options) {
+    return withPoolTransaction(pool, (db) => saveDraftInTransaction(db, owner, input, options));
   }
 
   async function saveEdits(owner, id, input) {
     const data = invoiceEdit.parse(input);
+    validateLinePricing(data.lines);
     const exactTotal = data.lines.reduce((sum, line) => sum + BigInt(line.amount_minor), 0n);
     if (exactTotal < 0n || exactTotal > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw fail("The invoice total must be nonnegative and within the supported range.", "INVOICE_AMOUNT_LIMIT", 400);
@@ -629,6 +680,7 @@ export function createInvoiceService(pool, {
     const total = Number(exactTotal);
     return withInvoiceLock(pool, id, (db) => withConnectionTransaction(db, async () => {
       const row = await getRow(db, owner, id, true);
+      assertProjectBillingEditable(row);
       if (row.revision !== data.revision) {
         throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
       }
@@ -696,6 +748,7 @@ export function createInvoiceService(pool, {
     const data = invoiceAccountEdits.parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
+      assertProjectBillingEditable(row);
       if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
       assertAdvanceInvoiceEditable(row);
       const transaction = await invoiceTransaction(db, row, true);
@@ -726,7 +779,7 @@ export function createInvoiceService(pool, {
       if (receivableChanged || movedLines.length) {
         const targetLines = posting ? movedLines : lines;
         const accounts = await resolveInvoiceAccounts(db, owner, row.currency,
-          targetReceivable, targetLines.map(accountFor));
+          targetReceivable, targetLines.map(accountFor), receivableChanged ? [] : [targetReceivable]);
         if (posting) {
           const moves = receivableChanged
             ? await reclassifyInvoiceReceivable(db, row, posting, accounts.receivableId, accounts.scale)
@@ -779,6 +832,7 @@ export function createInvoiceService(pool, {
     const data = invoiceDateEdit.parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
+      assertProjectBillingEditable(row);
       if (row.revision !== data.revision) {
         throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
       }
@@ -798,6 +852,7 @@ export function createInvoiceService(pool, {
     const payer = invoicePayer.required().extend(invoiceDates).strict().parse(input);
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
+      assertProjectBillingEditable(row);
       if (row.revision !== revision) {
         throw fail("The invoice changed. Reopen it before editing the recipient.", "INVOICE_REVISION_CONFLICT");
       }
@@ -858,8 +913,13 @@ export function createInvoiceService(pool, {
     return rows.map((row) => ({ name: row.payer_name || "", email: row.payer_email || "" }));
   }
 
-  async function listTable(owner, { sort, direction, offset, postedFrom, postedThrough, invoiceNumber, customer, status, text }) {
+  async function listTable(owner, { sort, direction, offset, postedFrom, postedThrough, invoiceNumber, customer, status, text, needsAttention }) {
+    const balance = `CASE WHEN i.invoice_status = 'draft' OR
+      (i.invoice_status = 'open' AND t.transaction_id IS NULL AND i.stripe_invoice_id IS NULL) THEN NULL
+      WHEN i.invoice_status = 'open' THEN COALESCE(i.amount_remaining_minor, i.amount_minor)
+      ELSE 0 END`;
     const sortColumn = {
+      outstanding: balance,
       postingDate: "t.TransactionDate",
       invoiceNumber: "i.invoice_number",
       customer: "LOWER(COALESCE(NULLIF(i.payer_name, ''), NULLIF(i.payer_email, '')))",
@@ -880,10 +940,11 @@ export function createInvoiceService(pool, {
     add(invoiceNumber, "i.invoice_number = ?");
     add(customer, "LOCATE(LOWER(?), LOWER(CONCAT_WS(' ', i.payer_name, i.payer_email))) > 0");
     add(status, "i.invoice_status = ?");
+    if (needsAttention) conditions.push(`(i.invoice_status IN ('draft', 'open') OR i.send_review_required = 1)`);
     add(text, "LOCATE(LOWER(?), LOWER(CONCAT_WS(' ', CONCAT('#', i.invoice_number), i.payer_name, i.payer_email, i.description, i.stripe_invoice_id))) > 0");
     const limit = 25;
     const [rows] = await pool.execute(`SELECT i.invoice_id, i.invoice_number, i.payer_name, i.payer_email,
-      i.invoice_status, i.amount_minor, i.currency, t.TransactionDate AS posting_date
+      i.invoice_status, i.amount_minor, i.currency, i.receivable_account_id, ${balance} AS outstanding_minor, t.TransactionDate AS posting_date
       FROM accounting_invoices i
       LEFT JOIN transactions t ON t.transaction_id = i.ledger_transaction_id
         AND t.owner_person_id = i.owner_person_id AND t.TransactionState = 'posted'
@@ -914,7 +975,10 @@ export function createInvoiceService(pool, {
       objects: page.map((row) => ({
         id: row.invoice_id, invoiceNumber: Number(row.invoice_number), postingDate: row.posting_date,
         payerName: row.payer_name, payerEmail: row.payer_email, status: row.invoice_status,
-        amountMinor: Number(row.amount_minor), currency: row.currency, splitAccounts: splitsByInvoice.get(row.invoice_id),
+        amountMinor: Number(row.amount_minor), currency: row.currency,
+        outstandingMinor: row.outstanding_minor == null ? null : Number(row.outstanding_minor),
+        receivableAccountId: Number(row.receivable_account_id),
+        splitAccounts: splitsByInvoice.get(row.invoice_id),
       })),
       nextOffset: rows.length > limit ? offset + limit : null,
     };
@@ -1158,6 +1222,6 @@ export function createInvoiceService(pool, {
 
   const readSavedInvoice = (owner, id) => withPoolTransaction(pool, async (db) =>
     invoiceObject(db, await getRow(db, owner, id), { includePdfDate: true }));
-  return { saveDraft, saveEdits, issue, advanceOptions, returnToDraft, paymentCredits, paymentDeposit, applyPayment, unapplyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
+  return { saveDraft, saveDraftInTransaction, saveEdits, issue, advanceOptions, returnToDraft, paymentCredits, paymentDeposit, applyPayment, applyPaymentInTransaction, unapplyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
     list, listTable, pastPayers, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
 }

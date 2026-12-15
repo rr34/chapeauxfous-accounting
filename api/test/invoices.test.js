@@ -20,7 +20,7 @@ const env = {
   ACCOUNTING_STRIPE_STATE_SECRET: "fixture-state-secret-at-least-32-characters",
 };
 const accounts = [
-  { account_id: 11, type: "asset", name: "Accounts Receivable", is_suspense: 0, account_currency_id: 1, scale: 2 },
+  { account_id: 11, type: "asset", name: "Accounts Receivable", is_suspense: 0, is_receivable: 1, account_currency_id: 1, scale: 2 },
   { account_id: 12, type: "expense", name: "Suspense", is_suspense: 1, account_currency_id: 1, scale: 2 },
   { account_id: 13, type: "income", name: "Revenue", is_suspense: 0, account_currency_id: 1, scale: 2 },
 ];
@@ -48,7 +48,8 @@ test("payer suggestions reuse recent name and email pairs from the owner's invoi
 
 test("invoice table filters before paginating and totals ledger splits by account on the returned page", async () => {
   const row = { invoice_id: id, invoice_number: "27", posting_date: "2026-11-15",
-    payer_name: "Acme", payer_email: null, invoice_status: "paid", amount_minor: "500", currency: "USD" };
+    payer_name: "Acme", payer_email: null, invoice_status: "paid", amount_minor: "500", outstanding_minor: "0",
+    receivable_account_id: "11", currency: "USD" };
   const invoiceIds = [id, ...Array.from({ length: 25 }, (_, index) => `${id.slice(0, -2)}${String(index).padStart(2, "0")}`)];
   const service = createInvoiceService({ async execute(sql, params) {
     if (sql.includes("SUM(li.amount_units)")) {
@@ -78,7 +79,7 @@ test("invoice table filters before paginating and totals ledger splits by accoun
   assert.equal(result.objects.length, 25);
   assert.deepEqual(result.objects[0], { id, invoiceNumber: 27, postingDate: "2026-11-15",
     payerName: "Acme", payerEmail: null, status: "paid", amountMinor: 500, currency: "USD",
-    splitAccounts: [
+    outstandingMinor: 0, receivableAccountId: 11, splitAccounts: [
       { accountId: 14, accountName: "Advance", amountMinor: -50 },
       { accountId: 13, accountName: "Labor", amountMinor: 300 },
       { accountId: 12, accountName: "Materials", amountMinor: 250 },
@@ -260,7 +261,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
       }
       if (sql.includes("FROM accounts a JOIN currencies")) return [[
         ...accounts.map((account) => ({ ...account, scale: 3 })),
-        { account_id: 14, type: "asset", name: "Other receivables", is_suspense: 0, account_currency_id: 1, scale: 3 },
+        { account_id: 14, type: "asset", name: "Other receivables", is_suspense: 0, is_receivable: 1, account_currency_id: 1, scale: 3 },
       ]];
       if (sql.startsWith("SELECT line_item_id, amount_units")) {
         assert.deepEqual(args, [42, 11]);

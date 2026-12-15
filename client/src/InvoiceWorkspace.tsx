@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { accountFullNames } from "./account-names";
 import { api, fetchInvoicePdf, uploadInvoiceReceipt } from "./api";
-import { decimalToUnits, unitsToDecimal } from "./money";
+import { unitsToDecimal } from "./money";
 import type { Account } from "./types";
 import InvoiceAdvanceForm, { type AppliedInvoiceAdvance } from "./InvoiceAdvanceForm";
-import InvoiceEditor, { blankInvoiceLine, InvoiceAccountAmounts, invoiceCurrencyScale as scale,
+import InvoiceEditor, { blankInvoiceLine, InvoiceAccountAmounts, invoiceLinePricing, invoiceLineUnits, InvoiceDialog, invoiceCurrencyScale as scale,
   type InvoiceDraftFields, type InvoiceReceiptOption, type PaymentMethods } from "./InvoiceEditor";
+import InvoiceProjectLog, { ProjectSettings, type ProjectSummary } from "./InvoiceProjectLog";
 import InvoicePaymentForm, { type InvoicePayment, type InvoicePaymentCredit, type InvoicePaymentReturn,
   type InvoicePaymentTarget } from "./InvoicePaymentForm";
 
 type StripeConnection = { configured: boolean; stripeAccountId: string | null;
   webhookConfigured?: boolean; missingConnectSettings?: string[] };
 type InvoiceLine = { id: string; description: string; amountMinor: number; accountId: number;
-  receiptRef: string | null; availableAdvanceMinor?: number };
+  receiptRef: string | null; quantityMillionths?: number; unitPriceMinor?: number; availableAdvanceMinor?: number };
 type Invoice = {
   id: string; invoiceNumber: number; revision: string; displayName: string;
   status: "draft" | "open" | "paid" | "void" | "uncollectible"; payerName: string | null;
@@ -29,13 +30,16 @@ type Invoice = {
   payments?: InvoicePayment[];
   appliedAdvance?: AppliedInvoiceAdvance;
   advanceDrawnMinor?: number;
+  projectId?: string;
+  projectInvoiceKind?: "existing" | "work" | "advance";
 };
 type Draft = InvoiceDraftFields & { invoice: Invoice | null };
 type InvoiceRow = Pick<Invoice, "id" | "invoiceNumber" | "payerName" | "payerEmail" | "status" | "amountMinor" | "currency">
-  & { postingDate: string | null; splitAccounts: { accountId: number; accountName: string; amountMinor: number }[] };
+  & { outstandingMinor: number | null; receivableAccountId: number; postingDate: string | null; splitAccounts: { accountId: number; accountName: string; amountMinor: number }[] };
 type Page = { objects: InvoiceRow[]; nextOffset: number | null };
+const defaultFilters = () => new URLSearchParams({ needsAttention: "true" });
 const sortColumns = [
-  ["postingDate", "Posting date"], ["invoiceNumber", "Invoice number"], ["customer", "Customer"], ["status", "Payment status"],
+  ["postingDate", "Posting date"], ["invoiceNumber", "Invoice number"], ["customer", "Customer"], ["status", "Payment status"], ["outstanding", "Outstanding"],
 ] as const;
 type InvoiceSort = { sort: typeof sortColumns[number][0]; direction: "asc" | "desc" };
 type ReceiptPage = { objects: InvoiceReceiptOption[]; nextCursor: string | null };
@@ -63,6 +67,8 @@ function invoiceDraft(invoice: Invoice | null = null): Draft {
     lines: invoice?.lines?.length ? invoice.lines.map((line) => ({
       key: line.id, description: line.description, amount: unitsToDecimal(String(line.amountMinor), scale(invoice.currency)),
       receiptRef: line.receiptRef, accountId: line.accountId,
+      quantity: line.quantityMillionths == null ? undefined : unitsToDecimal(String(line.quantityMillionths), 6).replace(/\.?0+$/, ""),
+      unitPrice: line.unitPriceMinor == null ? undefined : unitsToDecimal(String(line.unitPriceMinor), scale(invoice.currency)),
     })) : [blankInvoiceLine()],
   };
 }
@@ -72,13 +78,16 @@ function canPostLocally(invoice: Invoice) {
 }
 
 function canReturnToDraft(invoice: Invoice) {
-  return (invoice.status === "open" || (invoice.status === "paid" && Boolean(invoice.appliedAdvance)))
+  return !invoice.projectId && (invoice.status === "open" || (invoice.status === "paid" && Boolean(invoice.appliedAdvance)))
     && invoice.postingTransactionId != null && !invoice.hasReconciledLines
     && !invoice.stripeInvoiceId && !invoice.sentAt && !invoice.adoptedAt && !invoice.sendPending
     && !invoice.sendReviewRequired && invoice.amountPaidMinor === 0 && !invoice.payments?.length;
 }
 
 function invoiceEditLock(invoice: Invoice | null) {
+  if (invoice?.projectId && (invoice.projectInvoiceKind !== "existing" || invoice.status !== "draft")) {
+    return "Add or update work in the project log.";
+  }
   if (invoice?.hasReconciledLines) return "This invoice has reconciled ledger lines. Undo reconciliation before editing.";
   if (invoice?.appliedAdvance) return "Return this invoice to draft to change its advance or billing details.";
   if (invoice?.advanceDrawnMinor) return "This advance is in use. Release its applications before editing this invoice.";
@@ -144,8 +153,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const fullAccountNames = useMemo(() => accountFullNames(accounts), [accounts]);
   const [connection, setConnection] = useState<StripeConnection | null>(null);
   const [page, setPage] = useState<Page>({ objects: [], nextOffset: null });
-  const [filters, setFilters] = useState<URLSearchParams>(() => new URLSearchParams());
+  const [filters, setFilters] = useState<URLSearchParams>(defaultFilters);
   const [sort, setSort] = useState<InvoiceSort>({ sort: "invoiceNumber", direction: "desc" });
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [returnProjectId, setReturnProjectId] = useState<string | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [showReceivable, setShowReceivable] = useState(false);
   const [selected, setSelected] = useState<Invoice | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [receipts, setReceipts] = useState<ReceiptPage>({ objects: [], nextCursor: null });
@@ -195,7 +209,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     });
     void pending.then(async () => {
       const [stripe, initial, receiptPage] = await Promise.allSettled([
-        api<StripeConnection>("/payments/stripe", {}, token), api<Page>("/invoices/table", {}, token),
+        api<StripeConnection>("/payments/stripe", {}, token), api<Page>(`/invoices/table?${defaultFilters()}`, {}, token),
         api<ReceiptPage>("/invoice-receipts", {}, token),
       ]);
       if (!current) return;
@@ -211,12 +225,22 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   }, [token]);
 
   useEffect(() => {
+    let current = true;
+    void api<{ projects: ProjectSummary[] }>("/invoice-projects", {}, token)
+      .then((result) => { if (current) setProjects(result.projects); })
+      .catch((failure) => { if (current) setError(errorMessage(failure)); });
+    return () => { current = false; };
+  }, [token, projectId, creatingProject]);
+
+  useEffect(() => {
     if (!paymentReturn) return;
     let current = true;
     void api<{ invoice: Invoice }>(`/invoices/${paymentReturn.invoiceId}`, {}, token)
       .then(({ invoice }) => {
         if (!current) return;
+        setProjectId(null);
         showInvoice(invoice);
+        setReturnProjectId(invoice.projectId ?? null);
         setFocusId(paymentReturn.focusId ?? null);
         if (paymentReturn.credit && invoice.status === "open" && invoice.amountRemainingMinor > 0
           && invoice.postingTransactionId != null && !invoice.stripeInvoiceId
@@ -310,10 +334,11 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         payment_methods: value.methods, revision: value.invoice?.revision,
         receivable_account_id: value.receivableAccountId ?? (value.invoice ? null : undefined),
         lines: value.lines.filter((line) => savedIds.has(line.key)
-          || line.description.trim() || line.amount.trim() || line.receiptRef?.trim())
+          || line.description.trim() || line.amount.trim() || line.quantity?.trim() || line.unitPrice?.trim() || line.receiptRef?.trim())
           .map((line) => ({
             id: savedIds.has(line.key) ? line.key : undefined,
-            description: line.description, amount_minor: Number(decimalToUnits(line.amount.trim() || "0", digits)),
+            description: line.description, amount_minor: Number(invoiceLineUnits(line, digits)),
+            pricing: invoiceLinePricing(line, digits),
             account_id: line.accountId ?? (value.invoice ? null : undefined),
             receipt_ref: line.receiptRef?.trim() || null,
           })),
@@ -330,13 +355,40 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const postingTransactionId = selected?.postingTransactionId;
   const dirty = Boolean(draft && (!draft.invoice || JSON.stringify(draft) !== JSON.stringify(invoiceDraft(draft.invoice))));
   const closeEditor = () => {
+    setProjectId(returnProjectId); setReturnProjectId(null);
     setDraft(null); setSelected(null); setConfirm(null); setIssueDate(null); setReturningToDraft(false);
     setApplyingAdvance(false);
     setApplyingPayment(false); setUnapplyingPayment(null); setPaymentCredit(null); setError("");
   };
-  return <section className="account-register invoice-workspace" aria-label="Invoices">
-    <div className="section-heading"><h2>Invoices</h2><button className="secondary" type="button"
-      disabled={disabled} onClick={() => { setDraft(invoiceDraft()); setSelected(null); }}>New invoice</button></div>
+  return <section className="account-register invoice-workspace" aria-label="Projects and invoices">
+    <div className="section-heading"><h2>Projects and invoices</h2><div className="invoice-actions">
+      <button className="primary" type="button" disabled={disabled} onClick={() => {
+        setError(""); setCreatingProject(true);
+      }}>New project</button>
+      <button className="secondary" type="button" disabled={disabled} onClick={() => {
+        setDraft(invoiceDraft()); setSelected(null);
+      }}>New invoice</button>
+    </div></div>
+    {projects.length > 0 && <div className="invoice-actions invoice-project-links">
+      {projects.map((project) => <button key={project.id} className="secondary" type="button" disabled={disabled}
+        onClick={() => { setError(""); setProjectId(project.id); }}>{project.name}{project.closedAt ? " · Closed" : ""}</button>)}
+    </div>}
+    {creatingProject && <InvoiceDialog title="New project" busy={busy} onClose={() => setCreatingProject(false)}>
+      {error && <p className="error" role="alert">{error}</p>}
+      <ProjectSettings accounts={accounts} busy={busy} onCancel={() => setCreatingProject(false)}
+        onSave={(fields) => void run(async () => {
+          const result = await api<{ id: string }>("/invoice-projects", json(fields), token);
+          setCreatingProject(false); setProjectId(result.id);
+        })} />
+    </InvoiceDialog>}
+    {projectId && <InvoiceProjectLog key={projectId} id={projectId} token={token} accounts={accounts} onLedgerChanged={onPostingChanged}
+      onClose={() => { setProjectId(null); void run(async () => setPage(await fetchPage())); }}
+      onOpenInvoice={async (id, payment) => {
+        await openInvoice(id);
+        setReturnProjectId(projectId);
+        setProjectId(null);
+        if (payment) setApplyingPayment(true);
+      }} />}
     {connection && !connection.stripeAccountId && (connection.configured || connection.missingConnectSettings?.length === 0) &&
       <div className="invoice-actions">
         <button className="primary" type="button" disabled={disabled}
@@ -373,10 +425,18 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           objects: [receipt, ...current.objects.filter((entry) => entry.sourceRef !== receipt.sourceRef)] }));
         setLineReceipt(lineId, receipt.sourceRef);
       })}
+      paidMinor={selected?.amountPaidMinor} advanceMinor={selected?.appliedAdvance?.amountMinor}
+      showOutstanding={Boolean(selected?.postingTransactionId || selected?.stripeInvoiceId)}
+      savedOutstanding={selected?.stripeInvoiceId ? selected.amountRemainingMinor : undefined}
       paymentStatus={selected && statusLabel(selected.status) || undefined}
       busy={busy} dirty={dirty} error={error} onChange={(fields) => setDraft({ ...fields, invoice: draft.invoice })}
       onClose={closeEditor} onSave={(event) => saveInvoice(event, draft)}
       actions={selected && <>
+        <button type="button" className="secondary" disabled={disabled || dirty}
+          onClick={() => void run(async () => {
+            const id = selected.projectId ?? (await api<{ id: string }>("/invoice-projects", json({ invoice_id: selected.id }), token)).id;
+            closeEditor(); setProjectId(id);
+          })}>{selected.projectId ? "Project log" : "Start project log"}</button>
         <button type="button" className="secondary" disabled={disabled || dirty}
           onClick={() => void run(() => openInvoicePdf(selected, token, false))}>Preview PDF</button>
         <button type="button" className="secondary" disabled={disabled || dirty}
@@ -395,8 +455,8 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
             setIssueDate(selected.postingDate || localDate());
             setError("");
           }}>Post invoice</button>
-          <button className="secondary" type="button" disabled={busy || dirty}
-            onClick={() => { setApplyingAdvance(true); setError(""); }}>Apply advance</button>
+          {selected.projectInvoiceKind !== "advance" && <button className="secondary" type="button" disabled={busy || dirty}
+            onClick={() => { setApplyingAdvance(true); setError(""); }}>Apply advance</button>}
         </>}
         {selected.status === "open" && selected.amountRemainingMinor > 0 && postingTransactionId != null
           && !selected.stripeInvoiceId && !applyingPayment &&
@@ -464,9 +524,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         </div>}
         {selected?.stripeInvoiceId &&
           <p className="muted">Edits apply to Accounting and new Accounting PDF exports. Stripe retains its own invoice and payment details.</p>}
-        {selected && (selected.stripeInvoiceId || selected.postingTransactionId || Boolean(selected.payments?.length)) &&
-          <p className="invoice-outstanding"><strong>{money(selected.amountRemainingMinor, selected.currency)}</strong>
-            {selected.stripeInvoiceId ? " outstanding in Stripe" : " outstanding"}</p>}
         {selected && !selected.stripeInvoiceId && selected.amountPaidMinor > selected.amountMinor &&
           <p className="muted">{money(selected.amountPaidMinor - selected.amountMinor, selected.currency)} paid above the current invoice total.</p>}
       </>}
@@ -549,6 +606,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       for (const [key, value] of new FormData(event.currentTarget)) {
         if (typeof value === "string" && value.trim()) next.set(key, value.trim());
       }
+      if (next.has("status")) next.delete("needsAttention");
       const from = next.get("postedFrom");
       const through = next.get("postedThrough");
       if (from && through && from > through) {
@@ -561,6 +619,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       <label>Posted through<input name="postedThrough" type="date" disabled={disabled} /></label>
       <label>Invoice number<input name="invoiceNumber" type="number" min="1" step="1" disabled={disabled} /></label>
       <label>Customer<input name="customer" type="search" maxLength={500} disabled={disabled} /></label>
+      <label>Show<select name="needsAttention" defaultValue="true" disabled={disabled}>
+        <option value="true">Needs attention</option><option value="">All invoices</option>
+      </select></label>
       <label>Payment status<select name="status" disabled={disabled}>
         <option value="">All statuses</option>
         <option value="paid">Paid</option>
@@ -572,11 +633,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       <label>Find invoices<input name="text" type="search" maxLength={255} disabled={disabled} /></label>
       <button className="secondary" disabled={disabled}>Apply filters</button>
       <button className="secondary" type="reset" disabled={disabled}
-        onClick={() => void applyFilters(new URLSearchParams())}>Clear filters</button>
+        onClick={() => void applyFilters(defaultFilters())}>Clear filters</button>
     </form>
+    <label className="invoice-table-option"><input type="checkbox" checked={showReceivable}
+      onChange={(event) => setShowReceivable(event.target.checked)} /> Show A/R account</label>
     <div className="invoice-table-wrap">
       <table className="invoice-table" aria-label="Invoices">
-        <thead><tr>{sortColumns.map(([column, label]) => {
+        <thead><tr>{sortColumns.filter(([column]) => column !== "outstanding").map(([column, label]) => {
           const active = sort.sort === column;
           return <th key={column} scope="col" aria-sort={active
             ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
@@ -584,7 +647,11 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
               {label} <span aria-hidden="true">{active ? (sort.direction === "asc" ? "↑" : "↓") : "↕"}</span>
             </button>
           </th>;
-        })}<th scope="col">Split accounts</th><th scope="col" className="amount">Total</th></tr></thead>
+        })}{showReceivable && <th scope="col">A/R account</th>}<th scope="col">Split accounts</th><th scope="col" className="amount">Total</th>
+          <th scope="col" className="amount" aria-sort={sort.sort === "outstanding"
+            ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
+            <button type="button" disabled={disabled} onClick={() => void sortBy("outstanding")}>Outstanding</button>
+          </th></tr></thead>
         <tbody>
           {page.objects.map((invoice) => <tr key={invoice.id}>
             <td>{invoice.postingDate ?? "Unposted"}</td>
@@ -593,13 +660,15 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
               onClick={() => void run(() => openInvoice(invoice.id))}>#{invoice.invoiceNumber}</button></td>
             <td>{invoice.payerName || invoice.payerEmail || "—"}</td>
             <td>{statusLabel(invoice.status)}</td>
+            {showReceivable && <td>{fullAccountNames.get(invoice.receivableAccountId) ?? "—"}</td>}
             <td>{invoice.splitAccounts?.length ? <InvoiceAccountAmounts currency={invoice.currency}
               amounts={invoice.splitAccounts.map((split) => ({
                 ...split, accountName: fullAccountNames.get(split.accountId) ?? split.accountName,
               }))} /> : <span className="muted">—</span>}</td>
             <td className="amount">{money(invoice.amountMinor, invoice.currency)}</td>
+            <td className="amount">{invoice.outstandingMinor == null ? "—" : money(invoice.outstandingMinor, invoice.currency)}</td>
           </tr>)}
-          {!busy && page.objects.length === 0 && <tr><td colSpan={6}>No invoices found.</td></tr>}
+          {!busy && page.objects.length === 0 && <tr><td colSpan={showReceivable ? 8 : 7}>No invoices found.</td></tr>}
         </tbody>
       </table>
     </div>

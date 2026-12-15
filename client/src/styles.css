@@ -235,7 +235,7 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-header-payer .account-combobox { display: grid; gap: .35rem; }
 .invoice-header-payer .account-combobox-list button { flex-wrap: wrap; gap: .25rem .5rem; }
 .invoice-header-payer .account-combobox-list small { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.invoice-header-payment { grid-template-columns: minmax(8.5rem, 1fr) minmax(0, .8fr) minmax(0, 1.65fr) minmax(8.5rem, 1fr) minmax(0, .85fr); }
+.invoice-header-payment { grid-template-columns: minmax(8.5rem, 1fr) minmax(0, .8fr) minmax(0, 1.65fr) minmax(8.5rem, 1fr); }
 .invoice-header-account { grid-template-columns: minmax(0, 1fr) 6rem; }
 .invoice-header-row label, .invoice-header-row input, .invoice-header-row select { min-width: 0; }
 .invoice-header-row input, .invoice-header-row select { min-height: 2.25rem; padding: .38rem .5rem; }
@@ -243,7 +243,6 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-header-field strong { display: flex; align-items: center; min-height: 2.25rem; padding: .38rem .5rem; overflow-wrap: anywhere; border: 1px solid #dce2da; border-radius: 7px; background: #f5f8f3; color: #17231c; }
 .invoice-line-list { gap: 0; border: 2px solid #48584d; border-radius: 6px; }
 .invoice-line-card { display: grid; grid-template-columns: 2.2rem minmax(0, 1fr); gap: .3rem .35rem; background: #f5f8f3; padding: .35rem; }
-.invoice-line-card + .invoice-line-card { border-top: 2px solid #48584d; }
 .invoice-line-number { align-self: start; padding-top: .35rem; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
 .invoice-line-main { display: grid; grid-template-columns: minmax(0, 1fr) 4.5rem minmax(0, 29%) minmax(5rem, 12%) 2rem; align-items: start; gap: .35rem; min-width: 0; }
 .invoice-line-main .invoice-line-receipt-toggle { grid-column: 2; font-size: .8rem; }
@@ -314,7 +313,7 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-payment-actions { display: flex; justify-content: flex-end; padding: .25rem .55rem .45rem; }
 .invoice-payment-description { overflow-wrap: anywhere; }
 .invoice-payment-account { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.invoice-payment-amount, .invoice-outstanding { text-align: right; font-variant-numeric: tabular-nums; }
+.invoice-payment-amount { text-align: right; font-variant-numeric: tabular-nums; }
 @media (max-width: 620px) {
   .invoice-payment-row { grid-template-columns: minmax(0, 1fr) auto; }
   .invoice-payment-description, .invoice-payment-account { grid-column: 1 / -1; }
@@ -361,3 +360,29 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .register-bulk-edit .primary, .register-bulk-edit .secondary, .register-heading-actions > .secondary { width: auto; }
 .register-bulk-result { padding-top: .65rem; border-top: 1px solid #ccd6ca; }
 .register-bulk-edit p { margin: 0 0 .5rem; }
+
+.invoice-line-list > div + div { border-top: 2px solid #48584d; }
+.invoice-line-group { margin: 0; padding: .4rem .65rem; background: #e5ede1; }
+.invoice-line-tools { grid-column: 2; display: flex; flex-wrap: wrap; align-items: end; gap: .35rem; }
+.invoice-line-tools label { max-width: 8rem; }
+.invoice-table-option { display: inline-flex; align-items: center; gap: .4rem; }
+.invoice-project-links { padding-block: .35rem; }
+.invoice-line-main-priced .invoice-line-quantity, .invoice-line-main-priced .invoice-line-unit-price { text-align: right; }
+@media (min-width: 801px) {
+  .invoice-line-main-priced { grid-template-columns: minmax(0, 1fr) 4.5rem minmax(0, 24%) 5rem 6rem minmax(5rem, 12%) 2rem; }
+  .invoice-line-main-priced .invoice-line-quantity { grid-column: 4; }
+  .invoice-line-main-priced .invoice-line-unit-price { grid-column: 5; }
+  .invoice-line-main-priced .invoice-line-amount { grid-column: 6; }
+  .invoice-line-main-priced .invoice-line-remove { grid-column: 7; }
+}
+@media (max-width: 800px) {
+  .invoice-line-main-priced .invoice-line-quantity { grid-column: 1; grid-row: 3; width: min(100%, 6rem); }
+  .invoice-line-main-priced .invoice-line-unit-price { grid-column: 2 / 4; grid-row: 3; width: min(100%, 8rem); }
+}
+.invoice-balance-summary { justify-self: end; min-width: min(100%, 16rem); }
+
+.invoice-project { display: grid; gap: .9rem; }
+.invoice-project-balances { justify-self: start; min-width: min(100%, 22rem); }
+.invoice-project-items li { display: grid; gap: .3rem; padding-block: .5rem; border-bottom: 1px solid #dce4da; }
+.invoice-project-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.invoice-project .project-work-selection { display: flex; align-items: baseline; gap: .45rem; }

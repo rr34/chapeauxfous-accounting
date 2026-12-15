@@ -30,10 +30,14 @@ export function invoicePdfHtml(invoice, issuerName) {
   const due = invoice.dueOn ? new Intl.DateTimeFormat("en-GB", {
     day: "numeric", month: "short", year: "numeric", timeZone: "UTC",
   }).format(new Date(`${invoice.dueOn}T00:00:00Z`)) : "Not set";
+  const includesPricing = invoice.lines.some((line) => line.quantityMillionths != null);
+  const quantity = new Intl.NumberFormat("en-US", { maximumFractionDigits: 6 });
   const lineRows = invoice.lines.map((line) => `<tr>
     <td class="line-number">${escapedHtml(line.position)}</td>
     <td class="line-description">${escapedHtml(line.description)}${line.receiptName
       ? `<div class="line-receipt">${escapedHtml(line.receiptName)}</div>` : ""}</td>
+    ${includesPricing ? `<td>${line.quantityMillionths == null ? "" : quantity.format(line.quantityMillionths / 1000000)}</td>
+      <td>${line.unitPriceMinor == null ? "" : money(line.unitPriceMinor)}</td>` : ""}
     <td>${money(line.amountMinor)}</td>
   </tr>`).join("");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Invoice #${escapedHtml(invoice.invoiceNumber)}</title>
@@ -64,7 +68,7 @@ export function invoicePdfHtml(invoice, issuerName) {
     </header>
     <section class="recipient"><strong>Bill to</strong><p>${escapedHtml(invoice.payerName || "Not set")}</p><p class="muted">${escapedHtml(invoice.payerEmail)}</p></section>
     ${invoice.description ? `<div class="description">${escapedHtml(invoice.description)}</div>` : ""}
-    <table><thead><tr><th class="line-number">Line</th><th>Description</th><th>Amount</th></tr></thead><tbody>${lineRows}</tbody></table>
+    <table><thead><tr><th class="line-number">Line</th><th>Description</th>${includesPricing ? "<th>Quantity</th><th>Unit price</th>" : ""}<th>Amount</th></tr></thead><tbody>${lineRows}</tbody></table>
     <div class="total"><strong>Total</strong><strong>${money(invoice.amountMinor)}</strong></div>
     ${invoice.amountPaidMinor > 0 ? `<div class="total"><strong>Payments applied</strong><strong>${money(invoice.amountPaidMinor)}</strong></div>` : ""}
     ${invoice.amountPaidMinor > 0 || invoice.appliedAdvance

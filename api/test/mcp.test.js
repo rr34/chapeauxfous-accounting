@@ -731,7 +731,14 @@ test("the MCP exposes scoped tool and object contracts", async () => {
     .every((annotation) => typeof tool.annotations?.[annotation] === "boolean")), true);
   assert.equal(tools.tools.find((tool) => tool.name === "list_accounts").annotations.readOnlyHint, true);
   assert.equal(tools.tools.find((tool) => tool.name === "list_account_objects").annotations.readOnlyHint, true);
-  assert.equal(tools.tools.find((tool) => tool.name === "create_account").annotations.readOnlyHint, false);
+  const createAccountTool = tools.tools.find((tool) => tool.name === "create_account");
+  assert.equal(createAccountTool.annotations.readOnlyHint, false);
+  assert.equal(createAccountTool.inputSchema.properties.receivable.type, "boolean");
+  const createInvoiceTool = tools.tools.find((tool) => tool.name === "create_invoice");
+  const pricingSchema = createInvoiceTool.inputSchema.properties.lines.items.properties.pricing;
+  const priceObject = pricingSchema.anyOf.find((variant) => variant.type === "object");
+  assert.equal(priceObject.properties.quantity_millionths.type, "integer");
+  assert.equal(priceObject.properties.unit_price_minor.type, "integer");
   assert.equal(tools.tools.find((tool) => tool.name === "create_currency").annotations.readOnlyHint, false);
   assert.equal(tools.tools.find((tool) => tool.name === "import_account_tree").annotations.idempotentHint, false);
   assert.match(tools.tools.find((tool) => tool.name === "create_currency").description, /Never guess or choose a default scale/);
@@ -1073,7 +1080,7 @@ test("the MCP exposes scoped tool and object contracts", async () => {
   assert.deepEqual(accountObjects.structuredContent.objects[0], {
     objectType: "accounting.account", id: 10, sourceRef: "accounting://accounts/10",
     displayName: "Wallet", parentAccountId: null, accountType: "asset", currencyId: 1,
-    currencyCode: "USD", scale: 2, postable: true, suspense: false, archived: false,
+    currencyCode: "USD", scale: 2, postable: true, suspense: false, receivable: false, archived: false,
     actions: [{ id: "import_statement", label: "Import statement",
       tool: "start_single_account_statement_import" }],
   });

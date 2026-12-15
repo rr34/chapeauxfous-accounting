@@ -37,6 +37,7 @@ export type Account = {
   description: string | null;
   placeholder: boolean;
   suspense: boolean;
+  receivable?: boolean;
   parentAccountId: number | null;
   type: "asset" | "liability" | "equity" | "income" | "expense";
   currencyId: number;
