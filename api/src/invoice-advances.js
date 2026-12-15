@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { invoiceWorkTagSql, workListTag, workRoleTag } from "./invoice-work-tags.js";
+import { invoiceWorkTagSql, workRoleTag } from "./invoice-work-tags.js";
 import { invoiceLineId, readInvoiceLines } from "./invoice-ledger.js";
 import { ledgerUnitsToInvoiceMinor } from "./invoice-payments.js";
 
@@ -36,8 +36,8 @@ export async function findInvoiceAdvances(db, row, invoiceNumber) {
         ELSE LOWER(TRIM(i.payer_name)) = ? END)
       AND (? IS NULL OR i.invoice_number = ?)
       AND (COALESCE(${invoiceWorkTagSql(workRoleTag, "t")}, '') <> 'advance'
-        OR ${invoiceWorkTagSql(workListTag, "t")} = (
-          SELECT ${invoiceWorkTagSql(workListTag, "target")} FROM transactions target
+        OR t.project_id = (
+          SELECT target.project_id FROM transactions target
           WHERE target.transaction_id = ? AND target.owner_person_id = ?))
       AND EXISTS (SELECT 1 FROM line_items li JOIN accounts a USING (account_id)
         WHERE li.transaction_id = t.transaction_id AND a.AccountType = 'liability'

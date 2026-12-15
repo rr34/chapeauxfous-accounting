@@ -26,7 +26,7 @@ const records = [
   { line_item_id: 72, source_id: planned, description: "Materials", account_id: 14, scale: 2, amount_units: "-2100", work_status: "planned" },
 ];
 
-test("billing copies the selected work and links its original line without moving it", async () => {
+test("billing moves the original completed splits and balances both drafts", async () => {
   const events = [];
   const sourceLines = records.map((line) => ({ ...line }));
   const db = {
@@ -34,10 +34,17 @@ test("billing copies the selected work and links its original line without movin
     async commit() { events.push("commit"); },
     async rollback() { events.push("rollback"); },
     release() {},
-    async query(sql, params) {
-      assert.match(sql, /INSERT INTO tags/);
-      if (params[1] === "accounting.invoice.work_bill") assert.equal(params[2], billId);
-      return [{ insertId: 111 }];
+    async query(sql, [id, key]) {
+      if (sql.includes("INSERT INTO tags")) {
+        assert.notEqual(key, "accounting.invoice.work_bill");
+        return [{ insertId: 111 }];
+      }
+      if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: "draft" }]];
+      if (sql.includes("FROM xrates")) return [[]];
+      assert.match(sql, /FROM line_items/);
+      const units = id === 42 ? "2100" : "12500";
+      return [[units, `-${units}`].map((value) => ({ account_owner_person_id: 7, account_currency_id: 1,
+        amount_units: value, value_units: value }))];
     },
     async execute(sql, params) {
       if (sql.includes("SELECT * FROM accounting_invoices")) return [[params[1] === listId ? anchor
@@ -47,13 +54,14 @@ test("billing copies the selected work and links its original line without movin
       }
       if (sql.startsWith("SELECT li.line_item_id, li.reconciliation_state")) return [[]];
       if (sql.startsWith("SELECT li.line_item_id, li.source_id")) return [sourceLines];
-      assert.doesNotMatch(sql, /^(UPDATE|DELETE).*line_items /, "the original postings stay in the source invoice");
-      if (sql.startsWith("INSERT INTO lineitems_tags_join")) {
-        assert.deepEqual(params, [71, 111]);
-        sourceLines[0].bill_id = billId;
-        sourceLines[0].bill_status = "draft";
-        events.push("link source line");
+      if (sql.startsWith("DELETE FROM line_items")) assert.deepEqual(params, [52, 11]);
+      if (sql.startsWith("UPDATE line_items SET transaction_id")) {
+        assert.deepEqual(params, [52, 42, 71]);
+        sourceLines.shift();
+        events.push("move completed line");
       }
+      if (sql.startsWith("UPDATE line_items SET amount_units")) assert.deepEqual(params, ["2100", "2100", 42, 11]);
+      if (sql.startsWith("UPDATE accounting_invoices SET amount_minor")) assert.equal(params[0], "2100");
       return [{ affectedRows: 1 }];
     },
   };
@@ -71,8 +79,8 @@ test("billing copies the selected work and links its original line without movin
   });
   const request = { revision, posting_date: date, due_on: null, description: "Labor this month", line_ids: [completed] };
   assert.deepEqual(await service.bill(7, listId, request), { invoiceId: billId });
-  assert.deepEqual(events, ["begin", "create snapshot", "link source line", "commit"]);
-  assert.equal(sourceLines[1].bill_id, undefined);
+  assert.deepEqual(events, ["begin", "create snapshot", "move completed line", "commit"]);
+  assert.deepEqual(sourceLines, [records[1]]);
   await assert.rejects(service.bill(7, listId, request), /available to bill/);
   await assert.rejects(service.bill(7, listId, { ...request, line_ids: [planned] }), /available to bill/);
   assert.deepEqual(events.slice(-4), ["begin", "rollback", "begin", "rollback"]);
@@ -83,6 +91,42 @@ test("the unbilled draft cannot be posted as a single invoice", async () => {
     return [[{ transaction_id: 42, TransactionState: "draft", work_role: "work" }]];
   } };
   await assert.rejects(postInvoiceLedger(db, anchor, date), { code: "INVOICE_WORK_LIST_POSTING" });
+});
+
+test("discarding an unsent invoice restores its original work to an empty project draft", async () => {
+  const events = [];
+  const bill = { ...anchor, invoice_id: billId, ledger_transaction_id: 52 };
+  const db = {
+    async beginTransaction() {},
+    async commit() { events.push("commit"); },
+    async rollback() { events.push("rollback"); },
+    release() {},
+    async execute(sql, params) {
+      if (sql.includes("SELECT * FROM accounting_invoices")) return [[params[1] === listId ? anchor : bill]];
+      if (sql.startsWith("SELECT transaction_id, TransactionDate")) return [[params[1] === 42
+        ? { transaction_id: 42, TransactionState: "draft", work_list_id: listId, work_role: "work" }
+        : { transaction_id: 52, TransactionState: "draft", work_list_id: listId, work_role: "snapshot",
+          work_source_id: listId, moved_work: "1" }]];
+      if (sql.startsWith("SELECT li.line_item_id, li.source_id")) return [params[0] === 42 ? [] : [records[0]]];
+      if (sql.startsWith("UPDATE line_items SET transaction_id")) {
+        assert.deepEqual(params, [42, 52, 71]);
+        events.push("restore original line");
+      }
+      if (sql.startsWith("UPDATE line_items SET amount_units")) assert.deepEqual(params, ["12500", "12500", 42, 11]);
+      if (sql.startsWith("DELETE FROM line_items")) assert.deepEqual(params, [52]);
+      if (sql.startsWith("DELETE FROM transactions")) events.push("remove invoice transaction");
+      return [{ affectedRows: 1 }];
+    },
+    async query(sql) {
+      if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: "draft" }]];
+      if (sql.includes("FROM xrates")) return [[]];
+      return [["12500", "-12500"].map((value) => ({ account_owner_person_id: 7, account_currency_id: 1,
+        amount_units: value, value_units: value }))];
+    },
+  };
+  const service = createInvoiceBillingService({ getConnection: async () => db }, {});
+  assert.deepEqual(await service.discardBill(7, billId, { revision }), { invoiceId: listId });
+  assert.deepEqual(events, ["restore original line", "remove invoice transaction", "commit"]);
 });
 
 test("the estimate download retains editable notes on original line identities", async () => {

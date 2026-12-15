@@ -7,6 +7,45 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0039: project-transaction-membership
+CREATE TABLE IF NOT EXISTS accounting_projects (
+  project_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY COMMENT 'Stable project ID.',
+  owner_person_id INT NOT NULL COMMENT 'Ledger owner of this project.',
+  FOREIGN KEY (owner_person_id) REFERENCES people2_people (person_id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Owner-scoped group of work and billing transactions.';
+
+ALTER TABLE transactions
+  ADD COLUMN IF NOT EXISTS project_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL
+    COMMENT 'Project grouping for this transaction and its ledger lines.',
+  ADD CONSTRAINT transactions_project_fk FOREIGN KEY IF NOT EXISTS transactions_project_fk
+    (project_id) REFERENCES accounting_projects (project_id) ON DELETE SET NULL;
+
+ALTER TABLE line_items
+  ADD COLUMN IF NOT EXISTS work_status ENUM('noted','planned','checklist','complete') NULL
+    COMMENT 'Progress of a project work line. Null on ordinary ledger postings.';
+
+-- Existing group tags identify the exact invoice that anchored each project.
+INSERT INTO accounting_projects (project_id, owner_person_id)
+SELECT DISTINCT i.invoice_id, i.owner_person_id
+FROM tags tag JOIN accounting_invoices i ON i.invoice_id = tag.tag_value AND i.owner_person_id = tag.owner_person_id
+WHERE tag.tag_key = 'accounting.invoice.work_list'
+ON DUPLICATE KEY UPDATE project_id = VALUES(project_id);
+
+UPDATE transactions t
+JOIN transactions_tags_join link ON link.tagged_transaction_id = t.transaction_id
+JOIN tags tag ON tag.tag_id = link.tag_id AND tag.owner_person_id = t.owner_person_id
+JOIN accounting_projects p ON p.project_id = tag.tag_value AND p.owner_person_id = t.owner_person_id
+SET t.project_id = p.project_id
+WHERE tag.tag_key = 'accounting.invoice.work_list' AND t.project_id IS NULL;
+
+UPDATE line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
+JOIN lineitems_tags_join link ON link.tagged_line_item_id = li.line_item_id
+JOIN tags tag ON tag.tag_id = link.tag_id AND tag.owner_person_id = t.owner_person_id
+SET li.work_status = tag.tag_value
+WHERE li.work_status IS NULL AND tag.tag_key = 'accounting.invoice.work_status'
+  AND tag.tag_value IN ('noted', 'planned', 'checklist', 'complete');
+-- end migration 0039
+
 -- migration 0038: invoice-line-order-and-pricing
 ALTER TABLE line_items
   ADD COLUMN IF NOT EXISTS invoice_position INT UNSIGNED NULL COMMENT 'Explicit presentation order of the invoice billing line.',

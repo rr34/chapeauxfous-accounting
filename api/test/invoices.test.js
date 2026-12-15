@@ -91,10 +91,12 @@ test("invoice table filters before paginating and totals ledger splits by accoun
 
 test("project logs and invoices are filtered before pagination", async () => {
   const queries = [];
-  const service = createInvoiceService({ async execute(sql, params) {
-    queries.push(sql);
-    assert.deepEqual(params, [7, 26, 25]);
-    return [[]];
+  const service = createInvoiceService({ async getConnection() {
+    return { async beginTransaction() {}, async commit() {}, release() {}, async execute(sql, params) {
+      queries.push(sql);
+      assert.deepEqual(params, [7, 26, 25]);
+      return [[]];
+    } };
   } });
   for (const view of ["project-logs", "invoices"]) {
     await service.listTable(7, invoiceTableQuery.parse({ view, offset: "25" }));
@@ -105,6 +107,33 @@ test("project logs and invoices are filtered before pagination", async () => {
     assert.match(query, /tag.tag_key = 'accounting.invoice.work_role'/);
     assert.match(query, /i.invoice_status = 'draft' AND i.stripe_invoice_id IS NULL\)\).*ORDER BY.*LIMIT \? OFFSET \?/s);
   }
+});
+
+test("the mixed list returns the unbilled queue separately from invoice balances", async () => {
+  const common = { currency: "USD", receivable_account_id: "11", work_list_id: id };
+  const rows = [
+    { ...common, invoice_id: id, invoice_number: 27, invoice_status: "draft", amount_minor: "9400",
+      work_role: "work", is_project_log: 1 },
+    { ...common, invoice_id: revision, invoice_number: 28, invoice_status: "open", amount_minor: "6000",
+      outstanding_minor: "3500", work_role: "snapshot", is_project_log: 0 },
+  ];
+  const service = createInvoiceService({ async getConnection() {
+    return { async beginTransaction() {}, async commit() {}, release() {}, async execute(sql, params) {
+      if (sql.includes("GROUP BY t.project_id")) {
+        assert.deepEqual(params, [7, id]);
+        assert.match(sql, /t.TransactionState = 'draft' AND i.invoice_status = 'draft' AND bill.invoice_id IS NULL/);
+        assert.match(sql, /tag.tag_key = 'accounting.invoice.work_moved'/);
+        assert.match(sql, /tag.tag_key = 'accounting.invoice.work_bill'/);
+        assert.doesNotMatch(sql, /li.work_status/);
+        return [[{ project_id: id, currency: "USD", scale: 2, amount_units: "-7400" }]];
+      }
+      if (sql.includes("GROUP BY i.invoice_id")) return [[]];
+      assert.deepEqual(params, [7, 26, 0]);
+      return [rows];
+    } };
+  } });
+  const result = await service.listTable(7, invoiceTableQuery.parse({ view: "mixed" }));
+  assert.deepEqual(result.objects.map((row) => [row.unbilledMinor, row.outstandingMinor]), [[7400, null], [null, 3500]]);
 });
 
 test("ledger invoice links identify exact billing and allocation rows without claiming the bank line", async () => {

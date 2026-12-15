@@ -8,7 +8,7 @@ import type { Account } from "./types";
 
 export type PaymentMethods = "ach_only" | "card_only" | "card_and_ach";
 const workStatuses = ["noted", "planned", "checklist", "complete"] as const;
-const workStatusLabels = { noted: "Noted", planned: "Planned", checklist: "Checklist", complete: "Complete" };
+export const workStatusLabels = { noted: "Noted", planned: "Planned", checklist: "Checklist", complete: "Complete" };
 export type InvoiceWorkStatus = typeof workStatuses[number];
 export type InvoiceLineBill = { id: string; number: number; status: string };
 export type EditableInvoiceLine = {
@@ -93,7 +93,7 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
 
 export default function InvoiceEditor({ draft, creating, continuationNumber, projectLog, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
   accounts, receipts, hasMoreReceipts, onMoreReceipts, onReceiptChange, onUploadReceipt,
-  dirty, paidMinor, advanceMinor, showOutstanding, savedOutstanding, actions, details, confirmation,
+  dirty, paidMinor, advanceMinor, showOutstanding, savedOutstanding, reservedWork, actions, details, confirmation,
   selectedForBilling, onSelectForBilling, onOpenBill, onChangeSavedStatus, alreadyPosted, snapshot, onChange, onClose, onSave }: {
   draft: InvoiceDraftFields; creating: boolean; continuationNumber?: number; projectLog?: boolean; invoiceId?: string; token: string; editLock?: string;
   accounts: Account[];
@@ -103,6 +103,7 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
   invoiceNumber?: number;
   paymentStatus?: string; busy: boolean; error: string; dirty: boolean;
   paidMinor?: number; advanceMinor?: number; showOutstanding?: boolean; savedOutstanding?: number;
+  reservedWork?: { accountId: number; amountMinor: number }[];
   selectedForBilling?: ReadonlySet<string>; onSelectForBilling?: (id: string) => void;
   onOpenBill?: (id: string) => void; onChangeSavedStatus?: (id: string, status: InvoiceWorkStatus | null) => void;
   alreadyPosted?: boolean; snapshot?: boolean;
@@ -164,10 +165,16 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
       const totals = new Map<number | undefined, bigint>();
       let amount = 0n;
       for (const line of draft.lines) {
+        if (projectLog && line.billedOn && line.billedOn.status !== "draft" && line.billedOn.status !== "void") continue;
         if (!line.amount.trim() && !line.description.trim() && !line.quantity && !line.unitPrice) continue;
         const units = invoiceLineUnits(line, scale);
         const accountId = line.accountId ?? defaultAccountId;
         totals.set(accountId, (totals.get(accountId) ?? 0n) + units);
+        amount += units;
+      }
+      for (const line of reservedWork ?? []) {
+        const units = BigInt(line.amountMinor);
+        totals.set(line.accountId, (totals.get(line.accountId) ?? 0n) + units);
         amount += units;
       }
       const format = new Intl.NumberFormat(undefined, { style: "currency", currency: draft.currency });
@@ -379,7 +386,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
         <InvoiceAccountAmounts amounts={accountAmounts} currency={draft.currency} />
       </div>}
       <dl className="invoice-account-amounts invoice-balance-summary">
-        <div><dt>Total</dt><dd>{advanceMinor && totalMinor != null ? displayMoney(totalMinor + advanceMinor) : total}</dd></div>
+        <div><dt>{projectLog ? "Unbilled work" : "Total"}</dt>
+          <dd>{advanceMinor && totalMinor != null ? displayMoney(totalMinor + advanceMinor) : total}</dd></div>
         {Boolean(advanceMinor) && <div><dt>Advance applied</dt><dd>{displayMoney(advanceMinor!)}</dd></div>}
         {Boolean(paidMinor) && <div><dt>Payments applied</dt><dd>{displayMoney(paidMinor!)}</dd></div>}
         {showOutstanding && totalMinor != null && <div><dt>Outstanding</dt>

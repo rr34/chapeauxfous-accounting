@@ -728,6 +728,16 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     lineItemId: z.number().int().positive(), transactionId: z.number().int().positive(), date: z.iso.date(),
     description: z.string().nullable(), accountName: z.string(), fromSuspense: z.boolean(), availableMinor: z.number().int().positive(),
   });
+  const invoiceLineOutput = z.object({
+    id: invoiceId, sourceRef: z.string(), position: z.number().int(), description: z.string(),
+    amountMinor: z.number().int(), accountId: invoiceAccountId, receiptRef: z.string().nullable(),
+    workStatus: invoiceWorkStatus.optional().describe("Progress on the project log line. An unset status displays as Noted."),
+    billedOn: z.object({ id: invoiceId, number: z.number().int().positive(), status: invoiceStatus }).optional()
+      .describe("The separate invoice that captured this work line for billing."),
+    quantityMillionths: z.number().int().positive().optional().describe("Quantity in millionths of one unit."),
+    unitPriceMinor: z.number().int().optional().describe("Unit price in the invoice currency's minor units."),
+    availableAdvanceMinor: z.number().int().positive().optional().describe("Unused deferred revenue on this paid advance invoice line, in minor units."),
+  });
   const invoiceOutput = z.object({
     id: invoiceId, invoiceNumber: z.number().int().positive(), sourceRef: z.string(), displayName: z.string(),
     status: invoiceStatus, invoiceStatus, stripeStatus: z.string().nullable(),
@@ -740,7 +750,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     sentAt: z.string().nullable(), adoptedAt: z.string().nullable(), refreshFailed: z.boolean(),
     postingTransactionId: z.number().int().positive().nullable().optional(),
     postingDate: z.iso.date().nullable().optional().describe("The ledger transaction date, planned for drafts and effective for posted invoices. Null when no ledger transaction exists."),
-    workListId: invoiceId.optional().describe("The existing invoice ID that groups this running invoice and its dated bills."),
+    workListId: invoiceId.optional().describe("Stable project ID shared by the project log and related billing transactions."),
     workListRole: z.enum(["work", "bill", "advance", "snapshot"]).optional().describe("The invoice's role when related invoices exist."),
     billingSourceId: invoiceId.optional().describe("Original invoice owning the lines captured in this bill."),
     linkedInvoices: z.array(z.object({
@@ -755,16 +765,8 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       sourceInvoiceId: invoiceId, sourceInvoiceNumber: z.number().int().positive(), sourceInvoiceLineId: invoiceId,
       amountMinor: z.number().int().positive(), availableMinor: z.number().int().nonnegative(),
     }).optional().describe("The original deferred revenue invoice and line, the amount applied on this invoice, and remaining credit on that source line."),
-    lines: z.array(z.object({
-      id: invoiceId, sourceRef: z.string(), position: z.number().int(), description: z.string(),
-      amountMinor: z.number().int(), accountId: invoiceAccountId, receiptRef: z.string().nullable(),
-      workStatus: invoiceWorkStatus.optional().describe("Progress on the project log line. An unset status displays as Noted."),
-      billedOn: z.object({ id: invoiceId, number: z.number().int().positive(), status: invoiceStatus }).optional()
-        .describe("The separate invoice that captured this work line for billing."),
-      quantityMillionths: z.number().int().positive().optional().describe("Quantity in millionths of one unit."),
-      unitPriceMinor: z.number().int().optional().describe("Unit price in the invoice currency's minor units."),
-      availableAdvanceMinor: z.number().int().positive().optional().describe("Unused deferred revenue on this paid advance invoice line, in minor units."),
-    })).optional(),
+    lines: z.array(invoiceLineOutput).optional(),
+    invoicedWork: z.array(invoiceLineOutput).optional().describe("Original project work lines held by related invoice transactions, including pending billing drafts."),
   });
   const resultOutput = { contractVersion: z.literal(MCP_CONTRACT_VERSION), status: z.string() };
   const invoiceResult = { ...resultOutput, invoice: invoiceOutput };

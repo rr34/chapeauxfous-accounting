@@ -4,7 +4,7 @@ import { api, downloadInvoiceEstimate, fetchInvoicePdf, uploadInvoiceReceipt } f
 import { decimalToUnits, unitsToDecimal } from "./money";
 import type { Account } from "./types";
 import InvoiceAdvanceForm, { type AppliedInvoiceAdvance } from "./InvoiceAdvanceForm";
-import InvoiceEditor, { blankInvoiceLine, InvoiceAccountAmounts, invoiceLinePricing, invoiceLineUnits, invoiceCurrencyScale as scale,
+import InvoiceEditor, { blankInvoiceLine, InvoiceAccountAmounts, invoiceLinePricing, invoiceLineUnits, invoiceCurrencyScale as scale, workStatusLabels,
   type InvoiceDraftFields, type InvoiceLineBill, type InvoiceReceiptOption, type InvoiceWorkStatus, type PaymentMethods } from "./InvoiceEditor";
 import InvoicePaymentForm, { type InvoicePayment, type InvoicePaymentCredit, type InvoicePaymentReturn,
   type InvoicePaymentTarget } from "./InvoicePaymentForm";
@@ -21,7 +21,7 @@ type Invoice = {
   amountMinor: number; amountPaidMinor: number; amountRemainingMinor: number;
   paymentMethods: PaymentMethods; stripeInvoiceId: string | null; refreshFailed: boolean;
   hostedInvoiceUrl: string | null; stripePdfUrl: string | null; adoptedAt: string | null;
-  sentAt: string | null; lines?: InvoiceLine[];
+  sentAt: string | null; lines?: InvoiceLine[]; invoicedWork?: InvoiceLine[];
   sendPending: boolean; sendReviewRequired: boolean;
   receivableAccountId: number;
   postingDate?: string | null;
@@ -38,12 +38,10 @@ type Invoice = {
 };
 type Draft = InvoiceDraftFields & { invoice: Invoice | null };
 type InvoiceRow = Pick<Invoice, "id" | "invoiceNumber" | "payerName" | "payerEmail" | "status" | "amountMinor" | "currency" | "workListId" | "workListRole">
-  & { description?: string | null; hasStripeInvoice?: boolean; outstandingMinor: number | null; receivableAccountId: number; postingDate: string | null;
+  & { description?: string | null; unbilledMinor?: number | null; hasStripeInvoice?: boolean; outstandingMinor: number | null; receivableAccountId: number; postingDate: string | null;
     splitAccounts: { accountId: number; accountName: string; amountMinor: number }[] };
 type Page = { objects: InvoiceRow[]; nextOffset: number | null };
-type WorkspaceView = "project-logs" | "invoices";
-const defaultFilters = (view: WorkspaceView = "project-logs") =>
-  new URLSearchParams(view === "invoices" ? { view, needsAttention: "true" } : { view });
+const defaultFilters = () => new URLSearchParams({ view: "mixed" });
 const defaultSort = { sort: "invoiceNumber", direction: "desc" } as const;
 const sortColumns = [
   ["postingDate", "Posting date"], ["invoiceNumber", "Number"], ["customer", "Customer"], ["status", "Payment status"], ["outstanding", "Outstanding"],
@@ -76,7 +74,7 @@ function invoiceDraft(invoice: Invoice | null = null): Draft {
     currency: invoice?.currency ?? "USD", due: invoice?.dueOn ?? "", methods: invoice?.paymentMethods ?? "ach_only",
     postingDate: invoice?.postingDate ?? localDate(),
     receivableAccountId: invoice?.receivableAccountId,
-    lines: invoice?.lines?.length ? invoice.lines.map((line) => ({
+    lines: invoice?.lines ? invoice.lines.map((line) => ({
       key: line.id, description: line.description, amount: unitsToDecimal(String(line.amountMinor), scale(invoice.currency)),
       receiptRef: line.receiptRef, accountId: line.accountId, workStatus: line.workStatus, billedOn: line.billedOn,
       quantity: line.quantityMillionths == null ? undefined : unitsToDecimal(String(line.quantityMillionths), 6).replace(/\.?0+$/, ""),
@@ -168,8 +166,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   const [page, setPage] = useState<Page>({ objects: [], nextOffset: null });
   const [filters, setFilters] = useState<URLSearchParams>(defaultFilters);
   const [sort, setSort] = useState<InvoiceSort>(defaultSort);
-  const view = filters.get("view") === "invoices" ? "invoices" : "project-logs";
-  const viewingLogs = view === "project-logs";
   const [continuation, setContinuation] = useState<Invoice | null>(null);
   const [selectedForBilling, setSelectedForBilling] = useState<Set<string>>(new Set());
   const [billing, setBilling] = useState<{ date: string; due: string; description: string } | null>(null);
@@ -203,16 +199,6 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
   function applyFilters(next: URLSearchParams) {
     return run(async () => {
       setPage(await fetchPage(next));
-      setFilters(next);
-    });
-  }
-
-  function changeView(nextView: WorkspaceView) {
-    if (nextView === view) return;
-    return run(async () => {
-      const next = defaultFilters(nextView);
-      setPage(await fetchPage(next, defaultSort));
-      setSort(defaultSort);
       setFilters(next);
     });
   }
@@ -393,18 +379,12 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
     setApplyingAdvance(false); setApplyingPayment(false); setUnapplyingPayment(null); setPaymentCredit(null); setError("");
     if (source) void run(() => openInvoice(source));
   };
-  return <section className="account-register invoice-workspace" aria-label={viewingLogs ? "Project logs" : "Invoices"}>
-    <div className="section-heading"><h2>{viewingLogs ? "Project logs" : "Invoices"}</h2>
-      {viewingLogs && <button className="primary" type="button" disabled={disabled} onClick={() => {
+  return <section className="account-register invoice-workspace" aria-label="Project logs and invoices">
+    <div className="section-heading"><h2>Project logs and invoices</h2>
+      <button className="primary" type="button" disabled={disabled} onClick={() => {
         setError(""); setContinuation(null); setDraft(invoiceDraft()); setSelected(null);
-      }}>New project log</button>}
+      }}>New project log</button>
     </div>
-    <nav className="invoice-actions" aria-label="Billing views">
-      <button type="button" className={viewingLogs ? "primary" : "secondary"} aria-pressed={viewingLogs}
-        disabled={disabled} onClick={() => void changeView("project-logs")}>Project logs</button>
-      <button type="button" className={viewingLogs ? "secondary" : "primary"} aria-pressed={!viewingLogs}
-        disabled={disabled} onClick={() => void changeView("invoices")}>Invoices</button>
-    </nav>
     {connection && !connection.stripeAccountId && (connection.configured || connection.missingConnectSettings?.length === 0) &&
       <div className="invoice-actions">
         <button className="primary" type="button" disabled={disabled}
@@ -428,6 +408,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       invoiceId={draft.invoice?.id} token={token}
       invoiceNumber={draft.invoice?.invoiceNumber}
       projectLog={editingProjectLog}
+      reservedWork={editingProjectLog ? selected?.invoicedWork?.filter((line) => line.billedOn?.status === "draft") : undefined}
       accounts={accounts} editLock={invoiceEditLock(draft.invoice)}
       receipts={receipts.objects} hasMoreReceipts={receipts.nextCursor != null}
       onMoreReceipts={() => void run(async () => {
@@ -530,6 +511,17 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         {selected.stripePdfUrl && <a href={selected.stripePdfUrl} target="_blank" rel="noreferrer">Stripe PDF</a>}
       </>}
       details={<>
+        {editingProjectLog && selected?.invoicedWork?.length ? <section aria-label="Work on invoices">
+          <h3>Work on invoices</h3>
+          <ul className="invoice-list">{selected.invoicedWork.map((line) => <li key={line.id} className="invoice-actions">
+            <span>{line.description} · {money(line.amountMinor, selected.currency)}
+              {line.workStatus && ` · ${workStatusLabels[line.workStatus]}`}</span>
+            {line.billedOn && <button type="button" className="link-button" disabled={disabled || dirty}
+              onClick={() => void run(() => openInvoice(line.billedOn!.id))}>
+              {line.billedOn.status === "draft" ? "Draft invoice" : line.billedOn.status === "void" ? "Voided invoice" : "Invoice"} #{line.billedOn.number}
+            </button>}
+          </li>)}</ul>
+        </section> : null}
         {selected?.linkedInvoices?.length ? <details>
           <summary>Linked documents</summary>
           <ul className="invoice-list">{selected.linkedInvoices.map((invoice) => <li key={invoice.id}>
@@ -651,6 +643,7 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
                 account_id: Number(receivedAdvance.liability), receiving_account_id: Number(receivedAdvance.receiving),
               }), token);
               await Promise.all([openInvoice(selected.id), onPostingChanged()]);
+              setPage(await fetchPage());
               setNotice("Advance received.");
             })}>Record payment received</button>
           <button type="button" className="secondary" disabled={busy} onClick={() => setReceivedAdvance(null)}>Cancel</button>
@@ -728,9 +721,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           <button className="secondary" type="button" disabled={busy} onClick={() => setIssueDate(null)}>Cancel</button>
         </div>
       </div>} />}
-    <form key={view} className="invoice-inline-form" onSubmit={(event) => {
+    <form className="invoice-inline-form" onSubmit={(event) => {
       event.preventDefault();
-      const next = new URLSearchParams({ view });
+      const next = defaultFilters();
       for (const [key, value] of new FormData(event.currentTarget)) {
         if (typeof value === "string" && value.trim()) next.set(key, value.trim());
       }
@@ -743,14 +736,12 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
       }
       void applyFilters(next);
     }}>
-      {!viewingLogs && <>
-        <label>Posted from<input name="postedFrom" type="date" disabled={disabled} /></label>
-        <label>Posted through<input name="postedThrough" type="date" disabled={disabled} /></label>
-      </>}
+      <label>Posted from<input name="postedFrom" type="date" disabled={disabled} /></label>
+      <label>Posted through<input name="postedThrough" type="date" disabled={disabled} /></label>
       <label>Number<input name="invoiceNumber" type="number" min="1" step="1" disabled={disabled} /></label>
       <label>Customer<input name="customer" type="search" maxLength={500} disabled={disabled} /></label>
-      {!viewingLogs && <><label>Show<select name="needsAttention" defaultValue="true" disabled={disabled}>
-        <option value="true">Needs attention</option><option value="">All invoices</option>
+      <label>Show<select name="needsAttention" disabled={disabled}>
+        <option value="">All project logs and invoices</option><option value="true">Needs attention</option>
       </select></label>
       <label>Payment status<select name="status" disabled={disabled}>
         <option value="">All statuses</option>
@@ -759,17 +750,17 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         <option value="draft">Draft</option>
         <option value="void">Void</option>
         <option value="uncollectible">Uncollectible</option>
-      </select></label></>}
-      <label>{viewingLogs ? "Find project logs" : "Find invoices"}<input name="text" type="search" maxLength={255} disabled={disabled} /></label>
+      </select></label>
+      <label>Find project logs and invoices<input name="text" type="search" maxLength={255} disabled={disabled} /></label>
       <button className="secondary" disabled={disabled}>Apply filters</button>
       <button className="secondary" type="reset" disabled={disabled}
-        onClick={() => void applyFilters(defaultFilters(view))}>Clear filters</button>
+        onClick={() => void applyFilters(defaultFilters())}>Clear filters</button>
     </form>
-    {!viewingLogs && <label className="invoice-table-option"><input type="checkbox" checked={showReceivable}
-      onChange={(event) => setShowReceivable(event.target.checked)} /> Show A/R account</label>}
+    <label className="invoice-table-option"><input type="checkbox" checked={showReceivable}
+      onChange={(event) => setShowReceivable(event.target.checked)} /> Show A/R account</label>
     <div className="invoice-table-wrap">
-      <table className="invoice-table" aria-label={viewingLogs ? "Project logs" : "Invoices"}>
-        <thead><tr>{sortColumns.filter(([column]) => viewingLogs ? column === "invoiceNumber" || column === "customer" : column !== "outstanding").map(([column, label]) => {
+      <table className="invoice-table" aria-label="Project logs and invoices">
+        <thead><tr>{sortColumns.filter(([column]) => column !== "outstanding").map(([column, label]) => {
           const active = sort.sort === column;
           return <th key={column} scope="col" aria-sort={active
             ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
@@ -777,29 +768,37 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
               {label} <span aria-hidden="true">{active ? (sort.direction === "asc" ? "↑" : "↓") : "↕"}</span>
             </button>
           </th>;
-        })}{!viewingLogs && <>{showReceivable && <th scope="col">A/R account</th>}<th scope="col">Split accounts</th><th scope="col" className="amount">Total</th>
+        })}{showReceivable && <th scope="col">A/R account</th>}<th scope="col">Split accounts</th>
+          <th scope="col" className="amount">Unbilled work</th>
+          <th scope="col" className="amount">Invoiced</th>
           <th scope="col" className="amount" aria-sort={sort.sort === "outstanding"
             ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
             <button type="button" disabled={disabled} onClick={() => void sortBy("outstanding")}>Outstanding</button>
-          </th></>}</tr></thead>
+          </th></tr></thead>
         <tbody>
-          {page.objects.map((invoice) => <tr key={invoice.id}>
-            {!viewingLogs && <td>{invoice.postingDate ?? "Unposted"}</td>}
-            <td><button className="link-button" type="button" disabled={disabled}
-              onClick={() => void run(() => openInvoice(invoice.id))}>
-              {viewingLogs ? "Project log" : "Invoice"} #{invoice.invoiceNumber}
-            </button>{viewingLogs && invoice.description && <div>{invoice.description}</div>}</td>
-            <td>{invoice.payerName || invoice.payerEmail || "—"}</td>
-            {!viewingLogs && <><td>{statusLabel(invoice.status)}</td>
-            {showReceivable && <td>{fullAccountNames.get(invoice.receivableAccountId) ?? "—"}</td>}
-            <td>{invoice.splitAccounts?.length ? <InvoiceAccountAmounts currency={invoice.currency}
-              amounts={invoice.splitAccounts.map((split) => ({
-                ...split, accountName: fullAccountNames.get(split.accountId) ?? split.accountName,
-              }))} /> : <span className="muted">—</span>}</td>
-            <td className="amount">{money(invoice.amountMinor, invoice.currency)}</td>
-            <td className="amount">{invoice.outstandingMinor == null ? "—" : money(invoice.outstandingMinor, invoice.currency)}</td></>}
-          </tr>)}
-          {!busy && page.objects.length === 0 && <tr><td colSpan={viewingLogs ? 2 : showReceivable ? 8 : 7}>{viewingLogs ? "No project logs found." : "No invoices found."}</td></tr>}
+          {page.objects.map((invoice) => {
+            const project = isProjectLog(invoice, Boolean(invoice.hasStripeInvoice));
+            const issued = !project && invoice.status !== "draft" && invoice.status !== "void"
+              && (invoice.postingDate || invoice.hasStripeInvoice);
+            return <tr key={invoice.id}>
+              <td>{project ? "—" : invoice.postingDate ?? "Unposted"}</td>
+              <td><button className="link-button" type="button" disabled={disabled}
+                onClick={() => void run(() => openInvoice(invoice.id))}>
+                {project ? "Project log" : "Invoice"} #{invoice.invoiceNumber}
+              </button>{project && invoice.description && <div>{invoice.description}</div>}</td>
+              <td>{invoice.payerName || invoice.payerEmail || "—"}</td>
+              <td>{project ? "—" : statusLabel(invoice.status)}</td>
+              {showReceivable && <td>{project ? "—" : fullAccountNames.get(invoice.receivableAccountId) ?? "—"}</td>}
+              <td>{issued && invoice.splitAccounts?.length ? <InvoiceAccountAmounts currency={invoice.currency}
+                amounts={invoice.splitAccounts.map((split) => ({
+                  ...split, accountName: fullAccountNames.get(split.accountId) ?? split.accountName,
+                }))} /> : <span className="muted">—</span>}</td>
+              <td className="amount">{project && invoice.unbilledMinor != null ? money(invoice.unbilledMinor, invoice.currency) : "—"}</td>
+              <td className="amount">{issued ? money(invoice.amountMinor, invoice.currency) : "—"}</td>
+              <td className="amount">{issued && invoice.outstandingMinor != null ? money(invoice.outstandingMinor, invoice.currency) : "—"}</td>
+            </tr>;
+          })}
+          {!busy && page.objects.length === 0 && <tr><td colSpan={showReceivable ? 9 : 8}>No project logs or invoices found.</td></tr>}
         </tbody>
       </table>
     </div>
