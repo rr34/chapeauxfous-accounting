@@ -9,7 +9,7 @@ import { assertAdvanceInvoiceEditable, availableInvoiceAdvance, findInvoiceAdvan
 import { assertInvoiceLinesUnreconciled, invoiceTransaction, postInvoiceLedger, readInvoiceLines, saveInvoiceLedger,
   saveInvoiceLedgerDraft, setInvoiceAdvancePosting, updateInvoiceLedgerDate } from "./invoice-ledger.js";
 import { validateInvoiceReceiptRefs } from "./invoice-receipts.js";
-import { findInvoicePaymentCredits, invoiceMinorToLedgerUnits, invoicePaymentInput, linkInvoiceDeposit, linkInvoicePayment, previewInvoiceDeposit,
+import { findInvoicePaymentCredits, invoiceMinorToLedgerUnits, invoicePaymentInput, issueInvoiceDepositInput, linkInvoiceDeposit, linkInvoicePayment, previewInvoiceDeposit,
   ledgerUnitsToInvoiceMinor, paymentReceivable, readInvoicePayments, recordInvoicePayment } from "./invoice-payments.js";
 
 import { invoiceLineTagSql, invoiceWorkStatuses, invoiceWorkTagSql, workBillTag, workMovedTag, workRoleTag } from "./invoice-work-tags.js";
@@ -21,6 +21,9 @@ const policies = {
 };
 export const invoiceId = z.uuid();
 export const invoiceIssue = z.object({ revision: z.uuid(), issue_date: z.iso.date(), advance: invoiceAdvanceInput.optional() });
+const invoiceIssueWithDeposit = invoiceIssue.extend({ deposit: issueInvoiceDepositInput.optional() }).refine(
+  ({ advance, deposit }) => !(advance && deposit), { message: "Choose an advance or an existing deposit when posting." },
+);
 export const invoiceStatus = z.enum(["draft", "open", "paid", "void", "uncollectible"]);
 export const invoiceTableQuery = z.object({
   sort: z.enum(["postingDate", "invoiceNumber", "customer", "status", "outstanding"]).default("invoiceNumber"),
@@ -482,7 +485,8 @@ export function createInvoiceService(pool, {
   }
 
   async function issue(owner, id, input) {
-    const data = invoiceIssue.parse(input);
+    const data = invoiceIssueWithDeposit.parse(input);
+    const payment = data.deposit ? invoicePaymentInput.parse({ ...data.deposit, method: "deposit", revision: data.revision }) : null;
     return withPoolTransaction(pool, async (db) => {
       const row = await getRow(db, owner, id, true);
       if (["open", "paid"].includes(row.invoice_status) && !row.stripe_invoice_id) {
@@ -492,8 +496,14 @@ export function createInvoiceService(pool, {
           && applied.sourceInvoiceId === data.advance.source_invoice_id
           && applied.sourceInvoiceLineId === data.advance.source_invoice_line_id
           && applied.amountMinor === data.advance.amount_minor);
-        if (posting?.TransactionDate === data.issue_date && sameAdvance
-          && (row.invoice_status === "open" || applied)) return invoiceObject(db, row);
+        if (posting?.TransactionDate === data.issue_date && sameAdvance) {
+          if (payment) {
+            const replay = await paymentReplay(db, row, payment, paymentRequestHash(payment));
+            if (replay) return replay.invoice;
+          } else if (row.invoice_status === "open" || applied) {
+            return invoiceObject(db, row);
+          }
+        }
       }
       if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before issuing.", "INVOICE_REVISION_CONFLICT");
       if (row.invoice_status !== "draft" || row.stripe_invoice_id || row.send_started_at || row.send_review_required) {
@@ -545,7 +555,8 @@ export function createInvoiceService(pool, {
       }
       await postInvoiceLedger(db, row, data.issue_date);
       await db.execute(`UPDATE accounting_invoices SET invoice_status = 'open', amount_remaining_minor = amount_minor, revision = ?
-        WHERE owner_person_id = ? AND invoice_id = ?`, [randomUUID(), owner, id]);
+        WHERE owner_person_id = ? AND invoice_id = ?`, [payment ? row.revision : randomUUID(), owner, id]);
+      if (payment) return (await applyPaymentInTransaction(db, owner, id, payment)).invoice;
       return invoiceObject(db, await getRow(db, owner, id));
     });
   }
@@ -616,16 +627,23 @@ export function createInvoiceService(pool, {
 
   async function paymentDeposit(owner, id, lineItemId) {
     const row = await getRow(pool, owner, id);
-    await requirePayableInvoice(pool, row);
+    if (row.invoice_status === "draft" && !row.stripe_invoice_id && !row.send_started_at && !row.send_review_required
+      && row.payer_name && Number(row.amount_minor) > 0) {
+      const transaction = await invoiceTransaction(pool, row);
+      if (transaction?.TransactionState !== "draft" || transaction.work_role === "work" || Number(transaction.has_reconciled_lines)) {
+        throw fail("Choose a saved invoice draft to apply an existing deposit before posting.", "INVOICE_NOT_PAYABLE");
+      }
+    } else {
+      await requirePayableInvoice(pool, row);
+    }
     return previewInvoiceDeposit(pool, row, await paymentReceivable(pool, row), lineItemId);
   }
 
-  async function applyPaymentInTransaction(db, owner, id, input) {
-    const data = invoicePaymentInput.parse(input);
-    const requestHash = createHash("sha256").update(JSON.stringify(data)).digest();
-    const row = await getRow(db, owner, id, true);
+  const paymentRequestHash = (data) => createHash("sha256").update(JSON.stringify(data)).digest();
+
+  async function paymentReplay(db, row, data, requestHash) {
     const [[existing]] = await db.execute(`SELECT request_sha256 FROM accounting_invoice_payments
-      WHERE invoice_id = ? AND payment_id = ?`, [id, data.request_id]);
+      WHERE invoice_id = ? AND payment_id = ?`, [row.invoice_id, data.request_id]);
     if (existing) {
       if (!requestHash.equals(existing.request_sha256)) {
         throw fail("This payment request was already used with different details.", "INVOICE_PAYMENT_REQUEST_CONFLICT");
@@ -633,6 +651,15 @@ export function createInvoiceService(pool, {
       const invoice = await invoiceObject(db, row);
       return { invoice, payment: invoice.payments.find(({ id: paymentId }) => paymentId === data.request_id), idempotentReplay: true };
     }
+    return null;
+  }
+
+  async function applyPaymentInTransaction(db, owner, id, input) {
+    const data = invoicePaymentInput.parse(input);
+    const requestHash = paymentRequestHash(data);
+    const row = await getRow(db, owner, id, true);
+    const replay = await paymentReplay(db, row, data, requestHash);
+    if (replay) return replay;
     if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before applying a payment.", "INVOICE_REVISION_CONFLICT");
     await requirePayableInvoice(db, row);
     const amount = BigInt(data.amount_minor);

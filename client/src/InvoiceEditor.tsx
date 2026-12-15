@@ -94,7 +94,7 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
 export default function InvoiceEditor({ draft, creating, continuationNumber, projectLog, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
   accounts, receipts, hasMoreReceipts, onMoreReceipts, onReceiptChange, onUploadReceipt,
   dirty, paidMinor, advanceMinor, showOutstanding, savedOutstanding, reservedWork, actions, details, confirmation,
-  selectedForBilling, onSelectForBilling, onOpenBill, onChangeSavedStatus, alreadyPosted, snapshot, onChange, onClose, onSave }: {
+  selectedForBilling, billableLineIds, onSelectAllForBilling, onSelectForBilling, onOpenBill, onChangeSavedStatus, alreadyPosted, snapshot, onChange, onClose, onSave }: {
   draft: InvoiceDraftFields; creating: boolean; continuationNumber?: number; projectLog?: boolean; invoiceId?: string; token: string; editLock?: string;
   accounts: Account[];
   receipts: InvoiceReceiptOption[]; hasMoreReceipts: boolean; onMoreReceipts: () => void;
@@ -105,6 +105,7 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
   paidMinor?: number; advanceMinor?: number; showOutstanding?: boolean; savedOutstanding?: number;
   reservedWork?: { accountId: number; amountMinor: number }[];
   selectedForBilling?: ReadonlySet<string>; onSelectForBilling?: (id: string) => void;
+  billableLineIds?: ReadonlySet<string>; onSelectAllForBilling?: (checked: boolean) => void;
   onOpenBill?: (id: string) => void; onChangeSavedStatus?: (id: string, status: InvoiceWorkStatus | null) => void;
   alreadyPosted?: boolean; snapshot?: boolean;
   actions?: ReactNode; details?: ReactNode; confirmation?: ReactNode;
@@ -156,6 +157,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
   if (editable) lineAccountChoices.unshift({ value: "", label: defaultLineAccountLabel, currencyCode: draft.currency });
   const editingLocked = busy || Boolean(confirmation);
   const lineLimit = creating ? 100 : 501;
+  const billableIds = [...(billableLineIds ?? [])];
+  const allBillableSelected = billableIds.every((id) => selectedForBilling?.has(id));
   const started = draft.lines.some((line) => line.description.trim() || line.amount.trim() || line.quantity?.trim() || line.unitPrice?.trim() || line.receiptRef);
   const { total, totalMinor, accountAmounts } = (() => {
     try {
@@ -242,10 +245,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
         </div>
         {!projectLog && <label>Invoice description <small>Optional</small><textarea value={draft.description} maxLength={1000} readOnly={!editable}
           onChange={(event) => onChange({ ...draft, description: event.target.value })} placeholder="What this invoice covers" /></label>}
-        <div className="invoice-line-heading"><h3>{projectLog ? "Work lines" : "Invoice lines"}</h3>
-          {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
-        </div>
         <div className="invoice-actions invoice-line-display-options">
+          <h3>{projectLog ? "Work lines" : "Invoice lines"}</h3>
           {!snapshot && <>
             <label htmlFor={lineOrderId}>Line grouping</label>
             <select id={lineOrderId} value={order} onChange={(event) => setOrder(event.target.value as typeof order)}>
@@ -255,6 +256,14 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
           </>}
           <label><input type="checkbox" checked={showPricing}
             onChange={(event) => setShowPricing(event.target.checked)} /> Quantity and unit price</label>
+          {onSelectAllForBilling && billableIds.length > 0 && <label>
+            <input type="checkbox" disabled={dirty} checked={allBillableSelected}
+              ref={(input) => {
+                if (input) input.indeterminate = !allBillableSelected && billableIds.some((id) => selectedForBilling?.has(id));
+              }}
+              onChange={(event) => onSelectAllForBilling(event.target.checked)} /> Select all for billing
+          </label>}
+          {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
         </div>
         {editable && showPricing && <div className="invoice-actions">
           <label>Change unit price for<select value={bulkAccount} onChange={(event) => setBulkAccount(event.target.value)}>
@@ -331,7 +340,7 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
               {line.billedOn.status === "draft" ? "Draft invoice" : line.billedOn.status === "void" ? "Voided invoice" : "Invoice"} #{line.billedOn.number}
             </button>}
             {alreadyPosted && !line.billedOn && <span>Billed on this invoice</span>}
-            {onSelectForBilling && line.workStatus === "complete" && (!line.billedOn || line.billedOn.status === "void") && <label>
+            {onSelectForBilling && billableLineIds?.has(line.key) && <label>
               <input type="checkbox" disabled={dirty} checked={selectedForBilling?.has(line.key) ?? false}
                 onChange={() => onSelectForBilling(line.key)} aria-label={`Select line ${index + 1} for billing`} /> Bill this line
             </label>}

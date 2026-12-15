@@ -103,6 +103,82 @@ test("historical invoices show ledger payment links without an app-issued postin
   ]);
 });
 
+test("issuing a draft with an existing deposit is atomic and leaves only the balance due", async () => {
+  const invoiceId = randomUUID();
+  const requestId = randomUUID();
+  const date = "2026-12-14";
+  const owner = 7;
+  const draft = { invoice_id: invoiceId, invoice_number: 21, owner_person_id: owner, ledger_transaction_id: 42,
+    receivable_account_id: 2, currency: "USD", payer_name: "Customer", invoice_status: "draft",
+    amount_minor: "10000", amount_paid_minor: "0", amount_remaining_minor: null, revision: randomUUID() };
+  const line = (id, account, amount, type, name, transactionId) => ({
+    line_item_id: id, account_id: account, amount_units: amount, value_units: amount, AccountType: type, AccountName: name,
+    transaction_id: transactionId, account_currency_id: 1, account_owner_person_id: owner, scale: 2, is_placeholder: 0,
+  });
+  const workLines = [line(1, 2, "10000", "asset", "A/R", 42), line(2, 3, "-10000", "income", "Sales", 42)];
+  const depositLines = [line(10, 1, "4000", "asset", "Checking", 77), line(11, 2, "-4000", "asset", "A/R", 77)];
+  let state = { row: { ...draft }, status: "draft", payments: [] };
+  let snapshot;
+  const db = {
+    async getConnection() { return db; },
+    async beginTransaction() { snapshot = structuredClone(state); },
+    async rollback() { state = snapshot; },
+    async commit() {},
+    release() {},
+    async query(sql) {
+      if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: state.status }]];
+      if (sql.includes("FROM line_items")) return [workLines];
+      assert.match(sql, /FROM xrates/);
+      return [[]];
+    },
+    async execute(sql, args) {
+      if (sql.startsWith("SELECT * FROM accounting_invoices")) return [[{ ...state.row }]];
+      if (sql.startsWith("SELECT transaction_id, TransactionDate")) {
+        return [[{ transaction_id: 42, TransactionState: state.status, TransactionDate: date, work_role: "snapshot" }]];
+      }
+      if (sql.includes("li.invoice_receipt_ref")) return [[workLines[1]]];
+      if (sql.includes("FROM accounts a JOIN currencies")) return [[{ account_id: 2, account_currency_id: 1, scale: 2 }]];
+      if (sql.includes("FROM line_items deposit")) return [depositLines.map((item) => ({ ...item, TransactionDate: "2026-12-01" }))];
+      if (sql.startsWith("SELECT request_sha256")) return [state.payments.filter((payment) => payment.payment_id === args[1])];
+      if (sql.startsWith("SELECT p.line_item_id")) return [state.payments];
+      if (sql.startsWith("SELECT p.payment_id")) return [state.payments];
+      if (sql.startsWith("UPDATE transactions SET TransactionState = 'posted'")) {
+        state.status = "posted";
+      } else if (sql.includes("SET invoice_status = 'open'")) {
+        Object.assign(state.row, { invoice_status: "open", amount_remaining_minor: draft.amount_minor, revision: args[0] });
+      } else if (sql.startsWith("INSERT INTO accounting_invoice_payments")) {
+        assert.deepEqual(args.slice(0, 4), [requestId, invoiceId, 11, 4000]);
+        state.payments.push({ payment_id: requestId, line_item_id: 11, transaction_id: 77,
+          amount_minor: 4000, request_sha256: args[4], TransactionDate: "2026-12-01" });
+      } else {
+        assert.match(sql, /^UPDATE accounting_invoices SET amount_paid_minor/);
+        [state.row.amount_paid_minor, state.row.amount_remaining_minor, state.row.invoice_status, state.row.revision] = args;
+      }
+      return [{ affectedRows: 1 }];
+    },
+  };
+  const invoices = createInvoiceService(db);
+  const request = { revision: draft.revision, issue_date: date, deposit: { request_id: requestId, amount_minor: 4000,
+    line_item_id: 10, offset_line_item_id: 11, offset_account_id: 2 } };
+  assert.equal((await invoices.paymentDeposit(owner, invoiceId, 10))[0].availableMinor, 4000);
+  await assert.rejects(invoices.issue(owner, invoiceId, { ...request, deposit: { ...request.deposit, amount_minor: 4100 } }),
+    { code: "INVOICE_DEPOSIT_CHANGED" });
+  assert.equal(state.status, "draft");
+  assert.equal(state.row.invoice_status, "draft");
+  assert.deepEqual(state.payments, []);
+  const issued = await invoices.issue(owner, invoiceId, request);
+  assert.equal(issued.amountMinor, 10000);
+  assert.equal(issued.amountPaidMinor, 4000);
+  assert.equal(issued.amountRemainingMinor, 6000);
+  assert.equal(issued.payments[0].transactionId, 77);
+  const pdf = invoicePdfHtml(issued, "Business");
+  assert.match(pdf, /Payments applied<\/strong><strong>\$40\.00/);
+  assert.match(pdf, /Balance due<\/strong><strong>\$60\.00/);
+  assert.equal((await invoices.issue(owner, invoiceId, request)).revision, issued.revision);
+  assert.equal(state.payments.length, 1);
+  assert.equal(depositLines[0].amount_units, "4000");
+});
+
 test("work invoices draw down paid deferred revenue on their posting date and can release it", async () => {
   const owner = 7;
   const sourceId = randomUUID();

@@ -222,8 +222,8 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-dialog { width: min(1180px, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); padding: 0; color: #17231c; border: 1px solid #ccd4cb; border-radius: 16px; background: #fff; }
 .invoice-dialog::backdrop { background: #18231d99; }
 .invoice-dialog-content { display: grid; gap: 1rem; padding: 1rem 1.25rem; }
-.invoice-dialog-heading, .invoice-line-heading { display: flex; justify-content: space-between; align-items: center; gap: .75rem; }
-.invoice-dialog-heading h2, .invoice-line-heading h3 { margin: 0; }
+.invoice-dialog-heading { display: flex; justify-content: space-between; align-items: center; gap: .75rem; }
+.invoice-dialog-heading h2, .invoice-line-display-options h3 { margin: 0; }
 .invoice-dialog-heading > div { min-width: 0; overflow-wrap: anywhere; }
 .invoice-editor-form, .invoice-editor-form fieldset, .invoice-line-list { display: grid; gap: .75rem; min-width: 0; }
 .invoice-editor-form fieldset { padding: 0; margin: 0; border: 0; }

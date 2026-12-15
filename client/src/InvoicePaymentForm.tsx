@@ -16,22 +16,22 @@ export type InvoicePaymentCredit = {
   receivableAccountId: number;
 };
 export type InvoicePaymentTarget = { invoiceId: string; invoiceNumber: number; currency: string; scale: number;
-  receivableAccountId: number };
-export type InvoicePaymentReturn = { invoiceId: string; credit?: InvoicePaymentCredit; focusId?: string };
+  receivableAccountId: number; postingDraft?: boolean };
+export type InvoicePaymentReturn = { invoiceId: string; credit?: InvoicePaymentCredit; focusId?: string; postingDraft?: boolean };
 type PaymentDetails = { method: "record"; receiving_account_id: number; payment_date: string; memo: string }
   | { method: "deposit"; line_item_id: number; offset_line_item_id: number; offset_account_id: number };
 export type InvoicePaymentInput = PaymentDetails & { amount_minor: number; request_id: string; revision: string };
 
 export default function InvoicePaymentForm({ currency, scale, remaining, revision, receivableAccountId, accounts, today,
-  busy, credit, onFindPayment, onApply, onCancel }: {
+  busy, credit, postingDate, onFindPayment, onApply, onCancel }: {
   currency: string; scale: number; remaining: number; revision: string; receivableAccountId: number; accounts: Account[];
   today: string; busy: boolean;
-  credit: InvoicePaymentCredit | null; onFindPayment: () => void;
-  onApply: (input: InvoicePaymentInput) => void;
+  credit: InvoicePaymentCredit | null; postingDate?: string; onFindPayment: () => void;
+  onApply: (input: InvoicePaymentInput, issueDate: string) => void;
   onCancel: () => void;
 }) {
   const [account, setAccount] = useState("");
-  const [date, setDate] = useState(today);
+  const [date, setDate] = useState(postingDate ?? today);
   const [memo, setMemo] = useState("");
   const limit = Math.min(remaining, credit?.availableMinor ?? remaining);
   const [amount, setAmount] = useState(unitsToDecimal(String(limit), scale));
@@ -48,7 +48,7 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
     catch { return NaN; }
   })();
   const validAmount = Number.isSafeInteger(amountMinor) && amountMinor > 0 && amountMinor <= limit;
-  const canApply = validAmount && Boolean(credit || (account && date));
+  const canApply = validAmount && Boolean(postingDate ? credit && date : credit || (account && date));
 
   function apply() {
     if (!canApply) return;
@@ -59,11 +59,12 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
     const input = { ...details, revision, amount_minor: amountMinor };
     const key = JSON.stringify(input);
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() };
-    onApply({ ...input, request_id: request.current.id });
+    onApply({ ...input, request_id: request.current.id }, date);
   }
 
-  return <section className="invoice-confirmation" aria-label="Payments">
-    <h3>Payments</h3>
+  const heading = postingDate ? "Apply existing payment before posting" : "Payments";
+  return <section className="invoice-confirmation" aria-label={heading}>
+    <h3>{heading}</h3>
     <div className="invoice-actions">
       <button type="button" className="secondary" disabled={busy} onClick={onFindPayment}>
         {credit ? "Choose a different payment in ledger" : "Find payment in ledger"}
@@ -89,12 +90,16 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
     </>}
     <label>Payment amount ({currency})<input inputMode="decimal" value={amount} disabled={busy}
       onChange={(event) => setAmount(event.target.value)} /></label>
+    {postingDate && <label>Invoice posting date<input type="date" value={date} disabled={busy}
+      onChange={(event) => setDate(event.target.value)} /></label>}
     {validAmount ? <p>Balance after payment <strong>{money(remaining - amountMinor)}</strong></p>
       : <p>Enter a positive amount up to {money(limit)}.</p>}
     {credit && validAmount && credit.availableMinor > amountMinor &&
       <p>{money(credit.availableMinor - amountMinor)} will remain available on this payment.</p>}
     <div className="invoice-actions">
-      <button type="button" className="primary" disabled={busy || !canApply} onClick={apply}>Apply payment</button>
+      <button type="button" className="primary" disabled={busy || !canApply} onClick={apply}>
+        {postingDate ? "Apply payment and post invoice" : "Apply payment"}
+      </button>
       <button type="button" className="secondary" disabled={busy} onClick={onCancel}>Cancel payment</button>
     </div>
   </section>;

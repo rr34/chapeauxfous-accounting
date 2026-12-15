@@ -4591,7 +4591,7 @@ export default function App() {
 
   function finishPaymentBrowse(credit?: InvoicePaymentCredit) {
     if (!pendingInvoicePayment) return;
-    setPaymentReturn({ invoiceId: pendingInvoicePayment.invoiceId, credit });
+    setPaymentReturn({ invoiceId: pendingInvoicePayment.invoiceId, credit, postingDraft: pendingInvoicePayment.postingDraft });
     setPendingInvoicePayment(null);
     selectWorkspaceView("invoices");
   }

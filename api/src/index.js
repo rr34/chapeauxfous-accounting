@@ -6,7 +6,7 @@ import { requireAuth } from "./auth.js";
 import { createApiToken, listApiTokens, revokeApiToken } from "./api-tokens.js";
 import { mountAccountingMcp } from "./mcp.js";
 import { z } from "zod";
-import { createInvoiceService, invoiceAccountId, invoiceEditorDraft, invoiceId, invoiceIssue, invoiceReceiptAssignments, invoiceTableQuery, stripeBrowserKey, stripeInvoiceId } from "./invoices.js";
+import { createInvoiceService, invoiceAccountId, invoiceEditorDraft, invoiceId, invoiceReceiptAssignments, invoiceTableQuery, stripeBrowserKey, stripeInvoiceId } from "./invoices.js";
 import { createInvoiceBillingService } from "./invoice-billing.js";
 import { invoicePdfFilename, renderInvoicePdf } from "./invoice-pdf.js";
 import { invoicePaymentInput } from "./invoice-payments.js";
@@ -236,7 +236,7 @@ app.patch("/api/invoices/:id/receipts", ...invoiceRoute(async (owner, req) => ({
 app.post("/api/invoices/:id/prepare-send", ...invoiceRoute((owner, req) =>
   invoices.prepareSend(owner, invoiceId.parse(req.params.id))));
 app.post("/api/invoices/:id/issue", ...invoiceRoute(async (owner, req) => ({
-  invoice: await invoices.issue(owner, invoiceId.parse(req.params.id), invoiceIssue.parse(req.body)),
+  invoice: await invoices.issue(owner, invoiceId.parse(req.params.id), req.body),
 })));
 app.get("/api/invoices/:id/advance-options", ...invoiceRoute(async (owner, req) => ({
   options: await invoices.advanceOptions(owner, invoiceId.parse(req.params.id),

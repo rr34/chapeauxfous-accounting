@@ -13,6 +13,7 @@ export const recordInvoicePaymentInput = z.object({ ...paymentFields, method: z.
 export const linkInvoicePaymentInput = z.object({ ...paymentFields, method: z.literal("link"), line_item_id: z.number().int().positive() });
 const linkDepositInput = z.object({ ...paymentFields, method: z.literal("deposit"), line_item_id: z.number().int().positive(),
   offset_line_item_id: z.number().int().positive(), offset_account_id: z.number().int().positive() });
+export const issueInvoiceDepositInput = linkDepositInput.omit({ method: true, revision: true });
 export const invoicePaymentInput = z.discriminatedUnion("method", [recordInvoicePaymentInput, linkInvoicePaymentInput, linkDepositInput]);
 
 const error = (message, code, status = 409) => Object.assign(new Error(message), { code, status });
