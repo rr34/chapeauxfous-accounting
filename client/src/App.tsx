@@ -393,7 +393,6 @@ function AccountEditDialog({ account, accounts, currencies, token, onClose, onCh
   const [placeholder, setPlaceholder] = useState(account.placeholder);
   const [type, setType] = useState<Account["type"]>(account.type);
   const [suspense, setSuspense] = useState(account.suspense);
-  const [receivable, setReceivable] = useState(Boolean(account.receivable));
   const [currencyId, setCurrencyId] = useState(account.currencyId);
   const [parentAccountId, setParentAccountId] = useState(account.parentAccountId == null ? "" : String(account.parentAccountId));
   const [error, setError] = useState("");
@@ -422,7 +421,6 @@ function AccountEditDialog({ account, accounts, currencies, token, onClose, onCh
         description,
         placeholder,
         suspense,
-        receivable: type === "asset" && !placeholder && !suspense && receivable,
         type,
         currencyId,
         parentAccountId: parentAccountId ? Number(parentAccountId) : null,
@@ -471,9 +469,6 @@ function AccountEditDialog({ account, accounts, currencies, token, onClose, onCh
           onChange={(event) => setPlaceholder(event.target.checked)} />Placeholder (cannot receive transactions)</label>
         <label className="checkbox-field"><input type="checkbox" checked={suspense}
           onChange={(event) => setSuspense(event.target.checked)} />Use for unresolved imported entries in {account.currencyCode}</label>
-        {type === "asset" && !placeholder && !suspense && <label className="checkbox-field">
-          <input type="checkbox" checked={receivable} onChange={(event) => setReceivable(event.target.checked)} />
-          Use for accounts receivable</label>}
         {deletePreview && <section className="delete-confirmation-panel">
           <strong>Delete this empty account?</strong>
           <p>This permanently removes only <b>{deletePreview.summary.accountName}</b>. Accounts with children, postings, or known balances cannot be deleted.</p>
@@ -502,7 +497,6 @@ function ChartOfAccounts({ accounts, currencies, selectedAccountId,
   const [description, setDescription] = useState("");
   const [placeholder, setPlaceholder] = useState(false);
   const [suspense, setSuspense] = useState(false);
-  const [receivable, setReceivable] = useState(false);
   const [type, setType] = useState<Account["type"] | "">("");
   const [currencyId, setCurrencyId] = useState<number | "">("");
   const [parentAccountId, setParentAccountId] = useState("");
@@ -513,10 +507,9 @@ function ChartOfAccounts({ accounts, currencies, selectedAccountId,
   async function submit(event: FormEvent) {
     event.preventDefault(); setError("");
     try {
-      await api("/accounts", { method: "POST", body: JSON.stringify({ name, description, placeholder, suspense,
-        receivable: type === "asset" && !placeholder && !suspense && receivable, type, currencyId: Number(currencyId),
+      await api("/accounts", { method: "POST", body: JSON.stringify({ name, description, placeholder, suspense, type, currencyId: Number(currencyId),
         parentAccountId: parentAccountId ? Number(parentAccountId) : null }) }, token);
-      setName(""); setDescription(""); setPlaceholder(false); setSuspense(false); setReceivable(false); setShowForm(false); await onChanged();
+      setName(""); setDescription(""); setPlaceholder(false); setSuspense(false); setShowForm(false); await onChanged();
     } catch (nextError) { setError(errorMessage(nextError)); }
   }
 
@@ -543,9 +536,6 @@ function ChartOfAccounts({ accounts, currencies, selectedAccountId,
         onChange={(event) => setPlaceholder(event.target.checked)} />Placeholder (cannot receive transactions)</label>
       <label className="checkbox-field"><input type="checkbox" checked={suspense}
         onChange={(event) => setSuspense(event.target.checked)} />Use for unresolved imported entries in this currency</label>
-      {type === "asset" && !placeholder && !suspense && <label className="checkbox-field">
-        <input type="checkbox" checked={receivable} onChange={(event) => setReceivable(event.target.checked)} />
-        Use for accounts receivable</label>}
       {error && <p className="error">{error}</p>}<button className="primary">Add account</button>
     </form>}
     <AccountTree accounts={accounts} selectedAccountId={selectedAccountId} query={filter}

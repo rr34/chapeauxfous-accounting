@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createTransaction, invoicePostingSource, validateTransaction } from "./accounting.js";
+import { invoiceWorkTagSql, workListTag, workRoleTag } from "./invoice-work-tags.js";
 import { invoiceMinorToLedgerUnits, ledgerUnitsToInvoiceMinor } from "./invoice-payments.js";
 
-export async function invoiceTransaction(db, row, lock = false) {
+export async function invoiceTransaction(db, row, lock = false, { legacySchema = false } = {}) {
   if (row.ledger_transaction_id == null) return null;
   const [[transaction]] = await db.execute(`SELECT transaction_id, TransactionDate, TransactionState,
     EXISTS (SELECT 1 FROM line_items li WHERE li.transaction_id = transactions.transaction_id
-      AND li.reconciliation_state = 'reconciled') AS has_reconciled_lines FROM transactions
+      AND li.reconciliation_state = 'reconciled') AS has_reconciled_lines
+    ${legacySchema ? "" : `, ${invoiceWorkTagSql(workListTag)} AS work_list_id, ${invoiceWorkTagSql(workRoleTag)} AS work_role`}
+    FROM transactions
     WHERE owner_person_id = ? AND transaction_id = ?${lock ? " FOR UPDATE" : ""}`,
   [row.owner_person_id, row.ledger_transaction_id]);
   if (!transaction) throw new Error("Invoice ledger transaction is missing.");
@@ -191,6 +194,11 @@ export async function setInvoiceAdvancePosting(db, row, line, amountMinor, sourc
 
 export async function postInvoiceLedger(db, row, transactionDate, { fullyCovered = false } = {}) {
   const transaction = await invoiceTransaction(db, row, true);
+  if (transaction?.work_role === "work") {
+    throw Object.assign(new Error("Select completed lines in the running invoice to bill them."), {
+      code: "INVOICE_WORK_LIST_POSTING", status: 409,
+    });
+  }
   const total = BigInt(row.amount_minor);
   if (!transaction || transaction.TransactionState !== "draft" || total < 0n || (total === 0n && !fullyCovered)) {
     throw Object.assign(new Error("The invoice needs a balanced draft posting and a positive total."),

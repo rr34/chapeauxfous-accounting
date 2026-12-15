@@ -20,7 +20,7 @@ const env = {
   ACCOUNTING_STRIPE_STATE_SECRET: "fixture-state-secret-at-least-32-characters",
 };
 const accounts = [
-  { account_id: 11, type: "asset", name: "Accounts Receivable", is_suspense: 0, is_receivable: 1, account_currency_id: 1, scale: 2 },
+  { account_id: 11, type: "asset", name: "Accounts Receivable", is_suspense: 0, account_currency_id: 1, scale: 2 },
   { account_id: 12, type: "expense", name: "Suspense", is_suspense: 1, account_currency_id: 1, scale: 2 },
   { account_id: 13, type: "income", name: "Revenue", is_suspense: 0, account_currency_id: 1, scale: 2 },
 ];
@@ -261,7 +261,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
       }
       if (sql.includes("FROM accounts a JOIN currencies")) return [[
         ...accounts.map((account) => ({ ...account, scale: 3 })),
-        { account_id: 14, type: "asset", name: "Other receivables", is_suspense: 0, is_receivable: 1, account_currency_id: 1, scale: 3 },
+        { account_id: 14, type: "asset", name: "Other receivables", is_suspense: 0, account_currency_id: 1, scale: 3 },
       ]];
       if (sql.startsWith("SELECT line_item_id, amount_units")) {
         assert.deepEqual(args, [42, 11]);

@@ -733,7 +733,6 @@ test("the MCP exposes scoped tool and object contracts", async () => {
   assert.equal(tools.tools.find((tool) => tool.name === "list_account_objects").annotations.readOnlyHint, true);
   const createAccountTool = tools.tools.find((tool) => tool.name === "create_account");
   assert.equal(createAccountTool.annotations.readOnlyHint, false);
-  assert.equal(createAccountTool.inputSchema.properties.receivable.type, "boolean");
   const createInvoiceTool = tools.tools.find((tool) => tool.name === "create_invoice");
   const pricingSchema = createInvoiceTool.inputSchema.properties.lines.items.properties.pricing;
   const priceObject = pricingSchema.anyOf.find((variant) => variant.type === "object");
@@ -1080,7 +1079,7 @@ test("the MCP exposes scoped tool and object contracts", async () => {
   assert.deepEqual(accountObjects.structuredContent.objects[0], {
     objectType: "accounting.account", id: 10, sourceRef: "accounting://accounts/10",
     displayName: "Wallet", parentAccountId: null, accountType: "asset", currencyId: 1,
-    currencyCode: "USD", scale: 2, postable: true, suspense: false, receivable: false, archived: false,
+    currencyCode: "USD", scale: 2, postable: true, suspense: false, archived: false,
     actions: [{ id: "import_statement", label: "Import statement",
       tool: "start_single_account_statement_import" }],
   });

@@ -271,7 +271,6 @@ function accountObjectContext(accounts, pathAccounts = accounts) {
     scale: account.scale,
     postable: !account.placeholder && account.archivedAt == null,
     suspense: account.suspense,
-    receivable: Boolean(account.receivable),
     archived: account.archivedAt != null,
     actions: !account.placeholder && account.archivedAt == null ? [{
       id: "import_statement",
@@ -740,8 +739,8 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     sentAt: z.string().nullable(), adoptedAt: z.string().nullable(), refreshFailed: z.boolean(),
     postingTransactionId: z.number().int().positive().nullable().optional(),
     postingDate: z.iso.date().nullable().optional().describe("The ledger transaction date, planned for drafts and effective for posted invoices. Null when no ledger transaction exists."),
-    projectId: invoiceId.optional().describe("Accounting project log linked to this invoice. Project-generated drafts and posted project documents preserve their billing lines."),
-    projectInvoiceKind: z.enum(["existing", "work", "advance"]).optional().describe("Whether the invoice predates the project or was generated for completed work or an advance."),
+    workListId: invoiceId.optional().describe("The existing invoice ID that groups this running invoice and its dated bills."),
+    workListRole: z.enum(["work", "bill", "advance"]).optional().describe("The invoice holds unbilled work, a billing batch, or an advance."),
     hasReconciledLines: z.boolean().optional().describe("Whether any line of the invoice's ledger transaction has been reconciled."),
     payments: z.array(paymentOutput).optional(),
     advanceDrawnMinor: z.number().int().positive().optional().describe("Total minor units used on posted work invoices."),
@@ -785,6 +784,8 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
           { field: "currency", summary: "ISO currency code for invoice amounts." }],
         relationships: [{ name: "receivableAccount", targetType: "accounting.account",
           summary: "receivableAccountId identifies the receivable asset account assigned to the invoice total." },
+        { name: "workListInvoice", targetType: "accounting.invoice",
+          summary: "workListId identifies the invoice anchoring the running work list." },
         { name: "sourceAdvanceInvoice", targetType: "accounting.invoice",
           summary: "appliedAdvance.sourceInvoiceId identifies the paid advance drawn down on a work invoice." }],
       }],
@@ -792,13 +793,13 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   }, (input) => invoices.list(personId, input));
   invoiceTool("create_invoice", {
     title: "Create invoice draft",
-    description: "Save a draft ledger transaction with one or more invoice billing lines. Supply a designated active same-currency receivable asset account and a different active account per line, or omit IDs to use the unique Accounts Receivable asset and designated suspense defaults. Payer, due date and prices may be incomplete. Optional line pricing uses quantity in millionths and unit price in minor currency units. The supplied amount must equal their rounded product. Drafts do not affect posted balances or send invoices.",
+    description: "Save a draft ledger transaction with one or more invoice billing lines. Supply an active same-currency receivable asset account and a different active account per line, or omit IDs to use the unique Accounts Receivable asset and designated suspense defaults. Payer, due date and prices may be incomplete. Optional line pricing uses quantity in millionths and unit price in minor currency units. The supplied amount must equal their rounded product. Drafts do not affect posted balances or send invoices.",
     inputSchema: invoiceDraft.shape, outputSchema: invoiceResult, annotations: writesData,
     _meta: invoiceMeta(false, false, invoiceAccountPaths),
   }, async (input) => ({ invoice: await invoices.saveDraft(personId, input) }));
   invoiceTool("update_invoice", {
     title: "Update invoice draft",
-    description: "Read the exact invoice first. Supply its revision and the complete desired draft. Keep the saved currency and preserve unspecified fields and existing lines in their original positions, including receipt references. New lines may be appended. Use null pricing to keep a flat amount. Project-generated drafts are managed in the project log.",
+    description: "Read the exact invoice first. Supply its revision and the complete desired draft. Keep the saved currency and preserve unspecified fields and existing lines in their original positions, including receipt references. New lines may be appended. Use null pricing to keep a flat amount.",
     inputSchema: { invoice_id: invoiceId, revision: z.uuid(), ...invoiceDraft.shape },
     outputSchema: invoiceResult, annotations: writesData, _meta: invoiceMeta(true, false, invoiceAccountPaths),
   }, async ({ invoice_id, revision, ...input }) => ({
@@ -812,7 +813,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   }, async ({ invoice_id, ...input }) => ({ invoice: await invoices.assignAccounts(personId, invoice_id, input) }));
   invoiceTool("issue_invoice", {
     title: "Issue invoice",
-    description: "Use when the user asks to issue a saved invoice without sending through Stripe. Read the exact invoice and use its revision and the requested accounting date. To apply a paid advance, also read the exact source invoice and use the invoice and line IDs with availableAdvanceMinor for the same customer and currency. Posts the work and debits deferred revenue on the issue date. A fully covered invoice posts as paid with zero due. The result includes postingTransactionId and any applied advance.",
+    description: "Use when the user asks to issue a saved invoice without sending through Stripe. Read the exact invoice and use its revision and the requested accounting date. To apply a paid advance, also read the exact source invoice and use the invoice and line IDs with availableAdvanceMinor for the same customer and currency. Posts an eligible invoice or billing batch on the issue date. Select completed work in the running invoice before issuing. When supplied, the advance debits deferred revenue. A fully covered invoice posts as paid with zero due. The result includes postingTransactionId and any applied advance.",
     inputSchema: { invoice_id: invoiceId, ...invoiceIssue.shape },
     outputSchema: { ...invoiceResult, effectReceipt: effectReceiptSchema },
     annotations: { ...writesData, idempotentHint: true }, _meta: invoiceMeta(true, false, [], ["/advance/source_invoice_id"]),
@@ -1155,7 +1156,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       scale: z.number().int().min(0).max(18).describe("Decimal places for native-unit amounts."),
       postable: z.boolean().describe("Whether this account currently accepts postings."),
       suspense: z.boolean().describe("Whether this account is the designated suspense account for its native currency."),
-      receivable: z.boolean().describe("Whether the owner designated this asset account for accounts receivable."),
       archived: z.boolean().describe("Whether this account is archived."),
       actions: z.array(z.object({
         id: z.literal("import_statement"), label: z.literal("Import statement"),
@@ -2032,7 +2032,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       description: z.string().trim().max(16000).nullable().optional(),
       placeholder: z.boolean().default(false).describe("Placeholder accounts organize the tree and cannot receive transactions or balance assertions."),
       suspense: z.boolean().default(false).describe("Mark this postable account as the one suspense account for its currency."),
-      receivable: z.boolean().optional().describe("Designate this postable asset account for receivables."),
       parent_account_id: positiveInteger("Optional parent account id owned by the same user.").nullable().optional(),
       account_type: z.enum(["asset", "liability", "equity", "income", "expense"]),
       currency_id: positiveInteger("Verified accounting-unit ID returned by list_currency_objects."),
@@ -2046,16 +2045,14 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         { path: "/currency_id", objectType: "accounting.currency", value: "id" },
       ],
     }),
-  }, async ({ name, description, placeholder, suspense, receivable, parent_account_id, account_type, currency_id }) => safeToolResult(async () => {
-    const args = { name, description, placeholder, suspense, ...(receivable === undefined ? {} : { receivable }),
-      parent_account_id, account_type, currency_id };
+  }, async ({ name, description, placeholder, suspense, parent_account_id, account_type, currency_id }) => safeToolResult(async () => {
+    const args = { name, description, placeholder, suspense, parent_account_id, account_type, currency_id };
     const created = await accounting.createAccount({
       personId,
       name,
       description,
       placeholder,
       suspense,
-      ...(receivable === undefined ? {} : { receivable }),
       parentAccountId: parent_account_id,
       type: account_type,
       currencyId: currency_id,
@@ -2075,7 +2072,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       description: z.string().trim().max(16000).nullable().optional(),
       placeholder: z.boolean().default(false),
       suspense: z.boolean().optional().describe("Set or clear this account's suspense designation; omission preserves the current value."),
-      receivable: z.boolean().optional().describe("Set or clear the receivable designation; omission preserves the current value."),
       parent_account_id: positiveInteger("Optional parent account id owned by the same user.").nullable().optional(),
       account_type: z.enum(["asset", "liability", "equity", "income", "expense"]),
       currency_id: positiveInteger("Verified accounting-unit ID returned by list_currency_objects."),
@@ -2098,7 +2094,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       description: input.description,
       placeholder: input.placeholder,
       suspense: input.suspense,
-      ...(input.receivable === undefined ? {} : { receivable: input.receivable }),
       parentAccountId: input.parent_account_id,
       type: input.account_type,
       currencyId: input.currency_id,

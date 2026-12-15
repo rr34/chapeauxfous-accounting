@@ -108,10 +108,9 @@ export async function readInvoicePayments(db, invoiceId) {
   return readPaymentHistory(db, "p.invoice_id = ?", [invoiceId]);
 }
 
-export async function readProjectPayments(db, owner, projectId) {
-  return readPaymentHistory(db, `p.invoice_id IN (
-    SELECT invoice_id FROM accounting_invoices WHERE owner_person_id = ? AND project_id = ?
-  )`, [owner, projectId], true);
+export async function readWorkListPayments(db, invoiceIds) {
+  if (!invoiceIds.length) return [];
+  return readPaymentHistory(db, `p.invoice_id IN (${invoiceIds.map(() => "?").join(", ")})`, invoiceIds, true);
 }
 
 async function readPaymentHistory(db, condition, params, includeInvoice = false) {

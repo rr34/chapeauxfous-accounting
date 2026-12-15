@@ -99,7 +99,6 @@ export const accountSchema = z.object({
   description: z.string().nullable().describe("Optional user-written explanation of the account."),
   placeholder: z.boolean().describe("Whether this account organizes children and cannot receive postings."),
   suspense: z.boolean().describe("Whether the owner designated this account to hold unresolved imported counterlines in its native currency."),
-  receivable: z.boolean().optional().describe("Whether the owner designated this postable asset account for accounts receivable."),
   parentAccountId: z.number().int().positive().nullable().describe("Parent account ID in this user's chart, or null for a root account."),
   type: z.enum(["asset", "liability", "equity", "income", "expense"])
     .describe("Accounting classification chosen by the user for this account."),

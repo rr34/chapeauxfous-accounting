@@ -86,10 +86,10 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
   </dialog>;
 }
 
-export default function InvoiceEditor({ draft, creating, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
+export default function InvoiceEditor({ draft, creating, creatingWorkList, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
   accounts, receipts, hasMoreReceipts, onMoreReceipts, onReceiptChange, onUploadReceipt,
   dirty, paidMinor, advanceMinor, showOutstanding, savedOutstanding, actions, details, confirmation, onChange, onClose, onSave }: {
-  draft: InvoiceDraftFields; creating: boolean; invoiceId?: string; token: string; editLock?: string;
+  draft: InvoiceDraftFields; creating: boolean; creatingWorkList?: boolean; invoiceId?: string; token: string; editLock?: string;
   accounts: Account[];
   receipts: InvoiceReceiptOption[]; hasMoreReceipts: boolean; onMoreReceipts: () => void;
   onReceiptChange: (lineId: string, receiptRef: string | null) => void;
@@ -171,7 +171,7 @@ export default function InvoiceEditor({ draft, creating, invoiceId, token, invoi
     }
   } catch { /* Allow the user to finish typing the price. */ }
   const heading = invoiceNumber == null ? "Invoice" : `Invoice #${invoiceNumber}`;
-  return <InvoiceDialog title={creating ? "Create invoice" : draft.payer ? `${heading} · ${draft.payer}` : heading}
+  return <InvoiceDialog title={creating ? (creatingWorkList ? "New running invoice" : "Create invoice") : draft.payer ? `${heading} · ${draft.payer}` : heading}
     eyebrow={creating ? "Payments" : undefined} busy={busy} onClose={onClose}>
     <form className="invoice-editor-form" onSubmit={onSave}>
       <fieldset disabled={editingLocked}>
@@ -198,7 +198,7 @@ export default function InvoiceEditor({ draft, creating, invoiceId, token, invoi
               value={String(draft.receivableAccountId ?? "")} disabled={!editable} clearOnType={false}
               selectedLabel={draft.receivableAccountId == null ? "Default Accounts Receivable" : accountNames.get(draft.receivableAccountId)}
               choices={[{ value: "", label: "Default Accounts Receivable", currencyCode: draft.currency },
-                ...selectable.filter((account) => account.type === "asset" && account.receivable && !account.suspense)
+                ...selectable.filter((account) => account.type === "asset" && !account.suspense)
                   .map((account) => ({ value: String(account.id), label: accountNames.get(account.id) ?? account.name, currencyCode: account.currencyCode }))]}
               onChange={(value) => onChange({ ...draft, receivableAccountId: Number(value) || undefined })} />
           </div>
@@ -340,7 +340,7 @@ export default function InvoiceEditor({ draft, creating, invoiceId, token, invoi
         {actions}
         <button className="secondary" type="button" disabled={busy} onClick={onClose}>{dirty ? "Cancel" : "Close"}</button>
         {editable && <button className="primary" type="submit" disabled={editingLocked || !dirty || (creating && !started)}>
-          {creating ? "Create draft" : "Save changes"}
+          {creating ? (creatingWorkList ? "Create running invoice" : "Create draft") : "Save changes"}
         </button>}
       </footer>
     </form>

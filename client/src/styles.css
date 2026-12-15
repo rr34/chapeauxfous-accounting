@@ -366,7 +366,7 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .invoice-line-tools { grid-column: 2; display: flex; flex-wrap: wrap; align-items: end; gap: .35rem; }
 .invoice-line-tools label { max-width: 8rem; }
 .invoice-table-option { display: inline-flex; align-items: center; gap: .4rem; }
-.invoice-project-links { padding-block: .35rem; }
+.invoice-work-links { padding-block: .35rem; }
 .invoice-line-main-priced .invoice-line-quantity, .invoice-line-main-priced .invoice-line-unit-price { text-align: right; }
 @media (min-width: 801px) {
   .invoice-line-main-priced { grid-template-columns: minmax(0, 1fr) 4.5rem minmax(0, 24%) 5rem 6rem minmax(5rem, 12%) 2rem; }
@@ -381,8 +381,11 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 }
 .invoice-balance-summary { justify-self: end; min-width: min(100%, 16rem); }
 
-.invoice-project { display: grid; gap: .9rem; }
-.invoice-project-balances { justify-self: start; min-width: min(100%, 22rem); }
-.invoice-project-items li { display: grid; gap: .3rem; padding-block: .5rem; border-bottom: 1px solid #dce4da; }
-.invoice-project-note { white-space: pre-wrap; overflow-wrap: anywhere; }
-.invoice-project .project-work-selection { display: flex; align-items: baseline; gap: .45rem; }
+.invoice-work-list { display: grid; gap: .9rem; }
+.invoice-work-balances { justify-self: start; min-width: min(100%, 22rem); }
+.invoice-work-items li { display: grid; gap: .3rem; padding-block: .5rem; border-bottom: 1px solid #dce4da; }
+
+.invoice-work-section { display: grid; gap: .75rem; border-top: 1px solid #dce4da; padding-top: .85rem; }
+.invoice-work-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem .75rem; }
+.invoice-work-line input { width: auto; }
+.invoice-work-line > :last-child { margin-left: auto; font-variant-numeric: tabular-nums; }

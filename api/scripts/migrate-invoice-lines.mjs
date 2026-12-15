@@ -87,7 +87,7 @@ export async function migrateInvoiceLines(connection) {
           invoice.ledger_transaction_id = saved.ledger_transaction_id;
         }
         if (!invoice.ledger_transaction_id) continue;
-        const transaction = await invoiceTransaction(db, invoice);
+        const transaction = await invoiceTransaction(db, invoice, false, { legacySchema: true });
         await validateTransaction(db, Number(transaction.transaction_id), Number(invoice.owner_person_id), { lock: true });
         const projected = await readInvoiceLines(db, invoice, transaction, false, { legacyOrder: true });
         requireMatch(projected.reduce((sum, line) => sum + BigInt(line.amount_minor), 0n) === total,
