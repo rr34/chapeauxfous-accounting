@@ -89,6 +89,24 @@ test("invoice table filters before paginating and totals ledger splits by accoun
   assert.equal(invoiceTableQuery.safeParse({ postedFrom: "2026-11-30", postedThrough: "2026-11-01" }).success, false);
 });
 
+test("project logs and invoices are filtered before pagination", async () => {
+  const queries = [];
+  const service = createInvoiceService({ async execute(sql, params) {
+    queries.push(sql);
+    assert.deepEqual(params, [7, 26, 25]);
+    return [[]];
+  } });
+  for (const view of ["project-logs", "invoices"]) {
+    await service.listTable(7, invoiceTableQuery.parse({ view, offset: "25" }));
+  }
+  assert.match(queries[0], /WHERE i.owner_person_id = \? AND \(COALESCE\(/);
+  assert.match(queries[1], /WHERE i.owner_person_id = \? AND NOT \(COALESCE\(/);
+  for (const query of queries) {
+    assert.match(query, /tag.tag_key = 'accounting.invoice.work_role'/);
+    assert.match(query, /i.invoice_status = 'draft' AND i.stripe_invoice_id IS NULL\)\).*ORDER BY.*LIMIT \? OFFSET \?/s);
+  }
+});
+
 test("ledger invoice links identify exact billing and allocation rows without claiming the bank line", async () => {
   const base = { invoice_id: id, invoice_number: "27", currency: "USD", receivable_account_id: "11" };
   const charge = { ...base, line_item_id: "90", account_id: "11", payment_id: null };

@@ -61,6 +61,7 @@ test("billing copies the selected work and links its original line without movin
     async saveDraftInTransaction(connection, owner, input) {
       assert.equal(connection, db);
       assert.equal(owner, 7);
+      assert.equal(input.description, "Labor this month");
       assert.deepEqual(input.lines.map((line) => [line.id, line.amount_minor, line.pricing]), [
         [undefined, 12500, { quantity_millionths: 2500000, unit_price_minor: 5000 }],
       ]);
@@ -68,7 +69,7 @@ test("billing copies the selected work and links its original line without movin
       return { id: billId };
     },
   });
-  const request = { revision, posting_date: date, due_on: null, line_ids: [completed] };
+  const request = { revision, posting_date: date, due_on: null, description: "Labor this month", line_ids: [completed] };
   assert.deepEqual(await service.bill(7, listId, request), { invoiceId: billId });
   assert.deepEqual(events, ["begin", "create snapshot", "link source line", "commit"]);
   assert.equal(sourceLines[1].bill_id, undefined);

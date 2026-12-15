@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
-import { createInvoiceService, invoiceAccountAssignments, invoiceAccountId, invoiceDraft, invoiceId, invoiceIssue, invoiceStatus, stripeInvoiceId } from "./invoices.js";
+import { createInvoiceService, invoiceAccountAssignments, invoiceAccountId, invoiceDraft, invoiceId, invoiceIssue, invoiceStatus,
+  invoiceWorkStatus, stripeInvoiceId } from "./invoices.js";
 import { linkInvoicePaymentInput, recordInvoicePaymentInput } from "./invoice-payments.js";
 import * as z from "zod/v4";
 import { requireApiToken } from "./api-tokens.js";
@@ -757,7 +758,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     lines: z.array(z.object({
       id: invoiceId, sourceRef: z.string(), position: z.number().int(), description: z.string(),
       amountMinor: z.number().int(), accountId: invoiceAccountId, receiptRef: z.string().nullable(),
-      workStatus: z.enum(["planned", "checklist", "complete"]).optional().describe("Progress on the source invoice line."),
+      workStatus: invoiceWorkStatus.optional().describe("Progress on the project log line. An unset status displays as Noted."),
       billedOn: z.object({ id: invoiceId, number: z.number().int().positive(), status: invoiceStatus }).optional()
         .describe("The separate invoice that captured this work line for billing."),
       quantityMillionths: z.number().int().positive().optional().describe("Quantity in millionths of one unit."),

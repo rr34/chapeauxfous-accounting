@@ -26,6 +26,7 @@ export const invoiceTableQuery = z.object({
   sort: z.enum(["postingDate", "invoiceNumber", "customer", "status", "outstanding"]).default("invoiceNumber"),
   direction: z.enum(["asc", "desc"]).default("desc"),
   offset: z.coerce.number().int().nonnegative().default(0),
+  view: z.enum(["project-logs", "invoices"]).optional(),
   postedFrom: z.iso.date().optional(),
   postedThrough: z.iso.date().optional(),
   invoiceNumber: z.coerce.number().int().positive().optional(),
@@ -938,7 +939,7 @@ export function createInvoiceService(pool, {
     return rows.map((row) => ({ name: row.payer_name || "", email: row.payer_email || "" }));
   }
 
-  async function listTable(owner, { sort, direction, offset, postedFrom, postedThrough, invoiceNumber, customer, status, text, needsAttention }) {
+  async function listTable(owner, { sort, direction, offset, postedFrom, postedThrough, invoiceNumber, customer, status, text, needsAttention, view }) {
     const balance = `CASE WHEN i.invoice_status = 'draft' OR
       (i.invoice_status = 'open' AND t.transaction_id IS NULL AND i.stripe_invoice_id IS NULL) THEN NULL
       WHEN i.invoice_status = 'open' THEN COALESCE(i.amount_remaining_minor, i.amount_minor)
@@ -955,6 +956,11 @@ export function createInvoiceService(pool, {
       : `(${sortColumn}) IS NULL, ${sortColumn} ${order}, i.invoice_number DESC`;
     const conditions = ["i.owner_person_id = ?"];
     const params = [owner];
+    const workRole = invoiceWorkTagSql(workRoleTag, "i", "ledger_transaction_id");
+    const isProjectLog = `(COALESCE(${workRole}, '') = 'work'
+      OR (${workRole} IS NULL AND i.invoice_status = 'draft' AND i.stripe_invoice_id IS NULL))`;
+    if (view === "project-logs") conditions.push(isProjectLog);
+    if (view === "invoices") conditions.push(`NOT ${isProjectLog}`);
     function add(value, condition) {
       if (value == null) return;
       conditions.push(condition);
@@ -969,7 +975,10 @@ export function createInvoiceService(pool, {
     add(text, "LOCATE(LOWER(?), LOWER(CONCAT_WS(' ', CONCAT('#', i.invoice_number), i.payer_name, i.payer_email, i.description, i.stripe_invoice_id))) > 0");
     const limit = 25;
     const [rows] = await pool.execute(`SELECT i.invoice_id, i.invoice_number, i.payer_name, i.payer_email,
-      i.invoice_status, i.amount_minor, i.currency, i.receivable_account_id, ${balance} AS outstanding_minor, t.TransactionDate AS posting_date
+      i.invoice_status, i.amount_minor, i.currency, i.receivable_account_id, i.stripe_invoice_id, i.description,
+      ${invoiceWorkTagSql(workListTag, "i", "ledger_transaction_id")} AS work_list_id,
+      ${workRole} AS work_role,
+      ${balance} AS outstanding_minor, t.TransactionDate AS posting_date
       FROM accounting_invoices i
       LEFT JOIN transactions t ON t.transaction_id = i.ledger_transaction_id
         AND t.owner_person_id = i.owner_person_id AND t.TransactionState = 'posted'
@@ -978,7 +987,7 @@ export function createInvoiceService(pool, {
     [...params, limit + 1, offset]);
     const page = rows.slice(0, limit);
     const splitsByInvoice = new Map(page.map(({ invoice_id }) => [invoice_id, []]));
-    if (page.length) {
+    if (page.length && view !== "project-logs") {
       const [splits] = await pool.execute(`SELECT i.invoice_id, i.currency, a.account_id, a.AccountName AS account_name,
         c.scale, SUM(li.amount_units) AS amount_units
         FROM accounting_invoices i
@@ -1000,6 +1009,9 @@ export function createInvoiceService(pool, {
       objects: page.map((row) => ({
         id: row.invoice_id, invoiceNumber: Number(row.invoice_number), postingDate: row.posting_date,
         payerName: row.payer_name, payerEmail: row.payer_email, status: row.invoice_status,
+        ...(view === "project-logs" ? { description: row.description } : {}),
+        ...(row.work_list_id ? { workListId: row.work_list_id, workListRole: row.work_role } : {}),
+        ...(row.stripe_invoice_id ? { hasStripeInvoice: true } : {}),
         amountMinor: Number(row.amount_minor), currency: row.currency,
         outstandingMinor: row.outstanding_minor == null ? null : Number(row.outstanding_minor),
         receivableAccountId: Number(row.receivable_account_id),

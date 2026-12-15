@@ -4757,7 +4757,7 @@ export default function App() {
         <button className={workspaceView === "activity" ? "active" : ""} aria-pressed={workspaceView === "activity"}
           onClick={() => selectWorkspaceView("activity")}>Search</button>
         <button className={workspaceView === "invoices" ? "active" : ""} aria-pressed={workspaceView === "invoices"}
-          onClick={() => pendingInvoicePayment ? finishPaymentBrowse() : selectWorkspaceView("invoices")}>Invoices</button>
+          onClick={() => pendingInvoicePayment ? finishPaymentBrowse() : selectWorkspaceView("invoices")}>Project logs</button>
         <button type="button" className={workspaceView === "exchange-rates" ? "active" : ""}
           aria-pressed={workspaceView === "exchange-rates"} onClick={() => selectWorkspaceView("exchange-rates")}>Exchange Rates</button>
         <button className={workspaceView === "misfits" ? "active" : ""} aria-pressed={workspaceView === "misfits"}

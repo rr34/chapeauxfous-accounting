@@ -5,7 +5,7 @@ export const workRoleTag = "accounting.invoice.work_role";
 export const workStatusTag = "accounting.invoice.work_status";
 export const workBillTag = "accounting.invoice.work_bill";
 export const workSourceTag = "accounting.invoice.work_source";
-export const invoiceWorkStatuses = ["planned", "checklist", "complete"];
+export const invoiceWorkStatuses = ["noted", "planned", "checklist", "complete"];
 
 export function invoiceLineTagSql(key) {
   return `(SELECT tag.tag_value FROM lineitems_tags_join link JOIN tags tag USING (tag_id)
@@ -13,9 +13,9 @@ export function invoiceLineTagSql(key) {
       AND tag.tag_key = '${key}' LIMIT 1)`;
 }
 
-export function invoiceWorkTagSql(key, transaction = "transactions") {
+export function invoiceWorkTagSql(key, transaction = "transactions", idColumn = "transaction_id") {
   return `(SELECT tag.tag_value FROM transactions_tags_join link JOIN tags tag USING (tag_id)
-    WHERE link.tagged_transaction_id = ${transaction}.transaction_id AND tag.owner_person_id = ${transaction}.owner_person_id
+    WHERE link.tagged_transaction_id = ${transaction}.${idColumn} AND tag.owner_person_id = ${transaction}.owner_person_id
       AND tag.tag_key = '${key}' LIMIT 1)`;
 }
 

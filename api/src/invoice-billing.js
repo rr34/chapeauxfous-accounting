@@ -10,6 +10,7 @@ const revision = { revision: invoiceId };
 const amount = z.number().int().min(0).max(99999999);
 const billInput = z.object({
   ...revision, posting_date: z.iso.date(), due_on: z.iso.date().nullable(),
+  description: z.string().trim().max(1000).nullable().optional(),
   line_ids: z.array(invoiceId).min(1).max(100),
 });
 const advanceInput = z.object({
@@ -84,7 +85,7 @@ export function createInvoiceBillingService(pool, invoices) {
         throw fail("Select completed lines with a positive total that are available to bill.");
       }
       const snapshot = await invoices.saveDraftInTransaction(db, owner, {
-        ...invoiceInput(source), posting_date: data.posting_date, due_on: data.due_on,
+        ...invoiceInput(source), description: data.description || null, posting_date: data.posting_date, due_on: data.due_on,
         lines: selected.map((line) => {
           const { id: _sourceLineId, ...fields } = lineInput(line);
           return fields;
