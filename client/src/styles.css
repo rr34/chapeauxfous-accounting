@@ -363,6 +363,10 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 
 .invoice-line-list > div + div { border-top: 2px solid #48584d; }
 .invoice-line-group { margin: 0; padding: .4rem .65rem; background: #e5ede1; }
+.invoice-line-display-options { align-items: center; }
+.invoice-line-display-options label { display: flex; align-items: center; }
+.invoice-line-display-options select, .invoice-line-display-options input[type="checkbox"] { width: auto; }
+.invoice-line-display-options input[type="checkbox"] { margin: 0; }
 .invoice-line-tools { grid-column: 2; display: flex; flex-wrap: wrap; align-items: end; gap: .35rem; }
 .invoice-line-tools label { max-width: 8rem; }
 .invoice-table-option { display: inline-flex; align-items: center; gap: .4rem; }

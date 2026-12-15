@@ -7,7 +7,9 @@ import { decimalToUnits, unitsToDecimal } from "./money";
 import type { Account } from "./types";
 
 export type PaymentMethods = "ach_only" | "card_only" | "card_and_ach";
-export type InvoiceWorkStatus = "planned" | "checklist" | "complete";
+const workStatuses = ["planned", "checklist", "complete", ""] as const;
+const workStatusLabels = { planned: "Planned", checklist: "Checklist", complete: "Complete", "": "No status" };
+export type InvoiceWorkStatus = Exclude<typeof workStatuses[number], "">;
 export type InvoiceLineBill = { id: string; number: number; status: string };
 export type EditableInvoiceLine = {
   key: string; description: string; amount: string; accountId?: number; receiptRef?: string | null; quantity?: string; unitPrice?: string;
@@ -108,7 +110,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, inv
   onChange: (fields: InvoiceDraftFields) => void; onClose: () => void; onSave: (event: FormEvent) => void;
 }) {
   const editable = !editLock;
-  const [order, setOrder] = useState<"manual" | "account" | "group">("manual");
+  const lineOrderId = useId();
+  const [order, setOrder] = useState<"manual" | "account" | "group" | "status">("manual");
   const [showPricing, setShowPricing] = useState(draft.lines.some((line) => line.quantity || line.unitPrice));
   const [bulkAccount, setBulkAccount] = useState("");
   const [bulkPrice, setBulkPrice] = useState("");
@@ -125,7 +128,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, inv
   const splitId = (line: EditableInvoiceLine) => line.accountId ?? (defaultAccount.length === 1 ? defaultAccount[0].id : undefined);
   const splitName = (line: EditableInvoiceLine) => accountNames.get(splitId(line) ?? 0) ?? "Default suspense account";
   const visibleLines = order === "manual" ? draft.lines : [...draft.lines].sort((left, right) =>
-    splitName(left).localeCompare(splitName(right)) || (splitId(left) ?? 0) - (splitId(right) ?? 0));
+    order === "status" ? workStatuses.indexOf(left.workStatus ?? "") - workStatuses.indexOf(right.workStatus ?? "")
+      : splitName(left).localeCompare(splitName(right)) || (splitId(left) ?? 0) - (splitId(right) ?? 0));
   const moveLine = (index: number, destination: number) => {
     const lines = [...draft.lines];
     const [line] = lines.splice(index, 1);
@@ -218,15 +222,17 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, inv
         <div className="invoice-line-heading"><h3>Invoice lines</h3>
           {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
         </div>
-        <div className="invoice-actions">
-          <label>Line order<select value={order} onChange={(event) => setOrder(event.target.value as typeof order)}>
+        <div className="invoice-actions invoice-line-display-options">
+          <label htmlFor={lineOrderId}>Line order</label>
+          <select id={lineOrderId} value={order} onChange={(event) => setOrder(event.target.value as typeof order)}>
             <option value="manual">Manual order</option><option value="account">Sort by split account</option>
             <option value="group">Group by split account</option>
-          </select></label>
-          {editable && order !== "manual" && <button type="button" className="secondary"
-            onClick={() => { onChange({ ...draft, lines: visibleLines }); setOrder("manual"); }}>Use this order</button>}
+            {!snapshot && <option value="status">Group by work status</option>}
+          </select>
           <label><input type="checkbox" checked={showPricing}
             onChange={(event) => setShowPricing(event.target.checked)} /> Quantity and unit price</label>
+          {editable && order !== "manual" && <button type="button" className="secondary"
+            onClick={() => { onChange({ ...draft, lines: visibleLines }); setOrder("manual"); }}>Use this order</button>}
         </div>
         {editable && showPricing && <div className="invoice-actions">
           <label>Change unit price for<select value={bulkAccount} onChange={(event) => setBulkAccount(event.target.value)}>
@@ -254,6 +260,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, inv
           return <div key={line.key}>
           {order === "group" && (index === 0 || splitId(line) !== splitId(visibleLines[index - 1]))
             && <h4 className="invoice-line-group">{splitName(line)}</h4>}
+          {order === "status" && (index === 0 || (line.workStatus ?? "") !== (visibleLines[index - 1].workStatus ?? ""))
+            && <h4 className="invoice-line-group">{workStatusLabels[line.workStatus ?? ""]}</h4>}
           <article className="invoice-line-card"
           key={line.key} id={`invoice-line-${line.key}`} tabIndex={-1}>
           <span className="invoice-line-number">{index + 1}.</span>
@@ -294,8 +302,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, inv
                 if (editable) setLine(line.key, { workStatus: status });
                 else onChangeSavedStatus?.(line.key, status);
               }}>
-              <option value="">No status</option><option value="planned">Planned</option>
-              <option value="checklist">Checklist</option><option value="complete">Complete</option>
+              <option value="">{workStatusLabels[""]}</option>
+              {workStatuses.filter(Boolean).map((status) => <option key={status} value={status}>{workStatusLabels[status]}</option>)}
             </select></label>
             {line.billedOn && <button type="button" className="link-button" disabled={dirty || !onOpenBill}
               onClick={() => onOpenBill?.(line.billedOn!.id)}>
