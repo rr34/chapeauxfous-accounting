@@ -115,8 +115,8 @@ export async function uploadInvoiceReceipt<T>(file: File, token: string): Promis
   return payload as T;
 }
 
-export async function downloadWorkListEstimate(invoiceId: string, token: string) {
-  const response = await fetch(`${apiBase}/invoice-work-lists/${invoiceId}/estimate.pdf`, {
+export async function downloadInvoiceEstimate(invoiceId: string, token: string) {
+  const response = await fetch(`${apiBase}/invoices/${invoiceId}/estimate.pdf`, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
   });
   if (!response.ok) throw new ApiError(response.status, await response.json().catch(() => ({})));

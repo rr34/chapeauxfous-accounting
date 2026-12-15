@@ -8,7 +8,7 @@ import { readProjectEstimateNotes, renderProjectEstimatePdf } from "../src/proje
 process.env.MYSQL_HOST = "127.0.0.1";
 process.env.MYSQL_USER = "test";
 process.env.MYSQL_DATABASE = "accounting_test";
-const { createInvoiceWorkListService } = await import("../src/invoice-work-list.js");
+const { createInvoiceBillingService } = await import("../src/invoice-billing.js");
 const { readInvoiceLines, postInvoiceLedger } = await import("../src/invoice-ledger.js");
 
 const listId = randomUUID();
@@ -22,25 +22,22 @@ const anchor = { invoice_id: listId, owner_person_id: 7, receivable_account_id: 
   payer_name: "Customer", payer_email: null, due_on: null, payment_methods: "ach_only", revision };
 const records = [
   { line_item_id: 71, source_id: completed, description: "Labor", account_id: 13, scale: 2,
-    amount_units: "-12500", invoice_quantity_millionths: "2500000", invoice_unit_price_minor: "5000" },
-  { line_item_id: 72, source_id: planned, description: "Materials", account_id: 14, scale: 2, amount_units: "-2100" },
+    amount_units: "-12500", work_status: "complete", invoice_quantity_millionths: "2500000", invoice_unit_price_minor: "5000" },
+  { line_item_id: 72, source_id: planned, description: "Materials", account_id: 14, scale: 2, amount_units: "-2100", work_status: "planned" },
 ];
 
-test("preparing a bill moves the original completed posting and preserves the still-planned work", async () => {
+test("billing copies the selected work and links its original line without moving it", async () => {
   const events = [];
-  const moved = [];
+  const sourceLines = records.map((line) => ({ ...line }));
   const db = {
     async beginTransaction() { events.push("begin"); },
     async commit() { events.push("commit"); },
     async rollback() { events.push("rollback"); },
     release() {},
     async query(sql, params) {
-      if (sql.includes("INSERT INTO tags")) return [{ insertId: 111 }];
-      if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: "draft" }]];
-      if (sql.includes("FROM xrates")) return [[]];
-      assert.match(sql, /FROM line_items/);
-      const values = params[0] === 42 ? ["2100", "-2100"] : ["12500", "-12500"];
-      return [values.map((value) => ({ account_owner_person_id: 7, account_currency_id: 1, amount_units: value, value_units: value }))];
+      assert.match(sql, /INSERT INTO tags/);
+      if (params[1] === "accounting.invoice.work_bill") assert.equal(params[2], billId);
+      return [{ insertId: 111 }];
     },
     async execute(sql, params) {
       if (sql.includes("SELECT * FROM accounting_invoices")) return [[params[1] === listId ? anchor
@@ -48,31 +45,36 @@ test("preparing a bill moves the original completed posting and preserves the st
       if (sql.startsWith("SELECT transaction_id, TransactionDate")) {
         return [[{ transaction_id: 42, TransactionState: "draft", work_list_id: listId, work_role: "work" }]];
       }
-      if (sql.includes("JOIN accounting_invoices i")) return [[{ ...anchor, work_role: "work" }]];
-      if (sql.startsWith("SELECT item.tagged_line_item_id")) return [[{ tagged_line_item_id: 71, tag_value: "complete" }]];
       if (sql.startsWith("SELECT li.line_item_id, li.reconciliation_state")) return [[]];
-      if (sql.startsWith("SELECT li.line_item_id, li.source_id")) return [records];
-      if (sql.startsWith("UPDATE line_items SET transaction_id")) moved.push(params);
-      if (sql.startsWith("UPDATE line_items SET amount_units")) assert.deepEqual(params, ["2100", "2100", 42, 11]);
+      if (sql.startsWith("SELECT li.line_item_id, li.source_id")) return [sourceLines];
+      assert.doesNotMatch(sql, /^(UPDATE|DELETE).*line_items /, "the original postings stay in the source invoice");
+      if (sql.startsWith("INSERT INTO lineitems_tags_join")) {
+        assert.deepEqual(params, [71, 111]);
+        sourceLines[0].bill_id = billId;
+        sourceLines[0].bill_status = "draft";
+        events.push("link source line");
+      }
       return [{ affectedRows: 1 }];
     },
   };
-  const service = createInvoiceWorkListService({ getConnection: async () => db }, {
+  const service = createInvoiceBillingService({ getConnection: async () => db }, {
     async saveDraftInTransaction(connection, owner, input) {
       assert.equal(connection, db);
       assert.equal(owner, 7);
       assert.deepEqual(input.lines.map((line) => [line.id, line.amount_minor, line.pricing]), [
-        [completed, 12500, { quantity_millionths: 2500000, unit_price_minor: 5000 }],
+        [undefined, 12500, { quantity_millionths: 2500000, unit_price_minor: 5000 }],
       ]);
+      events.push("create snapshot");
       return { id: billId };
     },
   });
   const request = { revision, posting_date: date, due_on: null, line_ids: [completed] };
   assert.deepEqual(await service.bill(7, listId, request), { invoiceId: billId });
-  assert.deepEqual(moved, [[52, 71, 42]]);
-  assert.deepEqual(events, ["begin", "commit"]);
-  await assert.rejects(service.bill(7, listId, { ...request, line_ids: [planned] }), /Select completed, unbilled/);
-  assert.equal(events.at(-1), "rollback");
+  assert.deepEqual(events, ["begin", "create snapshot", "link source line", "commit"]);
+  assert.equal(sourceLines[1].bill_id, undefined);
+  await assert.rejects(service.bill(7, listId, request), /available to bill/);
+  await assert.rejects(service.bill(7, listId, { ...request, line_ids: [planned] }), /available to bill/);
+  assert.deepEqual(events.slice(-4), ["begin", "rollback", "begin", "rollback"]);
 });
 
 test("the unbilled draft cannot be posted as a single invoice", async () => {
@@ -135,7 +137,7 @@ test("recording an advance rolls back the charge if the receipt cannot be saved"
         amount_units: value, value_units: value }))];
     },
   };
-  const service = createInvoiceWorkListService({ getConnection: async () => db }, {
+  const service = createInvoiceBillingService({ getConnection: async () => db }, {
     async saveDraftInTransaction(connection, owner, input) {
       assert.equal(connection, db);
       assert.equal(owner, 7);

@@ -3,6 +3,15 @@ import { findOrCreateTag } from "./accounting.js";
 export const workListTag = "accounting.invoice.work_list";
 export const workRoleTag = "accounting.invoice.work_role";
 export const workStatusTag = "accounting.invoice.work_status";
+export const workBillTag = "accounting.invoice.work_bill";
+export const workSourceTag = "accounting.invoice.work_source";
+export const invoiceWorkStatuses = ["planned", "checklist", "complete"];
+
+export function invoiceLineTagSql(key) {
+  return `(SELECT tag.tag_value FROM lineitems_tags_join link JOIN tags tag USING (tag_id)
+    WHERE link.tagged_line_item_id = li.line_item_id AND tag.owner_person_id = a.owner_person_id
+      AND tag.tag_key = '${key}' LIMIT 1)`;
+}
 
 export function invoiceWorkTagSql(key, transaction = "transactions") {
   return `(SELECT tag.tag_value FROM transactions_tags_join link JOIN tags tag USING (tag_id)
@@ -15,6 +24,7 @@ export async function setInvoiceWorkTag(db, owner, kind, id, key, value) {
   const column = kind === "transaction" ? "tagged_transaction_id" : "tagged_line_item_id";
   await db.execute(`DELETE link FROM ${table} link JOIN tags tag USING (tag_id)
     WHERE link.${column} = ? AND tag.owner_person_id = ? AND tag.tag_key = ?`, [id, owner, key]);
+  if (value == null) return;
   const tagId = await findOrCreateTag(db, owner, key, value);
   await db.execute(`INSERT INTO ${table} (${column}, tag_id) VALUES (?, ?)`, [id, tagId]);
 }

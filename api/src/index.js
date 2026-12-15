@@ -7,7 +7,7 @@ import { createApiToken, listApiTokens, revokeApiToken } from "./api-tokens.js";
 import { mountAccountingMcp } from "./mcp.js";
 import { z } from "zod";
 import { createInvoiceService, invoiceAccountId, invoiceEditorDraft, invoiceId, invoiceIssue, invoiceReceiptAssignments, invoiceTableQuery, stripeBrowserKey, stripeInvoiceId } from "./invoices.js";
-import { createInvoiceWorkListService } from "./invoice-work-list.js";
+import { createInvoiceBillingService } from "./invoice-billing.js";
 import { invoicePdfFilename, renderInvoicePdf } from "./invoice-pdf.js";
 import { invoicePaymentInput } from "./invoice-payments.js";
 import { readLedgerInvoiceLinks } from "./invoice-ledger.js";
@@ -94,7 +94,7 @@ mountAccountingMcp(app, {
   artifactRawBodyParser: express.raw({ type: "application/octet-stream", limit: ARTIFACT_UPLOAD_MAX_CHUNK_BYTES }),
 });
 const invoices = createInvoiceService(pool);
-const workLists = createInvoiceWorkListService(pool, invoices);
+const invoiceBilling = createInvoiceBillingService(pool, invoices);
 app.get("/api/payments/stripe/oauth/callback", async (req, res) => {
   const destination = new URL("/", clientOrigin);
   const result = new URLSearchParams();
@@ -128,7 +128,7 @@ function invoiceRoute(operation, respond = (res, result) => res.json(result)) {
         return res.status(400).json({ error: "INVALID_INVOICE_INPUT",
           message: error.issues.map(({ path, message }) => `${path.join(".")}: ${message}`).join(". ") });
       }
-      if (["INVOICE_PDF_BROWSER_UNAVAILABLE", "INVOICE_WORK_LIST_ERROR"].includes(error.code)) {
+      if (["INVOICE_PDF_BROWSER_UNAVAILABLE", "INVOICE_BILLING_ERROR"].includes(error.code)) {
         return res.status(error.status).json({ error: error.code, message: error.message });
       }
       next(error);
@@ -141,21 +141,16 @@ app.post("/api/payments/stripe/connect", ...invoiceRoute((owner, req) =>
   invoices.beginConnect(owner, stripeBrowserKey.parse(req.body?.browserKey))));
 app.post("/api/payments/stripe/complete", ...invoiceRoute((owner, req) =>
   invoices.completeConnect(owner, z.string().max(2000).parse(req.body?.completionCode), req.body?.browserKey)));
-const workListPath = "/api/invoice-work-lists";
-const workListDetail = `${workListPath}/:id`;
-const workListId = (req) => invoiceId.parse(req.params.id);
-app.get(workListPath, ...invoiceRoute(async (owner) => ({ objects: await workLists.list(owner) })));
-app.post(`${workListDetail}/start`, ...invoiceRoute((owner, req) => workLists.start(owner, workListId(req))));
-app.get(workListDetail, ...invoiceRoute((owner, req) => workLists.read(owner, workListId(req))));
-app.post(`${workListDetail}/work`, ...invoiceRoute((owner, req) => workLists.saveWork(owner, workListId(req), req.body)));
-app.patch(`${workListDetail}/work/:lineId/state`, ...invoiceRoute((owner, req) =>
-  workLists.setWorkState(owner, workListId(req), invoiceId.parse(req.params.lineId), req.body)));
-app.delete(`${workListDetail}/work/:lineId`, ...invoiceRoute((owner, req) =>
-  workLists.removeWork(owner, workListId(req), invoiceId.parse(req.params.lineId), req.body)));
-app.post(`${workListDetail}/order`, ...invoiceRoute((owner, req) => workLists.setOrder(owner, workListId(req), req.body)));
-app.post(`${workListDetail}/bill`, ...invoiceRoute((owner, req) => workLists.bill(owner, workListId(req), req.body)));
-app.post(`${workListDetail}/advance`, ...invoiceRoute((owner, req) => workLists.recordAdvance(owner, workListId(req), req.body)));
-app.get(`${workListDetail}/estimate.pdf`, ...invoiceRoute((owner, req) => workLists.estimate(owner, workListId(req)),
+const routeInvoiceId = (req) => invoiceId.parse(req.params.id);
+app.post("/api/invoices/:id/bill-lines", ...invoiceRoute((owner, req) => invoiceBilling.bill(owner, routeInvoiceId(req), req.body)));
+app.post("/api/invoices/:id/continue-work", ...invoiceRoute((owner, req) => invoiceBilling.continueWork(owner, routeInvoiceId(req), req.body)));
+app.patch("/api/invoices/:id/line-status/:lineId", ...invoiceRoute((owner, req) =>
+  invoiceBilling.updateLineStatus(owner, routeInvoiceId(req), invoiceId.parse(req.params.lineId), req.body)));
+app.delete("/api/invoices/:id/billing-draft", ...invoiceRoute((owner, req) => invoiceBilling.discardBill(owner, routeInvoiceId(req), req.body)));
+
+app.post("/api/invoices/:id/record-advance", ...invoiceRoute((owner, req) =>
+  invoiceBilling.recordAdvance(owner, routeInvoiceId(req), req.body)));
+app.get("/api/invoices/:id/estimate.pdf", ...invoiceRoute((owner, req) => invoiceBilling.estimate(owner, routeInvoiceId(req)),
   (res, bytes) => res.type("application/pdf").attachment("estimate.pdf").set("X-Content-Type-Options", "nosniff").send(bytes)));
 
 app.get("/api/invoices", ...invoiceRoute((owner, req) => invoices.list(owner, {

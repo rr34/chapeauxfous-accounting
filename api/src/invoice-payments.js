@@ -105,16 +105,7 @@ export async function findInvoicePaymentCredits(db, row, ar, text, transactionId
 }
 
 export async function readInvoicePayments(db, invoiceId) {
-  return readPaymentHistory(db, "p.invoice_id = ?", [invoiceId]);
-}
-
-export async function readWorkListPayments(db, invoiceIds) {
-  if (!invoiceIds.length) return [];
-  return readPaymentHistory(db, `p.invoice_id IN (${invoiceIds.map(() => "?").join(", ")})`, invoiceIds, true);
-}
-
-async function readPaymentHistory(db, condition, params, includeInvoice = false) {
-  const [rows] = await db.execute(`SELECT p.payment_id, p.amount_minor, p.invoice_id, li.transaction_id, t.TransactionDate,
+  const [rows] = await db.execute(`SELECT p.payment_id, p.amount_minor, li.transaction_id, t.TransactionDate,
       COALESCE(NULLIF(TRIM(li.memo), ''), NULLIF(TRIM(t.description), '')) AS description,
       receiving.account_id AS receiving_account_id, receiving.AccountName AS receiving_account_name
     FROM accounting_invoice_payments p
@@ -125,14 +116,13 @@ async function readPaymentHistory(db, condition, params, includeInvoice = false)
     LEFT JOIN accounts receiving ON receiving.account_id = deposit.account_id
       AND receiving.owner_person_id = t.owner_person_id AND receiving.AccountType = 'asset'
       AND receiving.is_suspense = 0 AND receiving.is_placeholder = 0
-    WHERE ${condition}
-    ORDER BY t.TransactionDate, p.created_at, p.payment_id, receiving.account_id`, params);
+    WHERE p.invoice_id = ?
+    ORDER BY t.TransactionDate, p.created_at, p.payment_id, receiving.account_id`, [invoiceId]);
   const payments = new Map();
   for (const row of rows) {
     if (!payments.has(row.payment_id)) {
       payments.set(row.payment_id, {
         id: row.payment_id, amountMinor: Number(row.amount_minor), transactionId: Number(row.transaction_id),
-        ...(includeInvoice ? { invoiceId: row.invoice_id } : {}),
         date: row.TransactionDate, description: row.description ?? null, receivingAccounts: new Map(),
       });
     }

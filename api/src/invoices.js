@@ -12,6 +12,8 @@ import { validateInvoiceReceiptRefs } from "./invoice-receipts.js";
 import { findInvoicePaymentCredits, invoiceMinorToLedgerUnits, invoicePaymentInput, linkInvoiceDeposit, linkInvoicePayment, previewInvoiceDeposit,
   ledgerUnitsToInvoiceMinor, paymentReceivable, readInvoicePayments, recordInvoicePayment } from "./invoice-payments.js";
 
+import { invoiceWorkStatuses, invoiceWorkTagSql, workListTag, workRoleTag } from "./invoice-work-tags.js";
+
 const policies = {
   ach_only: ["us_bank_account"],
   card_only: ["card"],
@@ -99,11 +101,16 @@ function validateLinePricing(lines) {
     }
   }
 }
-export const invoiceEditorDraft = invoiceDraft.extend({ posting_date: z.iso.date().optional() });
+export const invoiceWorkStatus = z.enum(invoiceWorkStatuses);
+const invoiceEditorLine = invoiceDraft.shape.lines.element.extend({ work_status: invoiceWorkStatus.nullable().optional() });
+export const invoiceEditorDraft = invoiceDraft.extend({
+  posting_date: z.iso.date().optional(),
+  lines: z.array(invoiceEditorLine).min(1).max(100),
+});
 const invoiceEdit = invoiceEditorDraft.extend({
   revision: invoiceId,
   receivable_account_id: invoiceAccountId.nullable().optional(),
-  lines: z.array(invoiceDraft.shape.lines.element.extend({
+  lines: z.array(invoiceEditorLine.extend({
     id: invoiceId.optional(),
     account_id: invoiceAccountId.nullable().optional(),
     description: z.string().trim().max(1000),
@@ -162,6 +169,7 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
   const invoiceNumber = Number(row.invoice_number);
   const formatter = new Intl.NumberFormat("en", { style: "currency", currency: row.currency });
   const total = formatter.format(Number(row.amount_minor) / (10 ** formatter.resolvedOptions().maximumFractionDigits));
+  const linkedInvoices = includeLines && transaction?.work_list_id ? await relatedInvoices(db, row, transaction.work_list_id) : undefined;
   return {
     id, invoiceNumber, sourceRef: `accounting://invoices/${id}`,
     displayName: `#${invoiceNumber} · ${row.payer_name ?? "Payer not set"} · ${total}`,
@@ -177,6 +185,8 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
     ...(includePdfDate ? { pdfDate: (posting?.TransactionDate ?? row.sent_at ?? row.created_at)?.slice(0, 10) ?? null } : {}),
     ...(includeLines ? {
       ...(transaction?.work_list_id ? { workListId: transaction.work_list_id, workListRole: transaction.work_role } : {}),
+      ...(transaction?.work_source_id ? { billingSourceId: transaction.work_source_id } : {}),
+      ...(linkedInvoices?.length ? { linkedInvoices } : {}),
       hasReconciledLines: Boolean(Number(transaction?.has_reconciled_lines)),
       postingDate: transaction?.TransactionDate ?? null,
       postingTransactionId: posting ? Number(posting.transaction_id) : null,
@@ -187,6 +197,8 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
         id: line.invoice_line_id, sourceRef: `accounting://invoice-lines/${line.invoice_line_id}`,
         position: line.position, description: line.description, amountMinor: Number(line.amount_minor),
         accountId: Number(line.account_id), receiptRef: line.receipt_ref,
+        ...(line.work_status ? { workStatus: line.work_status } : {}),
+        ...(line.bill_id ? { billedOn: { id: line.bill_id, number: Number(line.bill_number), status: line.bill_status } } : {}),
         ...(line.invoice_quantity_millionths != null ? {
           quantityMillionths: Number(line.invoice_quantity_millionths), unitPriceMinor: Number(line.invoice_unit_price_minor),
         } : {}),
@@ -195,6 +207,29 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
       })),
     } : {}),
   };
+}
+
+async function relatedInvoices(db, row, listId) {
+  const [rows] = await db.execute(`SELECT i.invoice_id, i.invoice_number, i.invoice_status, i.amount_minor,
+    i.amount_paid_minor, i.amount_remaining_minor, transactions.TransactionState,
+    ${invoiceWorkTagSql(workRoleTag)} AS work_role
+    FROM tags tag JOIN transactions_tags_join link USING (tag_id)
+    JOIN transactions ON transactions.transaction_id = link.tagged_transaction_id
+    JOIN accounting_invoices i ON i.ledger_transaction_id = transactions.transaction_id
+    WHERE tag.owner_person_id = ? AND tag.tag_key = ? AND tag.tag_value = ?
+      AND i.owner_person_id = ? AND i.invoice_id <> ? ORDER BY i.invoice_number`,
+  [row.owner_person_id, workListTag, listId, row.owner_person_id, row.invoice_id]);
+  return rows.map((item) => ({
+    id: item.invoice_id, number: Number(item.invoice_number), status: item.invoice_status, role: item.work_role,
+    amountMinor: Number(item.amount_minor), paidMinor: Number(item.amount_paid_minor),
+    outstandingMinor: item.invoice_status === "open" ? Number(item.amount_remaining_minor ?? item.amount_minor) : 0,
+  }));
+}
+
+function assertSnapshotEditable(transaction) {
+  if (transaction?.work_role === "snapshot") {
+    throw fail("This bill keeps the details captured from the selected lines.", "INVOICE_SNAPSHOT_LOCKED");
+  }
 }
 
 function sendPending(row) {
@@ -436,7 +471,7 @@ export function createInvoiceService(pool, {
         }
         const transaction = await invoiceTransaction(db, row, true);
         if (sourcePosting.work_role === "advance" && sourcePosting.work_list_id !== transaction?.work_list_id) {
-          throw fail("Choose an advance from this running invoice.", "INVOICE_ADVANCE_UNAVAILABLE");
+          throw fail("Choose an advance linked to this invoice.", "INVOICE_ADVANCE_UNAVAILABLE");
         }
         const lines = await readInvoiceLines(db, row, transaction, true);
         const includesWork = lines.some((line) => line.account_type === "income"
@@ -492,7 +527,7 @@ export function createInvoiceService(pool, {
       if (advance) await getRow(db, owner, advance.sourceInvoiceId, true);
       const posting = await invoicePosting(db, row, true);
       if (!posting) throw fail("The invoice has no posted ledger transaction.", "INVOICE_RETURN_TO_DRAFT_LOCKED");
-      if (posting.work_role === "bill") throw fail("Running invoice bills retain their posted work.", "INVOICE_RETURN_TO_DRAFT_LOCKED");
+      if (["bill", "snapshot"].includes(posting.work_role)) throw fail("The bill retains its posted work.", "INVOICE_RETURN_TO_DRAFT_LOCKED");
       const [[payment]] = await db.execute(`SELECT payment_id FROM accounting_invoice_payments
         WHERE invoice_id = ? LIMIT 1 FOR UPDATE`, [id]);
       if (payment || Number(row.amount_paid_minor) !== 0) {
@@ -629,6 +664,7 @@ export function createInvoiceService(pool, {
       requireInvoiceCurrency(row, data.currency);
       await validateInvoiceReceiptRefs(db, owner, data.lines.map((line) => line.receipt_ref));
       const transaction = await invoiceTransaction(db, row, true);
+      assertSnapshotEditable(transaction);
       existing = await readInvoiceLines(db, row, transaction, true);
       if (data.lines.length < existing.length) {
         throw fail("Keep the existing lines in their original positions.", "INVOICE_LINE_REMOVAL_UNSUPPORTED", 400);
@@ -648,7 +684,7 @@ export function createInvoiceService(pool, {
     return withPoolTransaction(pool, (db) => saveDraftInTransaction(db, owner, input, options));
   }
 
-  async function saveEditsInTransaction(db, owner, id, input, { workList = false } = {}) {
+  async function saveEditsInTransaction(db, owner, id, input) {
     const data = invoiceEdit.parse(input);
     validateLinePricing(data.lines);
     const exactTotal = data.lines.reduce((sum, line) => sum + BigInt(line.amount_minor), 0n);
@@ -663,8 +699,9 @@ export function createInvoiceService(pool, {
     requireInvoiceCurrency(row, data.currency);
     assertAdvanceInvoiceEditable(row);
     const transaction = await invoiceTransaction(db, row, true);
-    if (transaction?.work_role === "bill" && transaction.TransactionState === "posted" && !workList) {
-      throw fail("The billing batch preserves its selected work. Edit unbilled lines in the running invoice.", "INVOICE_BILLING_BATCH_LOCKED");
+    assertSnapshotEditable(transaction);
+    if (transaction?.work_role === "bill" && transaction.TransactionState === "posted") {
+      throw fail("The billing batch preserves its selected work. Add new lines through the original invoice.", "INVOICE_BILLING_BATCH_LOCKED");
     }
     const posted = transaction?.TransactionState === "posted";
     if (transaction) await assertInvoiceLinesUnreconciled(db, transaction, true);
@@ -679,6 +716,9 @@ export function createInvoiceService(pool, {
     }
     const retained = new Set(ids);
     const removed = lines.filter((line) => !retained.has(line.invoice_line_id));
+    if (removed.some((line) => line.bill_id && line.bill_status !== "void")) {
+      throw fail("Keep lines linked to an active bill.", "INVOICE_BILLED_LINE_LOCKED");
+    }
     const existing = data.lines.map((line) => known.get(line.id));
     await validateInvoiceReceiptRefs(db, owner, data.lines.map((line) => line.receipt_ref));
     const paid = Number(row.amount_paid_minor);
@@ -734,6 +774,7 @@ export function createInvoiceService(pool, {
       if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
       assertAdvanceInvoiceEditable(row);
       const transaction = await invoiceTransaction(db, row, true);
+      assertSnapshotEditable(transaction);
       const posting = transaction?.TransactionState === "posted" ? transaction : null;
       const dueOn = editedDueDate(row, data.due_on);
       if (sendPending(row) && !posting) {
@@ -794,6 +835,7 @@ export function createInvoiceService(pool, {
       const row = await getRow(db, owner, id, true);
       if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before attaching receipts.", "INVOICE_REVISION_CONFLICT");
       const transaction = await invoiceTransaction(db, row, true);
+      assertSnapshotEditable(transaction);
       const lines = await readInvoiceLines(db, row, transaction, true);
       const ownIds = new Map(lines.map((line) => [line.invoice_line_id, line.line_item_id]));
       if (new Set(data.lines.map((line) => line.invoice_line_id)).size !== data.lines.length
@@ -817,10 +859,12 @@ export function createInvoiceService(pool, {
       if (row.revision !== data.revision) {
         throw fail("The invoice changed. Reopen it before editing.", "INVOICE_REVISION_CONFLICT");
       }
+      const transaction = await invoiceTransaction(db, row, true);
+      assertSnapshotEditable(transaction);
       const dueOn = editedDueDate(row, data.due_on);
       if (data.posting_date != null) assertAdvanceInvoiceEditable(row);
       const postingChanged = data.posting_date != null
-        && await updateInvoiceLedgerDate(db, row, await invoicePosting(db, row, true), data.posting_date);
+        && await updateInvoiceLedgerDate(db, row, transaction?.TransactionState === "posted" ? transaction : null, data.posting_date);
       if (postingChanged || dueOn !== (row.due_on ?? null)) {
         await db.execute("UPDATE accounting_invoices SET revision = ?, due_on = ? WHERE owner_person_id = ? AND invoice_id = ?",
           [randomUUID(), dueOn, owner, id]);
@@ -839,6 +883,7 @@ export function createInvoiceService(pool, {
       if (row.stripe_invoice_id || row.invoice_status !== "paid") {
         throw fail("Recipient correction is available for locally paid invoices.", "INVOICE_PAYER_LOCKED");
       }
+      assertSnapshotEditable(await invoiceTransaction(db, row, true));
       assertAdvanceInvoiceEditable(row);
       const dueOn = editedDueDate(row, payer.due_on);
       if (payer.posting_date != null) {
@@ -1032,6 +1077,9 @@ export function createInvoiceService(pool, {
   async function prepareSend(owner, id) {
     const row = await getRow(pool, owner, id);
     assertCanSend(row);
+    if ((await invoiceTransaction(pool, row))?.work_role === "work") {
+      throw fail("Prepare a bill from selected completed lines before sending.", "INVOICE_WORK_LIST_POSTING");
+    }
     if (!row.payer_name || !row.payer_email || !row.due_on || !Number(row.amount_minor)
       || stripeDate(row.due_on, true) <= Date.now() / 1000) {
       throw fail("Set a payer name, email, current or future due date, and positive total.", "INVOICE_INCOMPLETE");
@@ -1072,7 +1120,7 @@ export function createInvoiceService(pool, {
           if (!await invoicePosting(db, row)) {
             const draft = await invoiceTransaction(db, row, true);
             if (draft?.work_role === "work") {
-              throw fail("Select completed lines in the running invoice to bill them.", "INVOICE_WORK_LIST_POSTING");
+              throw fail("Prepare a bill from selected completed lines in the invoice editor.", "INVOICE_WORK_LIST_POSTING");
             }
             if (!draft || draft.TransactionState !== "draft") {
               throw fail("The invoice has no draft ledger transaction.", "INVOICE_POSTING_TOTAL_INVALID", 400);
@@ -1205,6 +1253,6 @@ export function createInvoiceService(pool, {
 
   const readSavedInvoice = (owner, id) => withPoolTransaction(pool, async (db) =>
     invoiceObject(db, await getRow(db, owner, id), { includePdfDate: true }));
-  return { saveDraft, saveDraftInTransaction, saveEdits, saveEditsInTransaction, issue, advanceOptions, returnToDraft, paymentCredits, paymentDeposit, applyPayment, applyPaymentInTransaction, unapplyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
+  return { saveDraft, saveDraftInTransaction, saveEdits, issue, advanceOptions, returnToDraft, paymentCredits, paymentDeposit, applyPayment, applyPaymentInTransaction, unapplyPayment, assignAccounts, assignReceipts, changeDates, correctPaidPayer, readSavedInvoice,
     list, listTable, pastPayers, connectionStatus, beginConnect, finishConnect, completeConnect, prepareSend, send, adopt, webhook };
 }
