@@ -7,6 +7,26 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0040: remove-project-log-and-add-invoice-contact-reference
+-- Stop Accounting writers before applying. Keep existing invoices, ledger
+-- transactions, lines, and payment allocations, including unposted drafts.
+ALTER TABLE accounting_invoices
+  ADD COLUMN IF NOT EXISTS payer_contact_ref VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL
+    COMMENT 'Optional opaque reference to the invoice payer in an external contact provider.';
+
+ALTER TABLE transactions
+  DROP FOREIGN KEY IF EXISTS transactions_project_fk,
+  DROP COLUMN IF EXISTS project_id;
+
+ALTER TABLE line_items DROP COLUMN IF EXISTS work_status;
+DROP TABLE IF EXISTS accounting_projects;
+
+DELETE FROM tags
+WHERE BINARY tag_key IN ('accounting.invoice.work_list', 'accounting.invoice.work_role',
+  'accounting.invoice.work_status', 'accounting.invoice.work_bill', 'accounting.invoice.work_source',
+  'accounting.invoice.work_moved');
+-- end migration 0040
+
 -- migration 0039: project-transaction-membership
 CREATE TABLE IF NOT EXISTS accounting_projects (
   project_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY COMMENT 'Stable project ID.',

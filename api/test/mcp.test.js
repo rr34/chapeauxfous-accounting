@@ -734,6 +734,10 @@ test("the MCP exposes scoped tool and object contracts", async () => {
   const createAccountTool = tools.tools.find((tool) => tool.name === "create_account");
   assert.equal(createAccountTool.annotations.readOnlyHint, false);
   const createInvoiceTool = tools.tools.find((tool) => tool.name === "create_invoice");
+  const contactRefSchema = createInvoiceTool.inputSchema.properties.payer_contact_ref;
+  assert.equal(contactRefSchema.anyOf.find((variant) => variant.type === "string").maxLength, 512);
+  assert.match(contactRefSchema.description, /opaque external contact reference/i);
+  assert.equal(Object.hasOwn(createInvoiceTool.inputSchema.properties.lines.items.properties, "work_status"), false);
   const pricingSchema = createInvoiceTool.inputSchema.properties.lines.items.properties.pricing;
   const priceObject = pricingSchema.anyOf.find((variant) => variant.type === "object");
   assert.equal(priceObject.properties.quantity_millionths.type, "integer");

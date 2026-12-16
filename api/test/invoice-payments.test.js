@@ -134,7 +134,7 @@ test("issuing a draft with an existing deposit is atomic and leaves only the bal
     async execute(sql, args) {
       if (sql.startsWith("SELECT * FROM accounting_invoices")) return [[{ ...state.row }]];
       if (sql.startsWith("SELECT transaction_id, TransactionDate")) {
-        return [[{ transaction_id: 42, TransactionState: state.status, TransactionDate: date, work_role: "snapshot" }]];
+        return [[{ transaction_id: 42, TransactionState: state.status, TransactionDate: date }]];
       }
       if (sql.includes("li.invoice_receipt_ref")) return [[workLines[1]]];
       if (sql.includes("FROM accounts a JOIN currencies")) return [[{ account_id: 2, account_currency_id: 1, scale: 2 }]];

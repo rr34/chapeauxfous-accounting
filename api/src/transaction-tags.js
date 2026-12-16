@@ -1,7 +1,7 @@
 import { findOrCreateTag } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
 
-const editableTag = "tag.tag_key NOT LIKE 'accounting.question.%' AND tag.tag_key NOT LIKE 'accounting.invoice.work_%'";
+const editableTag = "tag.tag_key NOT LIKE 'accounting.question.%'";
 export const recurrenceTagKey = "accounting.recurrence";
 export const recurrenceScheduleSql = "tag.recurrence_cadence IS NOT NULL AND tag.recurrence_anchor_date IS NOT NULL";
 const recurrenceSeriesTag = `(tag.tag_key <> '${recurrenceTagKey}' OR (${recurrenceScheduleSql}))`;

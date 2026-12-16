@@ -1,20 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createTransaction, invoicePostingSource, validateTransaction } from "./accounting.js";
-import { ensureInvoiceProject, invoiceLineTagSql, invoiceWorkTagSql, tagWorkInvoice, workBillTag, workMovedTag, workRoleTag, workSourceTag } from "./invoice-work-tags.js";
 import { invoiceMinorToLedgerUnits, ledgerUnitsToInvoiceMinor } from "./invoice-payments.js";
 
-export async function invoiceTransaction(db, row, lock = false, { legacySchema = false } = {}) {
+export async function invoiceTransaction(db, row, lock = false) {
   if (row.ledger_transaction_id == null) return null;
   const [[transaction]] = await db.execute(`SELECT transaction_id, TransactionDate, TransactionState,
     EXISTS (SELECT 1 FROM line_items li WHERE li.transaction_id = transactions.transaction_id
-      AND li.reconciliation_state = 'reconciled') AS has_reconciled_lines
-    ${legacySchema ? "" : `, project_id AS work_list_id, ${invoiceWorkTagSql(workRoleTag)} AS work_role, ${invoiceWorkTagSql(workSourceTag)} AS work_source_id, ${invoiceWorkTagSql(workMovedTag)} AS moved_work`}
-    FROM transactions
+      AND li.reconciliation_state = 'reconciled') AS has_reconciled_lines FROM transactions
     WHERE owner_person_id = ? AND transaction_id = ?${lock ? " FOR UPDATE" : ""}`,
   [row.owner_person_id, row.ledger_transaction_id]);
   if (!transaction) throw new Error("Invoice ledger transaction is missing.");
-  if (!transaction.work_role && transaction.work_list_id === row.invoice_id
-    && transaction.TransactionState === "draft" && !row.stripe_invoice_id) transaction.work_role = "work";
   return transaction;
 }
 
@@ -53,15 +48,11 @@ export async function readInvoiceLines(db, row, transaction, lock = false, { leg
   const [lines] = await db.execute(`SELECT li.line_item_id, li.source_id, li.memo AS description,
       li.account_id, li.amount_units, li.reconciliation_state, li.invoice_receipt_ref AS receipt_ref, c.scale,
       a.AccountType AS account_type, a.archived_at, a.is_suspense, a.is_placeholder
-      ${legacyOrder ? "" : `, li.invoice_quantity_millionths, li.invoice_unit_price_minor,
-        li.work_status, bill.invoice_id AS bill_id,
-        bill.invoice_number AS bill_number, bill.invoice_status AS bill_status`}
+      ${legacyOrder ? "" : `, li.invoice_quantity_millionths, li.invoice_unit_price_minor`}
       ${Number(row.advance_drawn_minor) > 0 ? `, (SELECT SUM(i.advance_amount_minor) FROM accounting_invoices i
         WHERE i.advance_source_line_item_id = li.line_item_id) AS advance_drawn_minor` : ""}
     FROM line_items li JOIN accounts a USING (account_id)
     JOIN currencies c ON c.currency_id = a.account_currency_id
-    ${legacyOrder ? "" : `LEFT JOIN accounting_invoices bill ON bill.owner_person_id = a.owner_person_id
-      AND bill.invoice_id = ${invoiceLineTagSql(workBillTag)}`}
     WHERE li.transaction_id = ? AND li.account_id <> ?
     ORDER BY ${legacyOrder ? "" : "li.invoice_position IS NULL, li.invoice_position, "}li.line_item_id${lock ? " FOR UPDATE" : ""}`,
   [transaction.transaction_id, row.receivable_account_id]);
@@ -71,11 +62,11 @@ export async function readInvoiceLines(db, row, transaction, lock = false, { leg
   }));
 }
 
-export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = [], postingDate, projectId) {
-  return saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, undefined, projectId);
+export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = [], postingDate) {
+  return saveInvoiceLedger(db, row, accounts, lines, existing, postingDate);
 }
 
-export async function saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, edit, projectId) {
+export async function saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, edit) {
   const owner = Number(row.owner_person_id);
   const units = (amount) => String(invoiceMinorToLedgerUnits(amount, row.currency, accounts.scale));
   const description = `Invoice #${row.invoice_number}${row.payer_name ? ` · ${row.payer_name}` : ""}`;
@@ -99,10 +90,6 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
       await db.execute(`UPDATE line_items SET invoice_position = ? WHERE transaction_id = ? AND ${where}`,
       [index + 1, transactionId, identity]);
     }
-    if (input.work_status !== undefined && input.work_status !== (previous?.work_status ?? null)) {
-      await db.execute(`UPDATE line_items SET work_status = ? WHERE transaction_id = ? AND ${where}`,
-        [input.work_status, transactionId, identity]);
-    }
     if (pricing || clearPrice) {
       await db.execute(`UPDATE line_items SET invoice_quantity_millionths = ?, invoice_unit_price_minor = ?
         WHERE transaction_id = ? AND ${where}`,
@@ -123,9 +110,6 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
         [line.receiptRef, transactionId, line.sourceId]);
     }
     for (const index of lines.keys()) await savePresentation(transactionId, index);
-    if (projectId || lines.some((line) => line.work_status)) {
-      await tagWorkInvoice(db, owner, transactionId, projectId ?? await ensureInvoiceProject(db, row), "work");
-    }
     return;
   }
   const transaction = edit?.transaction ?? await invoiceTransaction(db, row, true);
@@ -151,14 +135,11 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
     }
     await savePresentation(transactionId, index);
   }
-  if (transaction.TransactionState === "draft" && !transaction.work_role && lines.some((line) => line.work_status)) {
-    await tagWorkInvoice(db, owner, transactionId, await ensureInvoiceProject(db, row), "work");
-  }
   const dateUpdate = edit && postingDate != null ? ", TransactionDate = ?" : "";
   await db.execute(`UPDATE transactions SET description = ?, valuation_currency_id = ?${dateUpdate}, UpdatedAt = CURRENT_TIMESTAMP()
     WHERE transaction_id = ? AND owner_person_id = ?`,
   [description, accounts.currencyId, ...(dateUpdate ? [postingDate] : []), transactionId, owner]);
-  if (lines.length) await validateTransaction(db, Number(transactionId), owner, { lock: true });
+  await validateTransaction(db, Number(transactionId), owner, { lock: true });
 }
 
 // The caller holds the invoice and transaction locks.
@@ -210,11 +191,6 @@ export async function setInvoiceAdvancePosting(db, row, line, amountMinor, sourc
 
 export async function postInvoiceLedger(db, row, transactionDate, { fullyCovered = false } = {}) {
   const transaction = await invoiceTransaction(db, row, true);
-  if (transaction?.work_role === "work") {
-    throw Object.assign(new Error("Prepare a bill from selected completed lines in the invoice editor."), {
-      code: "INVOICE_WORK_LIST_POSTING", status: 409,
-    });
-  }
   const total = BigInt(row.amount_minor);
   if (!transaction || transaction.TransactionState !== "draft" || total < 0n || (total === 0n && !fullyCovered)) {
     throw Object.assign(new Error("The invoice needs a balanced draft posting and a positive total."),

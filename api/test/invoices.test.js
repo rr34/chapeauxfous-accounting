@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { pricedInvoiceAmount } from "../../shared/invoice-pricing.mjs";
 
 process.env.MYSQL_HOST = "127.0.0.1";
 process.env.MYSQL_USER = "test";
@@ -89,51 +90,17 @@ test("invoice table filters before paginating and totals ledger splits by accoun
   assert.equal(invoiceTableQuery.safeParse({ postedFrom: "2026-11-30", postedThrough: "2026-11-01" }).success, false);
 });
 
-test("project logs and invoices are filtered before pagination", async () => {
-  const queries = [];
-  const service = createInvoiceService({ async getConnection() {
-    return { async beginTransaction() {}, async commit() {}, release() {}, async execute(sql, params) {
-      queries.push(sql);
-      assert.deepEqual(params, [7, 26, 25]);
-      return [[]];
-    } };
-  } });
-  for (const view of ["project-logs", "invoices"]) {
-    await service.listTable(7, invoiceTableQuery.parse({ view, offset: "25" }));
-  }
-  assert.match(queries[0], /WHERE i.owner_person_id = \? AND \(COALESCE\(/);
-  assert.match(queries[1], /WHERE i.owner_person_id = \? AND NOT \(COALESCE\(/);
-  for (const query of queries) {
-    assert.match(query, /tag.tag_key = 'accounting.invoice.work_role'/);
-    assert.match(query, /i.invoice_status = 'draft' AND i.stripe_invoice_id IS NULL\)\).*ORDER BY.*LIMIT \? OFFSET \?/s);
-  }
-});
-
-test("the mixed list returns the unbilled queue separately from invoice balances", async () => {
-  const common = { currency: "USD", receivable_account_id: "11", work_list_id: id };
-  const rows = [
-    { ...common, invoice_id: id, invoice_number: 27, invoice_status: "draft", amount_minor: "9400",
-      work_role: "work", is_project_log: 1 },
-    { ...common, invoice_id: revision, invoice_number: 28, invoice_status: "open", amount_minor: "6000",
-      outstanding_minor: "3500", work_role: "snapshot", is_project_log: 0 },
-  ];
-  const service = createInvoiceService({ async getConnection() {
-    return { async beginTransaction() {}, async commit() {}, release() {}, async execute(sql, params) {
-      if (sql.includes("GROUP BY t.project_id")) {
-        assert.deepEqual(params, [7, id]);
-        assert.match(sql, /t.TransactionState = 'draft' AND i.invoice_status = 'draft' AND bill.invoice_id IS NULL/);
-        assert.match(sql, /tag.tag_key = 'accounting.invoice.work_moved'/);
-        assert.match(sql, /tag.tag_key = 'accounting.invoice.work_bill'/);
-        assert.doesNotMatch(sql, /li.work_status/);
-        return [[{ project_id: id, currency: "USD", scale: 2, amount_units: "-7400" }]];
-      }
-      if (sql.includes("GROUP BY i.invoice_id")) return [[]];
-      assert.deepEqual(params, [7, 26, 0]);
-      return [rows];
-    } };
-  } });
-  const result = await service.listTable(7, invoiceTableQuery.parse({ view: "mixed" }));
-  assert.deepEqual(result.objects.map((row) => [row.unbilledMinor, row.outstandingMinor]), [[7400, null], [null, 3500]]);
+test("invoice pricing preserves signed rounding and reads the historical migration schema", async () => {
+  assert.equal(pricedInvoiceAmount(2500000, 101), 253n);
+  assert.equal(pricedInvoiceAmount(2500000, -101), -253n);
+  const db = { async execute(sql) {
+    assert.doesNotMatch(sql, /invoice_(position|quantity_millionths|unit_price_minor)/);
+    return [[{ line_item_id: 90, account_id: 13, amount_units: "-12500", scale: 2 }]];
+  } };
+  const [line] = await readInvoiceLines(db, { receivable_account_id: 11, currency: "USD" },
+    { transaction_id: 42 }, false, { legacyOrder: true });
+  assert.equal(line.position, 1);
+  assert.equal(line.amount_minor, 12500);
 });
 
 test("ledger invoice links identify exact billing and allocation rows without claiming the bank line", async () => {
@@ -400,7 +367,8 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
       if (sql.includes("SET payer_name = ?")) {
         assert.deepEqual(args.slice(-2), [7, id]);
         [row.payer_name, row.payer_email, row.description, row.currency, row.due_on, row.payment_methods,
-          row.amount_minor, row.revision, row.amount_remaining_minor, row.receivable_account_id, row.invoice_status] = args;
+          row.amount_minor, row.revision, row.amount_remaining_minor, row.receivable_account_id, row.invoice_status,
+          row.payer_contact_ref] = args;
         return [[]];
       }
       if (sql.includes("SET invoice_status = 'draft'")) {
@@ -524,7 +492,8 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   await assert.rejects(invoices.saveEdits(7, id, fullEdit), { code: "RECONCILED_LINE_IMMUTABLE" });
   assert.equal(row.amount_minor, "2500");
   ledgerLines[0].reconciliation_state = "unreconciled";
-  const edited = await invoices.saveEdits(7, id, fullEdit);
+  const contactRef = "contacts://provider/Acme-0042";
+  const edited = await invoices.saveEdits(7, id, { ...fullEdit, payer_contact_ref: contactRef });
   assert.equal(edited.postingTransactionId, 42);
   assert.equal(edited.status, "open");
   assert.equal(edited.amountMinor, 3000);
@@ -532,6 +501,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   assert.equal(edited.postingDate, "2026-11-22");
   assert.equal(edited.dueOn, "2026-12-01");
   assert.equal(edited.payerName, "Updated payer");
+  assert.equal(edited.payerContactRef, contactRef);
   assert.equal(edited.paymentMethods, "card_only");
   assert.deepEqual(ledgerLines.map((line) => [line.line_item_id, line.amount_units]),
     [[1, "30000"], [2, "-34000"], [4, "4000"]]);
@@ -546,6 +516,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
   const overpaid = await invoices.saveEdits(7, id, paidEdit);
   assert.equal(overpaid.status, "paid");
   assert.equal(overpaid.amountRemainingMinor, 0);
+  assert.equal(overpaid.payerContactRef, contactRef);
   assert.equal(overpaid.payments[0].amountMinor, 1000);
   assert.equal(paymentLines[0].amount_units, "-10000");
   const reopened = await invoices.saveEdits(7, id, { ...paidEdit, revision: overpaid.revision,
@@ -559,10 +530,11 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
     amount_paid_minor: 1000, amount_remaining_minor: 1500, stripe_pdf_url: "https://example.test/original.pdf" });
   await assert.rejects(invoices.saveEdits(7, id, { ...paidEdit, revision: reopened.revision, currency: "EUR" }),
     { code: "INVOICE_CURRENCY_LOCKED" });
-  const localEdit = await invoices.saveEdits(7, id, { ...paidEdit, revision: reopened.revision });
+  const localEdit = await invoices.saveEdits(7, id, { ...paidEdit, revision: reopened.revision, payer_contact_ref: null });
   assert.equal(localEdit.currency, "USD");
   assert.equal(localEdit.amountMinor, 800);
   assert.equal(localEdit.amountRemainingMinor, 1500);
+  assert.equal(localEdit.payerContactRef, null);
   assert.equal(localEdit.stripePdfUrl, "https://example.test/original.pdf");
   assert.equal(posting.valuation_currency_id, 1);
 });

@@ -41,12 +41,6 @@ try {
     throw new Error(`Accounting storage comments are incomplete: expected ${requiredTables.length} tables; found ${comments.table_count}; `
       + `${comments.missing_table_comments} table comments and ${comments.missing_column_comments} column comments are missing.`);
   }
-  if (expectedVersion >= 39) {
-    const [invalid] = await pool.query(`SELECT t.transaction_id FROM transactions t
-      JOIN accounting_projects p ON p.project_id = t.project_id
-      WHERE t.owner_person_id <> p.owner_person_id LIMIT 1`);
-    if (invalid.length) throw new Error("A transaction belongs to a project owned by another ledger.");
-  }
   if (expectedVersion >= 30) {
     const [invalid] = await pool.query(`SELECT i.invoice_id FROM accounting_invoices i
       JOIN accounts ar ON ar.account_id = i.receivable_account_id

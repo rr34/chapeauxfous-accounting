@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
-import { createInvoiceService, invoiceAccountAssignments, invoiceAccountId, invoiceDraft, invoiceId, invoiceIssue, invoiceStatus,
-  invoiceWorkStatus, stripeInvoiceId } from "./invoices.js";
+import { createInvoiceService, invoiceAccountAssignments, invoiceAccountId, invoiceDraft, invoiceId, invoiceIssue, invoiceStatus, stripeInvoiceId } from "./invoices.js";
 import { linkInvoicePaymentInput, recordInvoicePaymentInput } from "./invoice-payments.js";
 import * as z from "zod/v4";
 import { requireApiToken } from "./api-tokens.js";
@@ -731,9 +730,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   const invoiceLineOutput = z.object({
     id: invoiceId, sourceRef: z.string(), position: z.number().int(), description: z.string(),
     amountMinor: z.number().int(), accountId: invoiceAccountId, receiptRef: z.string().nullable(),
-    workStatus: invoiceWorkStatus.optional().describe("Progress on the project log line. An unset status displays as Noted."),
-    billedOn: z.object({ id: invoiceId, number: z.number().int().positive(), status: invoiceStatus }).optional()
-      .describe("The separate invoice that captured this work line for billing."),
     quantityMillionths: z.number().int().positive().optional().describe("Quantity in millionths of one unit."),
     unitPriceMinor: z.number().int().optional().describe("Unit price in the invoice currency's minor units."),
     availableAdvanceMinor: z.number().int().positive().optional().describe("Unused deferred revenue on this paid advance invoice line, in minor units."),
@@ -743,30 +739,23 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     status: invoiceStatus, invoiceStatus, stripeStatus: z.string().nullable(),
     sendPending: z.boolean(), sendReviewRequired: z.boolean(), receivableAccountId: invoiceAccountId,
     revision: z.uuid(), payerName: z.string().nullable(), payerEmail: z.string().nullable(),
+    payerContactRef: z.string().max(512).nullable().describe("Opaque external contact reference as supplied, when saved."),
     description: z.string().nullable(), currency: z.string(), dueOn: z.string().nullable(),
     paymentMethods: z.string(), amountMinor: z.number().int(), amountPaidMinor: z.number().int(),
     amountRemainingMinor: z.number().int(), stripeInvoiceId: z.string().nullable(),
     hostedInvoiceUrl: z.string().nullable(), stripePdfUrl: z.string().nullable(),
     sentAt: z.string().nullable(), adoptedAt: z.string().nullable(), refreshFailed: z.boolean(),
-    postingTransactionId: z.number().int().positive().nullable().optional(),
+    postingTransactionId: z.number().int().positive().nullable().optional()
+      .describe("Posted invoice transaction containing the billing lines and their balancing receivable debit."),
     postingDate: z.iso.date().nullable().optional().describe("The ledger transaction date, planned for drafts and effective for posted invoices. Null when no ledger transaction exists."),
-    workListId: invoiceId.optional().describe("Stable project ID shared by the project log and related billing transactions."),
-    workListRole: z.enum(["work", "bill", "advance", "snapshot"]).optional().describe("The invoice's role when related invoices exist."),
-    billingSourceId: invoiceId.optional().describe("Original invoice owning the lines captured in this bill."),
-    linkedInvoices: z.array(z.object({
-      id: invoiceId, number: z.number().int().positive(), status: invoiceStatus,
-      role: z.enum(["work", "bill", "advance", "snapshot"]).nullable(),
-      amountMinor: z.number().int(), paidMinor: z.number().int().nonnegative(), outstandingMinor: z.number().int().nonnegative(),
-    })).optional().describe("Other existing invoices sharing this invoice's billing history."),
     hasReconciledLines: z.boolean().optional().describe("Whether any line of the invoice's ledger transaction has been reconciled."),
     payments: z.array(paymentOutput).optional(),
-    advanceDrawnMinor: z.number().int().positive().optional().describe("Total minor units used on posted work invoices."),
+    advanceDrawnMinor: z.number().int().positive().optional().describe("Total minor units used on posted invoices."),
     appliedAdvance: z.object({
       sourceInvoiceId: invoiceId, sourceInvoiceNumber: z.number().int().positive(), sourceInvoiceLineId: invoiceId,
       amountMinor: z.number().int().positive(), availableMinor: z.number().int().nonnegative(),
     }).optional().describe("The original deferred revenue invoice and line, the amount applied on this invoice, and remaining credit on that source line."),
     lines: z.array(invoiceLineOutput).optional(),
-    invoicedWork: z.array(invoiceLineOutput).optional().describe("Original project work lines held by related invoice transactions, including pending billing drafts."),
   });
   const resultOutput = { contractVersion: z.literal(MCP_CONTRACT_VERSION), status: z.string() };
   const invoiceResult = { ...resultOutput, invoice: invoiceOutput };
@@ -787,7 +776,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       protocol: "agent-slayer.object-description", version: 1,
       types: [{
         id: "accounting.invoice", title: "Accounting invoice",
-        summary: "An owner-scoped customer invoice with its invoice lines and collection status.",
+        summary: "An owner-scoped invoice whose billing lines belong to one ledger transaction.",
         identity: { field: "id", summary: "Stable invoice UUID." },
         reference: { field: "sourceRef", summary: "Stable Accounting invoice reference." },
         display: { field: "displayName", summary: "Customer-facing invoice number, recipient, and billed total." },
@@ -796,12 +785,12 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
           { field: "currency", summary: "ISO currency code for invoice amounts." }],
         relationships: [{ name: "receivableAccount", targetType: "accounting.account",
           summary: "receivableAccountId identifies the receivable asset account assigned to the invoice total." },
-        { name: "workListInvoice", targetType: "accounting.invoice",
-          summary: "workListId identifies the invoice anchoring a group of related bills." },
-        { name: "billingSource", targetType: "accounting.invoice",
-          summary: "billingSourceId identifies the original invoice whose lines were captured on this bill." },
+        { name: "ledgerPosting", targetType: "accounting.transaction",
+          summary: "postingTransactionId identifies the transaction that recorded the invoice charge." },
+        { name: "paymentTransactions", targetType: "accounting.transaction",
+          summary: "Each payments entry identifies a separate receipt transaction and the amount allocated from it to this invoice." },
         { name: "sourceAdvanceInvoice", targetType: "accounting.invoice",
-          summary: "appliedAdvance.sourceInvoiceId identifies the paid advance drawn down on a work invoice." }],
+          summary: "appliedAdvance.sourceInvoiceId identifies the paid advance drawn down on an invoice." }],
       }],
     } },
   }, (input) => invoices.list(personId, input));
@@ -827,7 +816,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   }, async ({ invoice_id, ...input }) => ({ invoice: await invoices.assignAccounts(personId, invoice_id, input) }));
   invoiceTool("issue_invoice", {
     title: "Issue invoice",
-    description: "Use when the user asks to issue a saved invoice without sending through Stripe. Read the exact invoice and use its revision and the requested accounting date. To apply a paid advance, also read the exact source invoice and use the invoice and line IDs with availableAdvanceMinor for the same customer and currency. Posts an eligible invoice or billing batch on the issue date. For an invoice tracking work status, prepare a bill from selected completed lines in the invoice editor before issuing. When supplied, the advance debits deferred revenue. A fully covered invoice posts as paid with zero due. The result includes postingTransactionId and any applied advance.",
+    description: "Use when the user asks to issue a saved invoice without sending through Stripe. Read the exact invoice and use its revision and the requested accounting date. To apply a paid advance, also read the exact source invoice and use the invoice and line IDs with availableAdvanceMinor for the same customer and currency. Posts the invoice on the issue date. When supplied, the advance debits deferred revenue. A fully covered invoice posts as paid with zero due. The result includes postingTransactionId and any applied advance.",
     inputSchema: { invoice_id: invoiceId, ...invoiceIssue.shape },
     outputSchema: { ...invoiceResult, effectReceipt: effectReceiptSchema },
     annotations: { ...writesData, idempotentHint: true }, _meta: invoiceMeta(true, false, [], ["/advance/source_invoice_id"]),

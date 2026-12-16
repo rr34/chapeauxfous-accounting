@@ -114,16 +114,3 @@ export async function uploadInvoiceReceipt<T>(file: File, token: string): Promis
   if (!response.ok) throw new ApiError(response.status, payload);
   return payload as T;
 }
-
-export async function downloadInvoiceEstimate(invoiceId: string, token: string) {
-  const response = await fetch(`${apiBase}/invoices/${invoiceId}/estimate.pdf`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
-  });
-  if (!response.ok) throw new ApiError(response.status, await response.json().catch(() => ({})));
-  const url = URL.createObjectURL(await response.blob());
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `estimate.pdf`;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}

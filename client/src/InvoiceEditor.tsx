@@ -7,16 +7,11 @@ import { decimalToUnits, unitsToDecimal } from "./money";
 import type { Account } from "./types";
 
 export type PaymentMethods = "ach_only" | "card_only" | "card_and_ach";
-const workStatuses = ["noted", "planned", "checklist", "complete"] as const;
-export const workStatusLabels = { noted: "Noted", planned: "Planned", checklist: "Checklist", complete: "Complete" };
-export type InvoiceWorkStatus = typeof workStatuses[number];
-export type InvoiceLineBill = { id: string; number: number; status: string };
 export type EditableInvoiceLine = {
   key: string; description: string; amount: string; accountId?: number; receiptRef?: string | null; quantity?: string; unitPrice?: string;
-  workStatus?: InvoiceWorkStatus | null; billedOn?: InvoiceLineBill;
 };
 export type InvoiceDraftFields = {
-  payer: string; email: string; description: string; currency: string; due: string; postingDate: string;
+  payer: string; email: string; payerContactRef: string; description: string; currency: string; due: string; postingDate: string;
   methods: PaymentMethods; receivableAccountId?: number; lines: EditableInvoiceLine[];
 };
 export type InvoiceReceiptOption = { sourceRef: string; displayName: string };
@@ -91,11 +86,10 @@ export function InvoiceDialog({ title, eyebrow, busy, onClose, children }: {
   </dialog>;
 }
 
-export default function InvoiceEditor({ draft, creating, continuationNumber, projectLog, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
+export default function InvoiceEditor({ draft, creating, invoiceId, token, invoiceNumber, editLock, paymentStatus, busy, error,
   accounts, receipts, hasMoreReceipts, onMoreReceipts, onReceiptChange, onUploadReceipt,
-  dirty, paidMinor, advanceMinor, showOutstanding, savedOutstanding, reservedWork, actions, details, confirmation,
-  selectedForBilling, billableLineIds, onSelectAllForBilling, onSelectForBilling, onOpenBill, onChangeSavedStatus, alreadyPosted, snapshot, onChange, onClose, onSave }: {
-  draft: InvoiceDraftFields; creating: boolean; continuationNumber?: number; projectLog?: boolean; invoiceId?: string; token: string; editLock?: string;
+  dirty, paidMinor, advanceMinor, showOutstanding, savedOutstanding, actions, details, confirmation, onChange, onClose, onSave }: {
+  draft: InvoiceDraftFields; creating: boolean; invoiceId?: string; token: string; editLock?: string;
   accounts: Account[];
   receipts: InvoiceReceiptOption[]; hasMoreReceipts: boolean; onMoreReceipts: () => void;
   onReceiptChange: (lineId: string, receiptRef: string | null) => void;
@@ -103,17 +97,10 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
   invoiceNumber?: number;
   paymentStatus?: string; busy: boolean; error: string; dirty: boolean;
   paidMinor?: number; advanceMinor?: number; showOutstanding?: boolean; savedOutstanding?: number;
-  reservedWork?: { accountId: number; amountMinor: number }[];
-  selectedForBilling?: ReadonlySet<string>; onSelectForBilling?: (id: string) => void;
-  billableLineIds?: ReadonlySet<string>; onSelectAllForBilling?: (checked: boolean) => void;
-  onOpenBill?: (id: string) => void; onChangeSavedStatus?: (id: string, status: InvoiceWorkStatus | null) => void;
-  alreadyPosted?: boolean; snapshot?: boolean;
   actions?: ReactNode; details?: ReactNode; confirmation?: ReactNode;
   onChange: (fields: InvoiceDraftFields) => void; onClose: () => void; onSave: (event: FormEvent) => void;
 }) {
   const editable = !editLock;
-  const lineOrderId = useId();
-  const [order, setOrder] = useState<"group" | "status">(snapshot ? "group" : "status");
   const [showPricing, setShowPricing] = useState(draft.lines.some((line) => line.quantity || line.unitPrice));
   const [bulkAccount, setBulkAccount] = useState("");
   const [bulkPrice, setBulkPrice] = useState("");
@@ -129,26 +116,10 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
   const defaultAccount = selectable.filter((account) => account.suspense && account.id !== draft.receivableAccountId);
   const splitId = (line: EditableInvoiceLine) => line.accountId ?? (defaultAccount.length === 1 ? defaultAccount[0].id : undefined);
   const splitName = (line: EditableInvoiceLine) => accountNames.get(splitId(line) ?? 0) ?? "Default suspense account";
-  const groupByStatus = !snapshot && order === "status";
-  const groupKey = (line: EditableInvoiceLine) => groupByStatus ? (line.workStatus ?? "noted") : splitId(line);
-  const groupLabel = (line: EditableInvoiceLine) => groupByStatus ? workStatusLabels[line.workStatus ?? "noted"] : splitName(line);
-  const groups = new Map<ReturnType<typeof groupKey>, EditableInvoiceLine[]>();
-  for (const line of draft.lines) {
-    const key = groupKey(line);
-    const group = groups.get(key);
-    if (group) group.push(line);
-    else groups.set(key, [line]);
-  }
-  const visibleLines = [...groups.values()].sort(([left], [right]) => groupByStatus
-    ? workStatuses.indexOf(left.workStatus ?? "noted") - workStatuses.indexOf(right.workStatus ?? "noted")
-    : splitName(left).localeCompare(splitName(right)) || (splitId(left) ?? 0) - (splitId(right) ?? 0)).flat();
-  const moveLine = (group: EditableInvoiceLine[], index: number, destination: number) => {
-    const reordered = [...group];
-    const [line] = reordered.splice(index, 1);
-    reordered.splice(destination, 0, line);
-    const key = groupKey(line);
-    let next = 0;
-    const lines = draft.lines.map((item) => groupKey(item) === key ? reordered[next++] : item);
+  const moveLine = (index: number, destination: number) => {
+    const lines = [...draft.lines];
+    const [line] = lines.splice(index, 1);
+    lines.splice(destination, 0, line);
     onChange({ ...draft, lines });
   };
   const bulkLines = draft.lines.filter((line) => line.description.trim()
@@ -157,8 +128,6 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
   if (editable) lineAccountChoices.unshift({ value: "", label: defaultLineAccountLabel, currencyCode: draft.currency });
   const editingLocked = busy || Boolean(confirmation);
   const lineLimit = creating ? 100 : 501;
-  const billableIds = [...(billableLineIds ?? [])];
-  const allBillableSelected = billableIds.every((id) => selectedForBilling?.has(id));
   const started = draft.lines.some((line) => line.description.trim() || line.amount.trim() || line.quantity?.trim() || line.unitPrice?.trim() || line.receiptRef);
   const { total, totalMinor, accountAmounts } = (() => {
     try {
@@ -168,16 +137,10 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
       const totals = new Map<number | undefined, bigint>();
       let amount = 0n;
       for (const line of draft.lines) {
-        if (projectLog && line.billedOn && line.billedOn.status !== "draft" && line.billedOn.status !== "void") continue;
         if (!line.amount.trim() && !line.description.trim() && !line.quantity && !line.unitPrice) continue;
         const units = invoiceLineUnits(line, scale);
         const accountId = line.accountId ?? defaultAccountId;
         totals.set(accountId, (totals.get(accountId) ?? 0n) + units);
-        amount += units;
-      }
-      for (const line of reservedWork ?? []) {
-        const units = BigInt(line.amountMinor);
-        totals.set(line.accountId, (totals.get(line.accountId) ?? 0n) + units);
         amount += units;
       }
       const format = new Intl.NumberFormat(undefined, { style: "currency", currency: draft.currency });
@@ -204,29 +167,30 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
       bulkTotal = displayMoney(Number(sum));
     }
   } catch { /* Allow the user to finish typing the price. */ }
-  const documentLabel = projectLog ? "Project log" : "Invoice";
-  const heading = invoiceNumber == null ? documentLabel : `${documentLabel} #${invoiceNumber}`;
-  return <InvoiceDialog title={creating ? (continuationNumber ? `Add work to #${continuationNumber}` : "New project log") : draft.payer ? `${heading} · ${draft.payer}` : heading}
+  const heading = invoiceNumber == null ? "Invoice" : `Invoice #${invoiceNumber}`;
+  return <InvoiceDialog title={creating ? "Create invoice" : draft.payer ? `${heading} · ${draft.payer}` : heading}
     busy={busy} onClose={onClose}>
     <form className="invoice-editor-form" onSubmit={onSave}>
       <fieldset disabled={editingLocked}>
         <InvoicePayerFields payer={{ name: draft.payer, email: draft.email }} token={token} invoiceId={invoiceId}
           readOnly={!editable} disabled={editingLocked}
           onChange={({ name, email }) => onChange({ ...draft, payer: name, email })} />
-        <div className={projectLog ? "invoice-header-row project-log-payment-methods" : "invoice-header-row invoice-header-payment"}>
-          {!projectLog && <>
-            <label>Posting date<input type="date" value={draft.postingDate} required readOnly={!editable}
-              onChange={(event) => onChange({ ...draft, postingDate: event.target.value })} /></label>
-            <div className="invoice-header-field"><span>Status</span><strong>{paymentStatus || "Draft"}</strong></div>
-          </>}
-          <label>{projectLog ? "Invoice payment methods" : "Payment methods"}<select value={draft.methods} disabled={!editable}
+        <label>External contact reference <small>Optional</small>
+          <input value={draft.payerContactRef} maxLength={512} readOnly={!editable}
+            onChange={(event) => onChange({ ...draft, payerContactRef: event.target.value })} />
+        </label>
+        <div className="invoice-header-row invoice-header-payment">
+          <label>Posting date<input type="date" value={draft.postingDate} required readOnly={!editable}
+            onChange={(event) => onChange({ ...draft, postingDate: event.target.value })} /></label>
+          <div className="invoice-header-field"><span>Status</span><strong>{paymentStatus || "Draft"}</strong></div>
+          <label>Payment methods<select value={draft.methods} disabled={!editable}
             onChange={(event) => onChange({ ...draft, methods: event.target.value as PaymentMethods })}>
             <option value="ach_only">Bank account only</option>
             <option value="card_and_ach">Credit card and bank account</option>
             <option value="card_only">Credit card only</option>
           </select></label>
-          {!projectLog && <label>Due date<input type="date" value={draft.due} readOnly={!editable}
-            onChange={(event) => onChange({ ...draft, due: event.target.value })} /></label>}
+          <label>Due date<input type="date" value={draft.due} readOnly={!editable}
+            onChange={(event) => onChange({ ...draft, due: event.target.value })} /></label>
         </div>
         <div className="invoice-header-row invoice-header-account">
           <div id="invoice-receivable-account" tabIndex={-1} className="invoice-line-account">
@@ -243,26 +207,12 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
             onChange={(event) => onChange({ ...draft, currency: event.target.value.toUpperCase(),
               receivableAccountId: undefined, lines: draft.lines.map((line) => ({ ...line, accountId: undefined })) })} /></label>
         </div>
-        {!projectLog && <label>Invoice description <small>Optional</small><textarea value={draft.description} maxLength={1000} readOnly={!editable}
-          onChange={(event) => onChange({ ...draft, description: event.target.value })} placeholder="What this invoice covers" /></label>}
+        <label>Invoice description <small>Optional</small><textarea value={draft.description} maxLength={1000} readOnly={!editable}
+          onChange={(event) => onChange({ ...draft, description: event.target.value })} placeholder="What this invoice covers" /></label>
         <div className="invoice-actions invoice-line-display-options">
-          <h3>{projectLog ? "Work lines" : "Invoice lines"}</h3>
-          {!snapshot && <>
-            <label htmlFor={lineOrderId}>Line grouping</label>
-            <select id={lineOrderId} value={order} onChange={(event) => setOrder(event.target.value as typeof order)}>
-              <option value="status">Group by work status</option>
-              <option value="group">Group by split account</option>
-            </select>
-          </>}
+          <h3>Invoice lines</h3>
           <label><input type="checkbox" checked={showPricing}
             onChange={(event) => setShowPricing(event.target.checked)} /> Quantity and unit price</label>
-          {onSelectAllForBilling && billableIds.length > 0 && <label>
-            <input type="checkbox" disabled={dirty} checked={allBillableSelected}
-              ref={(input) => {
-                if (input) input.indeterminate = !allBillableSelected && billableIds.some((id) => selectedForBilling?.has(id));
-              }}
-              onChange={(event) => onSelectAllForBilling(event.target.checked)} /> Select all for billing
-          </label>}
           {editable && hasMoreReceipts && <button className="secondary" type="button" onClick={onMoreReceipts}>Load more receipts</button>}
         </div>
         {editable && showPricing && <div className="invoice-actions">
@@ -279,11 +229,8 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
             setBulkPrice("");
           }}>Apply unit price</button>
         </div>}
-        <div className="invoice-line-list">{(snapshot ? draft.lines : visibleLines).map((line, index) => {
-          const group = groups.get(groupKey(line))!;
-          const groupIndex = group.indexOf(line);
+        <div className="invoice-line-list">{draft.lines.map((line, index) => {
           const priced = Boolean(line.quantity?.trim() || line.unitPrice?.trim());
-          const workStatus = line.workStatus ?? "noted";
           let displayAmount = line.amount;
           if (priced) {
             try {
@@ -291,9 +238,7 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
               displayAmount = unitsToDecimal(String(invoiceLineUnits(line, scale)), scale);
             } catch { displayAmount = ""; }
           }
-          return <div key={line.key}>
-          {!snapshot && groupIndex === 0 && <h4 className="invoice-line-group">{groupLabel(line)}</h4>}
-          <article className="invoice-line-card"
+          return <article className="invoice-line-card"
           key={line.key} id={`invoice-line-${line.key}`} tabIndex={-1}>
           <span className="invoice-line-number">{index + 1}.</span>
           <div className={`invoice-line-main${showPricing ? " invoice-line-main-priced" : ""}`}>
@@ -321,42 +266,22 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
             <input className="invoice-line-amount" aria-label={`Amount for line ${index + 1} (${draft.currency || "currency"})`}
               inputMode="decimal" value={displayAmount} placeholder="0.00" readOnly={!editable || priced}
               onChange={(event) => setLine(line.key, { amount: event.target.value })} />
-            {editable && draft.lines.length > 1 && (!line.billedOn || line.billedOn.status === "void") && <button className="secondary invoice-line-remove" type="button"
+            {editable && draft.lines.length > 1 && <button className="secondary invoice-line-remove" type="button"
               aria-label={`Remove line ${index + 1}`} title="Remove line"
               onClick={() => onChange({ ...draft, lines: draft.lines.filter((entry) => entry.key !== line.key) })}>×</button>}
           </div>
-          {!snapshot && <div className="invoice-line-work-status">
-            <label>Work status<select value={workStatus} aria-label={`Work status for line ${index + 1}`}
-              disabled={!editable && !onChangeSavedStatus}
-              onChange={(event) => {
-                const status = event.target.value as InvoiceWorkStatus;
-                if (editable) setLine(line.key, { workStatus: status });
-                else onChangeSavedStatus?.(line.key, status);
-              }}>
-              {workStatuses.map((status) => <option key={status} value={status}>{workStatusLabels[status]}</option>)}
-            </select></label>
-            {line.billedOn && <button type="button" className="link-button" disabled={dirty || !onOpenBill}
-              onClick={() => onOpenBill?.(line.billedOn!.id)}>
-              {line.billedOn.status === "draft" ? "Draft invoice" : line.billedOn.status === "void" ? "Voided invoice" : "Invoice"} #{line.billedOn.number}
-            </button>}
-            {alreadyPosted && !line.billedOn && <span>Billed on this invoice</span>}
-            {onSelectForBilling && billableLineIds?.has(line.key) && <label>
-              <input type="checkbox" disabled={dirty} checked={selectedForBilling?.has(line.key) ?? false}
-                onChange={() => onSelectForBilling(line.key)} aria-label={`Select line ${index + 1} for billing`} /> Bill this line
-            </label>}
-          </div>}
-          {editable && ((showPricing && priced) || group.length > 1) && <div className="invoice-line-tools">
+          {editable && ((showPricing && priced) || draft.lines.length > 1) && <div className="invoice-line-tools">
             {showPricing && priced && <button type="button" className="secondary"
               onClick={() => setLine(line.key, { quantity: "", unitPrice: "", amount: displayAmount || line.amount })}>Use flat amount</button>}
-            {group.length > 1 && <>
-              <button type="button" className="secondary" disabled={groupIndex === 0} title="Move to top of group"
-                aria-label={`Move line ${index + 1} to top`} onClick={() => moveLine(group, groupIndex, 0)}>⇈</button>
-              <button type="button" className="secondary" disabled={groupIndex === 0}
-                aria-label={`Move line ${index + 1} up`} onClick={() => moveLine(group, groupIndex, groupIndex - 1)}>↑</button>
-              <button type="button" className="secondary" disabled={groupIndex === group.length - 1}
-                aria-label={`Move line ${index + 1} down`} onClick={() => moveLine(group, groupIndex, groupIndex + 1)}>↓</button>
-              <button type="button" className="secondary" disabled={groupIndex === group.length - 1} title="Move to bottom of group"
-                aria-label={`Move line ${index + 1} to bottom`} onClick={() => moveLine(group, groupIndex, group.length - 1)}>⇊</button>
+            {draft.lines.length > 1 && <>
+              <button type="button" className="secondary" disabled={index === 0} title="Move to top"
+                aria-label={`Move line ${index + 1} to top`} onClick={() => moveLine(index, 0)}>⇈</button>
+              <button type="button" className="secondary" disabled={index === 0}
+                aria-label={`Move line ${index + 1} up`} onClick={() => moveLine(index, index - 1)}>↑</button>
+              <button type="button" className="secondary" disabled={index === draft.lines.length - 1}
+                aria-label={`Move line ${index + 1} down`} onClick={() => moveLine(index, index + 1)}>↓</button>
+              <button type="button" className="secondary" disabled={index === draft.lines.length - 1} title="Move to bottom"
+                aria-label={`Move line ${index + 1} to bottom`} onClick={() => moveLine(index, draft.lines.length - 1)}>⇊</button>
             </>}
           </div>}
           {(line.receiptRef || (editable && openReceiptLine === line.key)) &&
@@ -384,9 +309,9 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
                 if (file) onUploadReceipt(line.key, file);
               }} /></label>}
           </div>}
-        </article></div>;
+        </article>;
         })}</div>
-        {editable && !alreadyPosted && <div className="invoice-actions">
+        {editable && <div className="invoice-actions">
           <button className="secondary" type="button" disabled={draft.lines.length >= lineLimit} onClick={addLine}>Add line</button>
         </div>}
       </fieldset>
@@ -395,7 +320,7 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
         <InvoiceAccountAmounts amounts={accountAmounts} currency={draft.currency} />
       </div>}
       <dl className="invoice-account-amounts invoice-balance-summary">
-        <div><dt>{projectLog ? "Unbilled work" : "Total"}</dt>
+        <div><dt>Invoice total</dt>
           <dd>{advanceMinor && totalMinor != null ? displayMoney(totalMinor + advanceMinor) : total}</dd></div>
         {Boolean(advanceMinor) && <div><dt>Advance applied</dt><dd>{displayMoney(advanceMinor!)}</dd></div>}
         {Boolean(paidMinor) && <div><dt>Payments applied</dt><dd>{displayMoney(paidMinor!)}</dd></div>}
@@ -411,7 +336,7 @@ export default function InvoiceEditor({ draft, creating, continuationNumber, pro
         {actions}
         <button className="secondary" type="button" disabled={busy} onClick={onClose}>{dirty ? "Cancel" : "Close"}</button>
         {editable && <button className="primary" type="submit" disabled={editingLocked || !dirty || (creating && !started)}>
-          {creating ? (continuationNumber ? "Save work" : "Create project log") : "Save changes"}
+          {creating ? "Save draft" : "Save changes"}
         </button>}
       </footer>
     </form>
