@@ -1,7 +1,7 @@
 import { Fragment, type Key, type ReactNode } from "react";
 
 export default function TransactionGroupView<Transaction>({ transactions, transactionKey, renderTransaction,
-  loadingMessage, emptyMessage, error, showAccountAmount = false, descriptionHeaderControl, dateSort, divider }: {
+  loadingMessage, emptyMessage, error, showAccountAmount = false, descriptionHeaderControl, dateSort, divider, forecast = false }: {
   transactions: readonly Transaction[];
   transactionKey: (transaction: Transaction) => Key;
   renderTransaction: (transaction: Transaction) => ReactNode;
@@ -12,9 +12,11 @@ export default function TransactionGroupView<Transaction>({ transactions, transa
   descriptionHeaderControl?: ReactNode;
   dateSort?: { direction: "asc" | "desc"; onToggle: () => void };
   divider?: { index: number; label: string };
+  forecast?: boolean;
 }) {
+  const columnCount = forecast ? (showAccountAmount ? 5 : 3) : (showAccountAmount ? 5 : 4);
   const dividerRow = divider && <tr className="transaction-group-divider">
-    <td colSpan={showAccountAmount ? 5 : 4}><div>{divider.label}</div></td>
+    <td colSpan={columnCount}><div>{divider.label}</div></td>
   </tr>;
   return <div className="transaction-group">
     {transactions.length > 0 && <div className="register-table-wrap">
@@ -31,8 +33,9 @@ export default function TransactionGroupView<Transaction>({ transactions, transa
           <div className="transaction-group-description-heading">{descriptionHeaderControl}Description</div>
         </th>
           {showAccountAmount && <th scope="col">This account</th>}
-          <th scope="col" className="group-amount-heading">{showAccountAmount ? "Other accounts" : "Amount"}</th>
-          <th scope="col">Split account(s)</th>
+          {!forecast && <th scope="col" className="group-amount-heading">{showAccountAmount ? "Other accounts" : "Amount"}</th>}
+          <th scope="col">{forecast ? "Status" : "Split account(s)"}</th>
+          {forecast && showAccountAmount && <th scope="col" className="group-amount-heading">Projected running balance</th>}
         </tr></thead>
         <tbody>{transactions.map((transaction, index) => <Fragment key={transactionKey(transaction)}>
           {divider?.index === index && dividerRow}{renderTransaction(transaction)}

@@ -36,10 +36,11 @@ function rowActivation(onActivate?: () => void) {
 
 export function LedgerTransactionRow({ date, dateControl, description, descriptionTitle, selection, descriptionDetails,
   accountAmount, accountAmountClass, splitAccounts, splitAccountsTitle, trailingCells, showAccountAmount = true,
-  expanded = false, journal = false, projected = false, overdue = false, onActivate }: {
+  showOtherAccounts = true, expanded = false, journal = false, projected = false, overdue = false, onActivate }: {
   date: string; dateControl?: ReactNode; description: string; descriptionTitle?: string;
   selection?: ReactNode; descriptionDetails?: ReactNode; accountAmount?: ReactNode; accountAmountClass?: string;
   splitAccounts?: ReactNode; splitAccountsTitle?: string; trailingCells?: ReactNode; showAccountAmount?: boolean;
+  showOtherAccounts?: boolean;
   expanded?: boolean; journal?: boolean; projected?: boolean; overdue?: boolean; onActivate?: () => void;
 }) {
   return <tr className={`register-entry-row${onActivate ? " selectable" : ""}${expanded ? " expanded" : ""}${journal ? " register-journal-header" : ""}${projected ? " register-projected-row" : ""}`}
@@ -49,7 +50,7 @@ export function LedgerTransactionRow({ date, dateControl, description, descripti
       {selection}<strong title={descriptionTitle ?? description}>{description}</strong>
     </div>{descriptionDetails}</td>
     {showAccountAmount && <td className={`amount ${accountAmountClass ?? ""}`}>{accountAmount}</td>}
-    <td />
+    {showOtherAccounts && <td />}
     <td className={journal ? undefined : "register-other-account-summary"} title={journal ? undefined : splitAccountsTitle}>
       {journal ? <span className={`register-transaction-label${projected && overdue ? " register-overdue-label" : ""}`}>
         {projected ? (overdue ? "Projected · Overdue" : "Projected") : "Transaction"}

@@ -215,7 +215,6 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
 .recurrence-history-heading h3 { margin: 0; }
 .recurrence-actions { margin-top: 1rem; justify-content: flex-end; }
 .look-ahead .transaction-group { margin: 1rem 0; }
-.projection-balances { display: flex; flex-wrap: wrap; gap: .4rem 1rem; padding: .35rem 0; }
 .recurrence-manage { margin: 1rem 0 0; }
 .recurrence-manage > div { padding: .45rem 0; border-bottom: 1px solid #dfe5dc; }
 .invoice-actions .primary { width: auto; }

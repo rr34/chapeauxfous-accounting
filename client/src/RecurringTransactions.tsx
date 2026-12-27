@@ -3,7 +3,8 @@ import { addDays, recurrenceCadences, recurrenceDate, suggestRecurrenceCadence,
   type RecurrenceCadence } from "../../shared/recurrence-calendar.mjs";
 import { api } from "./api";
 import { debitIncreasesAccount, unitsToDecimal } from "./money";
-import { formatRegisterDate, GroupedLedgerTransaction } from "./LedgerTransactionRows";
+import { formatRegisterDate, GroupedLedgerTransaction, LedgerTransactionRow, movementEffectClass,
+  signedAccountMovement } from "./LedgerTransactionRows";
 import type { DisplayTransaction } from "./TransactionDetailView";
 import TransactionGroupView from "./TransactionGroupView";
 import type { Account, LedgerTag, TransactionDetail } from "./types";
@@ -272,9 +273,9 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       if (cutoff && entry.date <= cutoff) return [];
       const lines = entry.transaction.lineItems.filter((line) => line.accountId === account?.id);
       if (account && !lines.length) return [];
-      const movement = lines.reduce((total, line) => total + BigInt(line.amountUnits), 0n) * sign;
-      balance += movement;
-      return [{ ...entry, movement: movement.toString(), balance: balance.toString() }];
+      const amount = lines.reduce((total, line) => total + BigInt(line.amountUnits), 0n);
+      balance += amount * sign;
+      return [{ ...entry, amountUnits: amount.toString(), balance: balance.toString() }];
     });
   }, [account, forecast, dismissedThrough]);
   const displayedRows = sortDirection === "asc" ? rows : [...rows].reverse();
@@ -294,21 +295,21 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
     </div>
     {dismissError && <p className="error" role="alert">{dismissError}</p>}
     <TransactionGroupView transactions={loading ? [] : displayedRows} transactionKey={(entry) => `${entry.tagId}:${entry.date}`}
-      showAccountAmount={Boolean(account)}
+      showAccountAmount={Boolean(account)} forecast
       dateSort={{ direction: sortDirection, onToggle: () => setSortDirection((direction) => direction === "asc" ? "desc" : "asc") }}
       divider={{ index: todayIndex, label: `Today · ${formatRegisterDate(asOf)}` }}
       loadingMessage={loading ? "Loading projections…" : undefined} error={error}
       emptyMessage="No projected transactions in this view."
-      renderTransaction={(entry) => <GroupedLedgerTransaction transaction={{ ...entry.transaction, date: entry.date }} projected
-        overdue={entry.overdue} account={account} accounts={accounts} descriptionDetails={<>
-          {account && <div className="projection-balances">
-            <span>Account change <strong>{unitsToDecimal(entry.movement, account.scale)} {account.currencyCode}</strong></span>
-            <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
-          </div>}
-          {entry.overdue && <button type="button" className="link-button" disabled={dismissing != null}
+      renderTransaction={(entry) => <LedgerTransactionRow date={entry.date} description={entry.transaction.description || "Untitled transaction"}
+        journal projected overdue={entry.overdue} showAccountAmount={Boolean(account)} showOtherAccounts={false}
+        accountAmount={account && signedAccountMovement(entry.amountUnits, account)}
+        accountAmountClass={account && movementEffectClass(entry.amountUnits, account.type)}
+        trailingCells={account && <td className="amount balance">
+          {unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}
+        </td>}
+        descriptionDetails={entry.overdue && <button type="button" className="link-button" disabled={dismissing != null}
             aria-label={`Dismiss ${entry.transaction.description || "transaction"} projections through ${formatRegisterDate(entry.date)}`}
-            onClick={() => void dismiss(entry)}>{dismissing === `${entry.tagId}:${entry.date}` ? "Dismissing…" : "Dismiss through this date"}</button>}
-        </>} />} />
+            onClick={() => void dismiss(entry)}>{dismissing === `${entry.tagId}:${entry.date}` ? "Dismissing…" : "Dismiss through this date"}</button>} />} />
     {Boolean(forecast?.series.length) && <details className="recurrence-manage">
       <summary>Manage recurring series</summary>
       {forecast?.series.map((series) => <div key={series.tagId}>
