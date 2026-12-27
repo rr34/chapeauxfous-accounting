@@ -486,6 +486,12 @@ applied migration or regenerate `db/schema.sql`. The Tool Description contract
 and its input/output schemas document model-facing behavior. The MCP reads live
 comments only when `describe_accounting_schema` is explicitly called.
 
+Ledger postings store one `side` and two nonnegative magnitudes. The amount is
+in the account currency and the value is in the transaction valuation currency.
+The posting validator compares total debit value with total credit value.
+HTTP, MCP, and existing import plans use signed units at their boundaries,
+with positive for debit and negative for credit.
+
 ## Production deployment
 
 `accounting_import_plans` holds authoritative, temporary, owner-scoped workflow
@@ -501,6 +507,13 @@ only exact owner-scoped workflow reads may expose bounded validated results.
    invoices with already-allocated GnuCash receipts to their existing ledger
    charges. Put the file at `gnucash-file.sqlite` in the repository root or set
    `ACCOUNTING_GNUCASH_INVOICE_SOURCE` to its path. The runner opens it read-only.
+
+   Migration 0044 backfills the posting side and magnitudes in batches of up to
+   10,000 rows, checks that they reproduce every original signed posting, then
+   removes the signed columns in a final table alteration. Rehearse against the
+   restored backup to measure the downtime and disk space for the final
+   alteration. Keep writers stopped through verification and start the API
+   version that uses the new columns afterward.
 
    ```bash
    ACCOUNTING_MIGRATION_BACKUP_CONFIRMED=1 npm run schema:migrate

@@ -1,3 +1,4 @@
+import { signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { createHash, randomUUID } from "node:crypto";
 import { invoicePostingSource } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
@@ -93,7 +94,7 @@ async function ledgerSnapshot(connection, personId, { lock = false } = {}) {
     [personId],
   );
   const [lines] = await connection.query(
-    `SELECT li.line_item_id, li.transaction_id, li.amount_units, li.value_units, li.memo, li.account_id,
+    `SELECT li.line_item_id, li.transaction_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo, li.account_id,
             li.reconciliation_state, li.reconciled_at, li.source_id,
             EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = li.line_item_id) AS has_invoice_payment
        FROM line_items li JOIN transactions t ON t.transaction_id = li.transaction_id

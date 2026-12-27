@@ -1,3 +1,4 @@
+import { storedPosting } from "./posting-fixtures.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -127,7 +128,7 @@ function questionPool() {
       if (sql.includes("account_owner_person_id") && sql.includes("FROM line_items li")) {
         return [state.lines.map((line) => {
           const account = state.accounts.find((item) => item.account_id === line.account_id);
-          return { ...line, account_owner_person_id: account.owner_person_id,
+          return { ...storedPosting(line), account_owner_person_id: account.owner_person_id,
             account_currency_id: account.account_currency_id, is_placeholder: account.is_placeholder };
         })];
       }

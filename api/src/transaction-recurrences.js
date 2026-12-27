@@ -1,3 +1,4 @@
+import { signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { addDays, recurrenceCadences, recurrenceDate, recurrenceDates, validRecurrenceDate } from "../../shared/recurrence-calendar.mjs";
 import { getTransaction, listTransactionsPage } from "./accounting.js";
 import { withPoolTransaction } from "./db.js";
@@ -120,7 +121,7 @@ export async function recurrenceCandidates(pool, personId, asOf, seedId, rawTagI
          SELECT transaction_id FROM eligible WHERE ? <> '' AND LOCATE(?, LOWER(description)) > 0
        )
        SELECT t.transaction_id, t.TransactionDate, t.description, t.valuation_currency_id,
-              line.account_id, line.amount_units, line.value_units, account.account_currency_id
+              line.account_id, ${signedPostingAmount("line")} AS amount_units, ${signedPostingValue("line")} AS value_units, account.account_currency_id
          FROM selected
          JOIN transactions t ON t.transaction_id = selected.transaction_id
          JOIN line_items line ON line.transaction_id = t.transaction_id

@@ -1,3 +1,4 @@
+import { signedFixtureUnits, storedPosting } from "./posting-fixtures.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -41,13 +42,13 @@ test("past splits copy the approved allocation while preserving the funding post
         return [[{ ...transaction, ...line, is_suspense: line.account_id === 12 ? 1 : 0,
           CurrencyAbbreviation: "USD", scale: 2 }]];
       }
-      if (sql.includes("SELECT li.account_id, li.amount_units")) {
+      if (sql.startsWith("SELECT li.account_id,")) {
         assert.deepEqual(args, [70, owner, 1, -1]);
         return [[{ ...state.postings[0], AccountName: "Bank" }]];
       }
       if (sql.includes("WITH candidates AS")) {
         assert.match(sql, /t.owner_person_id = \?/);
-        assert.match(sql, /AND SIGN\(funding.amount_units\) = \?/);
+        assert.match(sql, /AND SIGN\(.*funding\.amount_magnitude_units.*\) = \?/);
         assert.equal(args[2], 11);
         assert.equal(args[3], owner);
         if (args[9] != null && args[9] !== 60) return [[]];
@@ -60,7 +61,7 @@ test("past splits copy the approved allocation while preserving the funding post
       }
       if (sql.includes("SELECT tag.tag_value")) return [[{ tag_value: state.tags["accounting.question.status"] }]];
       if (sql.startsWith("SELECT transaction_id, owner_person_id")) return [[transaction]];
-      if (sql.includes("FROM line_items li")) return [state.postings];
+      if (sql.includes("FROM line_items li")) return [state.postings.map(storedPosting)];
       if (sql.includes("FROM xrates")) {
         if (failValidation) throw new Error("Ledger validation failed");
         return [[]];
@@ -68,14 +69,16 @@ test("past splits copy the approved allocation while preserving the funding post
       assert.ok(snapshot, "All writes belong to a ledger transaction");
       state.writes.push(sql);
       if (sql.startsWith("UPDATE line_items")) {
-        const [account_id, amount_units, value_units, memo, id, transactionId] = args;
+        const [account_id, side, amount, value, memo, id, transactionId] = args;
         assert.deepEqual([id, transactionId], [101, 70]);
-        Object.assign(state.postings[1], { account_id, amount_units, value_units, memo });
+        Object.assign(state.postings[1], { account_id, amount_units: signedFixtureUnits(side, amount),
+          value_units: signedFixtureUnits(side, value), memo });
       } else if (sql.startsWith("INSERT INTO line_items")) {
-        const [transactionId, account, units, value, memo] = args;
+        const [transactionId, account, side, units, value, memo] = args;
         assert.equal(transactionId, 70);
         const id = 100 + state.postings.length;
-        state.postings.push(posting(id, account, units, { value_units: value, memo }));
+        state.postings.push(posting(id, account, signedFixtureUnits(side, units),
+          { value_units: signedFixtureUnits(side, value), memo }));
         return [{ insertId: id }];
       } else if (sql.startsWith("DELETE tagged")) {
         assert.deepEqual(args.slice(0, 2), [101, owner]);

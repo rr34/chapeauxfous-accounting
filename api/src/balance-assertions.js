@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { withTransaction } from "./db.js";
 import { normalBalanceUnits } from "./account-balances.js";
 
@@ -30,7 +31,7 @@ const assertionSelect = `
          aba.known_balance_units, a.AccountName, a.AccountType, a.account_currency_id,
          c.CurrencyAbbreviation, c.scale,
          COALESCE((
-           SELECT SUM(li.amount_units)
+           SELECT SUM(${signedPostingAmount("li")})
              FROM line_items li
              JOIN transactions t ON t.transaction_id = li.transaction_id
             WHERE li.account_id = aba.account_id

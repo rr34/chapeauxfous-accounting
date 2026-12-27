@@ -1,3 +1,4 @@
+import { storedPosting } from "./posting-fixtures.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -63,7 +64,7 @@ function mergeFixture({ foreign = false, retainedId = 81, fractional = false, co
     [{ insertId: 1 }], [{ affectedRows: 0 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
     [{ affectedRows: 2 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
     [[{ transaction_id: String(retainedId), owner_person_id: "7", valuation_currency_id: foreign ? "2" : "1", TransactionState: "posted" }]],
-    [mergedLines], [rates],
+    [mergedLines.map(storedPosting)], [rates],
   ];
   if (foreign) {
     // One extra posting on the CAD side, plus a value rewrite and rate move when retaining the USD header.
@@ -141,7 +142,7 @@ test("merges exact opposite suspense imports into the user-selected transaction"
   assert.match(copyTags.sql, /ON DUPLICATE KEY UPDATE/);
   assert.deepEqual(fixture.queryCalls.find((call) =>
     call.sql.startsWith("UPDATE line_items SET transaction_id = ?, memo = ?"))?.params,
-  [81, "Imported checking memo\nCAPITAL ONE PAYMENT", "-9700", 904]);
+  [81, "Imported checking memo\nCAPITAL ONE PAYMENT", "credit", "9700", 904]);
   assert.ok(fixture.writes.some((sql) => sql.includes("DELETE FROM transactions")));
   assert.deepEqual(fixture.writes.filter((entry) => ["BEGIN", "COMMIT", "ROLLBACK", "RELEASE"].includes(entry)),
     ["BEGIN", "COMMIT", "RELEASE"]);
@@ -162,10 +163,10 @@ test("retains either header while merging a USD suspense match into CAD with a f
     const findParams = (prefix) => fixture.queryCalls.filter((call) => call.sql.startsWith(prefix)).map((call) => call.params);
     assert.deepEqual(findParams("UPDATE transactions SET valuation_currency_id"), [[2, retainedId, 7]]);
     assert.deepEqual(findParams("UPDATE xrates SET transaction_id"), retainedId === 81 ? [[81, 7, [71]]] : []);
-    assert.deepEqual(findParams("UPDATE line_items SET value_units"), retainedId === 81 ? [["13095", 902]] : []);
+    assert.deepEqual(findParams("UPDATE line_items SET side"), retainedId === 81 ? [["debit", "13095", 902]] : []);
     assert.deepEqual(findParams("UPDATE line_items SET transaction_id"), retainedId === 81
-      ? [[81, "Imported checking memo\nCAPITAL ONE PAYMENT", "-12995", 904], [81, "Transfer fee", "-100", 905]]
-      : [[82, "CAPITAL ONE ONLINE PYMT", "13095", 902]]);
+      ? [[81, "Imported checking memo\nCAPITAL ONE PAYMENT", "credit", "12995", 904], [81, "Transfer fee", "credit", "100", 905]]
+      : [[82, "CAPITAL ONE ONLINE PYMT", "debit", "13095", 902]]);
     assert.equal(fixture.responses.length, 0);
     assert.equal(fixture.readResponses.length, 0);
     assert.ok(fixture.writes.includes("COMMIT"));

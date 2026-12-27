@@ -1,3 +1,4 @@
+import { signedFixtureUnits, storedPosting } from "./posting-fixtures.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -29,12 +30,13 @@ test("a bank deposit can pay an invoice even if its available offset was booked 
       }
       if (sql.includes("FROM accounting_invoice_payments")) return [[{ line_item_id: 12, amount_minor: 1000 }]];
       if (sql.startsWith("UPDATE line_items")) {
-        assert.equal(args[2], 11);
-        [lines[1].amount_units, lines[1].value_units] = args;
+        const [side, amount, value, lineId] = args;
+        assert.equal(lineId, 11);
+        [lines[1].amount_units, lines[1].value_units] = [signedFixtureUnits(side, amount), signedFixtureUnits(side, value)];
         return [[]];
       }
       if (sql.startsWith("INSERT INTO line_items")) {
-        assert.deepEqual(args, [77, "-5000", "-5000", null, 2]);
+        assert.deepEqual(args, [77, "credit", "5000", "5000", null, 2]);
         lines.push(line(13, 2, "-5000", "Receivables", "asset"));
         return [{ insertId: 13 }];
       }
@@ -43,7 +45,7 @@ test("a bank deposit can pay an invoice even if its available offset was booked 
     },
     async query(sql) {
       if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: "posted" }]];
-      if (sql.includes("FROM line_items")) return [lines];
+      if (sql.includes("FROM line_items")) return [lines.map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
     },
@@ -83,7 +85,7 @@ test("historical invoices show ledger payment links without an app-issued postin
       if (sql.includes("FROM line_items li") && sql.includes("invoice_receipt_ref")) return [[]];
       assert.match(sql, /FROM accounting_invoice_payments/);
       assert.match(sql, /COALESCE\(NULLIF\(TRIM\(li\.memo\)/);
-      assert.match(sql, /deposit\.amount_units > 0/);
+      assert.match(sql, /deposit\.side = 'debit' AND deposit\.amount_magnitude_units > 0/);
       assert.deepEqual(args, [id]);
       const payment = { payment_id: paymentId, transaction_id: "16573", amount_minor: "49800",
         TransactionDate: "2025-09-09", description: "Payment memo" };
@@ -127,7 +129,7 @@ test("issuing a draft with an existing deposit is atomic and leaves only the bal
     release() {},
     async query(sql) {
       if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: state.status }]];
-      if (sql.includes("FROM line_items")) return [workLines];
+      if (sql.includes("FROM line_items")) return [workLines.map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
     },
@@ -223,7 +225,7 @@ test("work invoices draw down paid deferred revenue on their posting date and ca
     release() {},
     async query(sql, [transactionId]) {
       if (sql.includes("FROM transactions")) return [[state.postings[transactionId]]];
-      if (sql.includes("FROM line_items")) return [state.lines[transactionId]];
+      if (sql.includes("FROM line_items")) return [state.lines[transactionId].map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
     },
@@ -241,14 +243,14 @@ test("work invoices draw down paid deferred revenue on their posting date and ca
       if (sql.startsWith("SELECT p.payment_id")) return [args[0] === sourceId ? [receipt] : []];
       if (sql.startsWith("SELECT payment_id FROM")) return [args[0] === sourceId ? [receipt] : []];
       assert.ok(snapshot, "Ledger and invoice writes run in a transaction");
-      if (sql.startsWith("UPDATE line_items SET amount_units")) {
-        const [amount, value, transactionId, account] = args;
+      if (sql.startsWith("UPDATE line_items SET side")) {
+        const [side, amount, value, transactionId, account] = args;
         const ar = lines[transactionId].find((item) => item.account_id === account);
-        [ar.amount_units, ar.value_units] = [amount, value];
+        [ar.amount_units, ar.value_units] = [signedFixtureUnits(side, amount), signedFixtureUnits(side, value)];
       } else if (sql.startsWith("INSERT INTO line_items")) {
-        const [transactionId, account, amount, value, memo, source] = args;
+        const [transactionId, account, side, amount, value, memo, source] = args;
         assert.equal(amount, value);
-        lines[transactionId].push(line(transactionId * 10 + 3, account, amount, "liability", source, memo));
+        lines[transactionId].push(line(transactionId * 10 + 3, account, signedFixtureUnits(side, amount), "liability", source, memo));
       } else if (sql.startsWith("DELETE FROM line_items")) {
         lines[args[0]] = lines[args[0]].filter((item) => item.source_id !== args[1]);
       } else if (sql.startsWith("UPDATE transactions")) {
@@ -353,7 +355,7 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
     async query(sql, args) {
       assert.equal(inTransaction, true);
       if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: "posted" }]];
-      if (sql.includes("FROM line_items")) return [state.ledger.filter((line) => line.transaction_id === args[0])];
+      if (sql.includes("FROM line_items")) return [state.ledger.filter((line) => line.transaction_id === args[0]).map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
     },
@@ -394,13 +396,15 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
         }))];
       }
       if (sql.startsWith("UPDATE line_items")) {
-        const line = lines.find((item) => item.line_item_id === args[2]);
-        [line.amount_units, line.value_units] = args;
+        const [side, amount, value, lineId] = args;
+        const line = lines.find((item) => item.line_item_id === lineId);
+        [line.amount_units, line.value_units] = [signedFixtureUnits(side, amount), signedFixtureUnits(side, value)];
         return [[]];
       }
       if (sql.startsWith("INSERT INTO line_items")) {
-        const [transactionId, amount, value, memo, accountId] = args;
-        lines.push({ ...ledger(202, transactionId, accountId, amount), value_units: value, memo });
+        const [transactionId, side, amount, value, memo, accountId] = args;
+        lines.push({ ...ledger(202, transactionId, accountId, signedFixtureUnits(side, amount)),
+          value_units: signedFixtureUnits(side, value), memo });
         return [{ insertId: 202 }];
       }
       if (sql.startsWith("UPDATE transactions")) return [[]];

@@ -7,6 +7,34 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0044: explicit-posting-side
+ALTER TABLE line_items
+  ADD COLUMN IF NOT EXISTS side ENUM('debit','credit') NULL DEFAULT NULL
+    COMMENT 'Debit or credit direction shared by the posting amount and valuation. Use debit when both magnitudes are zero or the amount is zero and value is absent.',
+  ADD COLUMN IF NOT EXISTS amount_magnitude_units BIGINT UNSIGNED NULL DEFAULT NULL
+    COMMENT 'Nonnegative amount in the smallest units of the account currency. The side supplies its direction.',
+  ADD COLUMN IF NOT EXISTS value_magnitude_units BIGINT UNSIGNED NULL DEFAULT NULL
+    COMMENT 'Nonnegative value in the smallest units of the transaction valuation currency. Explicit zero can represent a quantity-only adjustment. NULL preserves legacy valuation by transaction rates.';
+
+UPDATE line_items
+   SET side = CASE WHEN amount_units < 0 OR (amount_units = 0 AND value_units < 0)
+                   THEN 'credit' ELSE 'debit' END,
+       amount_magnitude_units = ABS(CAST(amount_units AS DECIMAL(20,0))),
+       value_magnitude_units = ABS(CAST(value_units AS DECIMAL(20,0)))
+ WHERE line_item_id BETWEEN ? AND ? AND side IS NULL
+   AND (amount_units = 0 OR value_units IS NULL OR value_units = 0
+        OR SIGN(amount_units) = SIGN(value_units));
+
+ALTER TABLE line_items
+  MODIFY COLUMN side ENUM('debit','credit') NOT NULL
+    COMMENT 'Debit or credit direction shared by the posting amount and valuation. Use debit when both magnitudes are zero or the amount is zero and value is absent.',
+  MODIFY COLUMN amount_magnitude_units BIGINT UNSIGNED NOT NULL
+    COMMENT 'Nonnegative amount in the smallest units of the account currency. The side supplies its direction.',
+  DROP COLUMN amount_units,
+  DROP COLUMN value_units,
+  COMMENT='Postings that make up double-entry transactions. Each row stores one debit or credit side and magnitudes in account and transaction valuation units. The application validates that total debit value equals total credit value in the transaction valuation currency.';
+-- end migration 0044
+
 -- migration 0043: recurrence-dismissal-cutoff
 ALTER TABLE tags
   ADD COLUMN IF NOT EXISTS recurrence_dismissed_through DATE NULL DEFAULT NULL

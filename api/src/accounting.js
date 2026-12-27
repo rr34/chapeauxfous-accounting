@@ -1,3 +1,4 @@
+import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { addFractions, fraction } from "./money.js";
 import { withTransaction } from "./db.js";
 import { requireAccessibleCurrency } from "./currencies.js";
@@ -63,7 +64,7 @@ export async function listAccounts(pool, personId) {
     `SELECT a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense,
             a.parent_account_id, a.AccountType,
             a.account_currency_id, c.CurrencyAbbreviation, c.scale,
-            COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' THEN li.amount_units ELSE 0 END), 0) AS balance_units,
+            COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' THEN ${signedPostingAmount("li")} ELSE 0 END), 0) AS balance_units,
             MAX(CASE WHEN t.TransactionState = 'posted' AND li.reconciliation_state = 'reconciled'
                      THEN li.reconciled_at END) AS latest_reconciled_date,
             a.archived_at, a.last_viewed_at
@@ -89,7 +90,7 @@ export async function listAccountsPage(pool, personId, { limit = 100, afterAccou
     `SELECT a.account_id, a.AccountName, a.description, a.is_placeholder, a.is_suspense,
             a.parent_account_id, a.AccountType,
             a.account_currency_id, c.CurrencyAbbreviation, c.scale,
-            COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' THEN li.amount_units ELSE 0 END), 0) AS balance_units,
+            COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' THEN ${signedPostingAmount("li")} ELSE 0 END), 0) AS balance_units,
             MAX(CASE WHEN t.TransactionState = 'posted' AND li.reconciliation_state = 'reconciled'
                      THEN li.reconciled_at END) AS latest_reconciled_date,
             a.archived_at, a.last_viewed_at
@@ -149,11 +150,11 @@ export async function recordAccountView(pool, personId, accountId) {
 export async function listAccountLedger(pool, personId, accountId) {
   const account = await getAccount(pool, personId, accountId);
   const [rows] = await pool.query(
-    `SELECT li.line_item_id, li.amount_units, li.memo,
+    `SELECT li.line_item_id, ${signedPostingAmount("li")} AS amount_units, li.memo,
             li.reconciliation_state, li.reconciled_at,
             t.transaction_id, t.TransactionDate, t.description,
             split_line.line_item_id AS split_line_item_id,
-            split_line.amount_units AS split_amount_units,
+            ${signedPostingAmount("split_line")} AS split_amount_units,
             split_line.memo AS split_memo,
             split_account.account_id AS split_account_id,
             split_account.AccountName AS split_account_name,
@@ -568,7 +569,9 @@ export async function attachTags(connection, personId, lineItemId, tags) {
   }
 }
 
-export async function validateTransaction(connection, transactionId, personId, { lock = false } = {}) {
+export async function validateTransaction(connection, transactionId, personId, {
+  lock = false, legacySigned = false,
+} = {}) {
   const lockSql = lock ? " FOR UPDATE" : "";
   const [transactionRows] = await connection.query(
     `SELECT transaction_id, owner_person_id, valuation_currency_id, TransactionState
@@ -578,8 +581,10 @@ export async function validateTransaction(connection, transactionId, personId, {
   const transaction = transactionRows[0];
   if (!transaction) throw applicationError("Transaction not found.", 404, "TRANSACTION_NOT_FOUND");
 
-  const [lines] = await connection.query(
-    `SELECT li.line_item_id, li.amount_units, li.value_units, li.account_id,
+  const [rows] = await connection.query(
+    `SELECT li.line_item_id, ${legacySigned
+      ? "li.amount_units, li.value_units"
+      : "li.side, li.amount_magnitude_units, li.value_magnitude_units"}, li.account_id,
             a.owner_person_id AS account_owner_person_id, a.account_currency_id, a.is_placeholder
        FROM line_items li
        JOIN accounts a ON a.account_id = li.account_id
@@ -587,12 +592,17 @@ export async function validateTransaction(connection, transactionId, personId, {
       ORDER BY li.line_item_id${lockSql}`,
     [transactionId],
   );
+  // Migration 0033 validates invoices before migration 0044 converts the table.
+  const lines = legacySigned ? rows.map((row) => {
+    const [side, amount, value] = postingStorageUnits(row.amount_units, row.value_units);
+    return { ...row, side, amount_magnitude_units: amount, value_magnitude_units: value };
+  }) : rows;
   const valuationCurrencyId = Number(transaction.valuation_currency_id);
   const isSingleLineQuantityAdjustment = lines.length === 1
     && Number(lines[0].account_currency_id) !== valuationCurrencyId
-    && BigInt(lines[0].amount_units) !== 0n
-    && lines[0].value_units != null
-    && BigInt(lines[0].value_units) === 0n;
+    && BigInt(lines[0].amount_magnitude_units) !== 0n
+    && lines[0].value_magnitude_units != null
+    && BigInt(lines[0].value_magnitude_units) === 0n;
   if (lines.length === 0 || (lines.length === 1 && !isSingleLineQuantityAdjustment)) {
     throw applicationError("A transaction requires at least two line items unless it is a single-line zero-value quantity adjustment.",
       400, "TOO_FEW_LINE_ITEMS");
@@ -614,30 +624,28 @@ export async function validateTransaction(connection, transactionId, personId, {
   const usedForeignCurrencies = new Set(
     lines.map((line) => Number(line.account_currency_id)).filter((currencyId) => currencyId !== valuationCurrencyId),
   );
-  if (lines.every((line) => line.value_units != null)) {
-    let valueTotal = 0n;
+  if (lines.every((line) => line.value_magnitude_units != null)) {
+    const totals = { debit: 0n, credit: 0n };
     for (const line of lines) {
-      const amount = BigInt(line.amount_units);
-      const value = BigInt(line.value_units);
+      const amount = BigInt(line.amount_magnitude_units);
+      const value = BigInt(line.value_magnitude_units);
       const currencyId = Number(line.account_currency_id);
       if (currencyId === valuationCurrencyId && value !== amount) {
         throw applicationError("A native-currency line's amount and value must match.", 400, "NATIVE_VALUE_MISMATCH", {
-          lineItemId: Number(line.line_item_id), amountUnits: amount.toString(), valueUnits: value.toString(),
+          lineItemId: Number(line.line_item_id),
+          amountUnits: String(line.side === "credit" ? -amount : amount),
+          valueUnits: String(line.side === "credit" ? -value : value),
         });
       }
       if (currencyId !== valuationCurrencyId && amount === 0n && value !== 0n) {
         throw applicationError("A foreign line cannot carry valuation value without an account-currency amount.",
           400, "VALUE_WITHOUT_AMOUNT", { lineItemId: Number(line.line_item_id) });
       }
-      if (amount !== 0n && value !== 0n && (amount < 0n) !== (value < 0n)) {
-        throw applicationError("A line's amount and valuation value must have the same sign.",
-          400, "INVALID_EXCHANGE_RATE_SIGN", { lineItemId: Number(line.line_item_id) });
-      }
-      valueTotal += value;
+      totals[line.side] += value;
     }
-    if (valueTotal !== 0n) {
+    if (totals.debit !== totals.credit) {
       throw applicationError("Transaction values do not balance.", 400, "UNBALANCED_TRANSACTION", {
-        imbalanceUnits: valueTotal.toString(), valuationCurrencyId,
+        imbalanceUnits: (totals.debit - totals.credit).toString(), valuationCurrencyId,
       });
     }
     return { valid: true, lineItemCount: lines.length, valuationCurrencyId,
@@ -661,15 +669,16 @@ export async function validateTransaction(connection, transactionId, personId, {
     if (!rateByCurrency.has(currencyId)) throw applicationError(`Missing exchange rate for currency ${currencyId}.`, 400, "MISSING_RATE");
   }
 
-  let total = fraction(0n);
+  const totals = { debit: fraction(0n), credit: fraction(0n) };
   for (const line of lines) {
-    const amount = BigInt(line.amount_units);
+    const amount = BigInt(line.amount_magnitude_units);
     const currencyId = Number(line.account_currency_id);
     const value = currencyId === valuationCurrencyId
       ? fraction(amount)
       : fraction(amount * rateByCurrency.get(currencyId).toUnits, rateByCurrency.get(currencyId).fromUnits);
-    total = addFractions(total, value);
+    totals[line.side] = addFractions(totals[line.side], value);
   }
+  const total = addFractions(totals.debit, fraction(-totals.credit.numerator, totals.credit.denominator));
   if (total.numerator !== 0n) {
     throw applicationError("Transaction values do not balance.", 400, "UNBALANCED_TRANSACTION", {
       numerator: total.numerator.toString(), denominator: total.denominator.toString(), valuationCurrencyId,
@@ -679,7 +688,8 @@ export async function validateTransaction(connection, transactionId, personId, {
 }
 
 export async function createTransaction({ personId, description, transactionDate, transactionAt = null,
-  valuationCurrencyId, lineItems, rates, post = true, sourceSystem, sourceId }, runInTransaction = withTransaction) {
+  valuationCurrencyId, lineItems, rates, post = true, sourceSystem, sourceId },
+runInTransaction = withTransaction, { legacySigned = false } = {}) {
   const resolvedTransactionDate = calendarDate(transactionDate);
   const resolvedTransactionAt = normalizeTransactionAt(transactionAt);
   if (!Array.isArray(lineItems) || lineItems.length === 0) throw applicationError("At least one line item is required.");
@@ -715,12 +725,19 @@ export async function createTransaction({ personId, description, transactionDate
         const valueUnits = line.valueUnits != null
           ? integerString(line.valueUnits, "valueUnits")
           : Number(accountRows[0].account_currency_id) === Number(valuationCurrencyId) ? amountUnits : null;
-        const [lineResult] = await connection.query(
-          `INSERT INTO line_items (transaction_id, amount_units, value_units, memo, account_id, source_id)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [transactionId, amountUnits, valueUnits, optionalBoundedText(line.memo, "line memo", 16000), accountId,
-            optionalBoundedText(line.sourceId, "line source id", 128)],
-        );
+        const memo = optionalBoundedText(line.memo, "line memo", 16000);
+        const sourceId = optionalBoundedText(line.sourceId, "line source id", 128);
+        const [lineResult] = legacySigned
+          ? await connection.query(
+            `INSERT INTO line_items (transaction_id, amount_units, value_units, memo, account_id, source_id)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [transactionId, amountUnits, valueUnits, memo, accountId, sourceId],
+          )
+          : await connection.query(
+            `INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [transactionId, ...postingStorageUnits(amountUnits, valueUnits), memo, accountId, sourceId],
+          );
         await attachTags(connection, personId, Number(lineResult.insertId), line.tags);
       }
       for (const rate of Array.isArray(rates) ? rates : []) {
@@ -732,7 +749,7 @@ export async function createTransaction({ personId, description, transactionDate
             integerString(rate.toUnits, "toUnits"), Number(rate.toCurrencyId)],
         );
       }
-      const validation = await validateTransaction(connection, transactionId, personId, { lock: true });
+      const validation = await validateTransaction(connection, transactionId, personId, { lock: true, legacySigned });
       if (post) {
         await connection.query(
           "UPDATE transactions SET TransactionState = 'posted', UpdatedAt = CURRENT_TIMESTAMP() WHERE transaction_id = ? AND owner_person_id = ?",
@@ -779,7 +796,8 @@ export async function updateTransaction({ personId, transactionId, description, 
     await requireAccessibleCurrency(connection, personId, valuationCurrencyId);
 
     const [existingRows] = await connection.query(
-      `SELECT line_item_id, account_id, amount_units, value_units, reconciliation_state, memo,
+      `SELECT line_item_id, account_id, ${signedPostingAmount("line_items")} AS amount_units,
+              ${signedPostingValue("line_items")} AS value_units, reconciliation_state, memo,
               EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = line_items.line_item_id) AS has_invoice_payment
          FROM line_items
         WHERE transaction_id = ?
@@ -875,17 +893,17 @@ export async function updateTransaction({ personId, transactionId, description, 
       const memo = optionalBoundedText(line.memo, "line memo", 16000);
       if (line.id == null) {
         const [lineResult] = await connection.query(
-          `INSERT INTO line_items (transaction_id, amount_units, value_units, memo, account_id, source_id)
-           VALUES (?, ?, ?, ?, ?, NULL)`,
-          [resolvedTransactionId, amountUnits, valueUnits, memo, accountId],
+          `INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id)
+           VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+          [resolvedTransactionId, ...postingStorageUnits(amountUnits, valueUnits), memo, accountId],
         );
         await attachTags(connection, personId, Number(lineResult.insertId), line.tags);
       } else {
         await connection.query(
           `UPDATE line_items
-              SET amount_units = ?, value_units = ?, memo = ?, account_id = ?
+              SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?, account_id = ?
             WHERE line_item_id = ? AND transaction_id = ?`,
-          [amountUnits, valueUnits, memo, accountId, Number(line.id), resolvedTransactionId],
+          [...postingStorageUnits(amountUnits, valueUnits), memo, accountId, Number(line.id), resolvedTransactionId],
         );
       }
     }
@@ -978,7 +996,7 @@ export async function getTransaction(pool, personId, transactionId) {
   );
   if (!transactions.length) throw applicationError("Transaction not found.", 404, "TRANSACTION_NOT_FOUND");
   const [lines] = await pool.query(
-    `SELECT li.line_item_id, li.amount_units, li.value_units, li.reconciliation_state, li.reconciled_at,
+    `SELECT li.line_item_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.reconciliation_state, li.reconciled_at,
             li.memo, li.account_id, a.AccountName,
             a.account_currency_id, c.CurrencyAbbreviation, c.scale
        FROM line_items li JOIN accounts a ON a.account_id = li.account_id

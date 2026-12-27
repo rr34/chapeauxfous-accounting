@@ -1,3 +1,4 @@
+import { signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { withPoolTransaction } from "./db.js";
 import { attachTags, validateTransaction } from "./accounting.js";
 
@@ -106,7 +107,7 @@ async function loadQuestionsByLineIds(connection, personId, lineItemIds) {
   if (!lineItemIds.length) return [];
   const placeholders = lineItemIds.map(() => "?").join(", ");
   const [rows] = await connection.query(
-    `SELECT li.line_item_id, li.transaction_id, li.amount_units, li.value_units, li.memo, li.account_id,
+    `SELECT li.line_item_id, li.transaction_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo, li.account_id,
             li.reconciliation_state, li.reconciled_at,
             t.TransactionDate, t.description AS transaction_description, t.TransactionState,
             a.AccountName, a.account_currency_id, c.CurrencyAbbreviation, c.scale,

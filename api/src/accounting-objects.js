@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { unitsToDecimal } from "./money.js";
 
 function compact(value, maximum = 100) {
@@ -202,7 +203,7 @@ export async function listLineItemObjectsPage(pool, personId, {
     }
   }
   const [rows] = await pool.query(
-    `SELECT li.line_item_id, li.transaction_id, li.account_id, li.amount_units, li.memo,
+    `SELECT li.line_item_id, li.transaction_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, li.memo,
             li.reconciliation_state, t.TransactionDate, t.description AS transaction_description,
             a.AccountName, a.parent_account_id, c.CurrencyAbbreviation
        FROM line_items li

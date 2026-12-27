@@ -1,3 +1,4 @@
+import { postingStorageUnits } from "./posting-units.js";
 import { createHash, randomUUID } from "node:crypto";
 import { withPoolTransaction } from "./db.js";
 import { currencyKey } from "./currencies.js";
@@ -1288,9 +1289,9 @@ export async function insertImportedTransaction(connection, personId, sourceSyst
   for (const line of resolved.lineItems) {
     const [lineResult] = await connection.query(
       `INSERT INTO line_items
-        (transaction_id, amount_units, value_units, memo, account_id, source_id, reconciliation_state)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [transactionId, line.amountUnits, line.valueUnits, line.memo, line.accountId, line.externalId,
+        (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id, reconciliation_state)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [transactionId, ...postingStorageUnits(line.amountUnits, line.valueUnits), line.memo, line.accountId, line.externalId,
         line.reconciliationState ?? "unreconciled"],
     );
     await attachTags(connection, personId, Number(lineResult.insertId), accountingQuestionTags(line.question));

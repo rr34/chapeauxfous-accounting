@@ -1,3 +1,4 @@
+import { postingStorageUnits, signedPostingAmount } from "./posting-units.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createTransaction, invoicePostingSource, validateTransaction } from "./accounting.js";
 import { invoiceMinorToLedgerUnits, ledgerUnitsToInvoiceMinor } from "./invoice-payments.js";
@@ -46,7 +47,8 @@ export async function readLedgerInvoiceLinks(db, owner, transactionId) {
 export async function readInvoiceLines(db, row, transaction, lock = false, { legacyOrder = false } = {}) {
   if (!transaction) return [];
   const [lines] = await db.execute(`SELECT li.line_item_id, li.source_id, li.memo AS description,
-      li.account_id, li.amount_units, li.reconciliation_state, li.invoice_receipt_ref AS receipt_ref, c.scale,
+      li.account_id, ${legacyOrder ? "li.amount_units" : signedPostingAmount("li")} AS amount_units,
+      li.reconciliation_state, li.invoice_receipt_ref AS receipt_ref, c.scale,
       a.AccountType AS account_type, a.archived_at, a.is_suspense, a.is_placeholder
       ${legacyOrder ? "" : `, li.invoice_quantity_millionths, li.invoice_unit_price_minor`}
       ${Number(row.advance_drawn_minor) > 0 ? `, (SELECT SUM(i.advance_amount_minor) FROM accounting_invoices i
@@ -62,11 +64,11 @@ export async function readInvoiceLines(db, row, transaction, lock = false, { leg
   }));
 }
 
-export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = [], postingDate) {
-  return saveInvoiceLedger(db, row, accounts, lines, existing, postingDate);
+export async function saveInvoiceLedgerDraft(db, row, accounts, lines, existing = [], postingDate, options) {
+  return saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, undefined, options);
 }
 
-export async function saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, edit) {
+export async function saveInvoiceLedger(db, row, accounts, lines, existing, postingDate, edit, { legacySigned = false } = {}) {
   const owner = Number(row.owner_person_id);
   const units = (amount) => String(invoiceMinorToLedgerUnits(amount, row.currency, accounts.scale));
   const description = `Invoice #${row.invoice_number}${row.payer_name ? ` · ${row.payer_name}` : ""}`;
@@ -101,7 +103,7 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
     const result = await createTransaction({ personId: owner, transactionDate: postingDate ?? row.created_at.slice(0, 10),
       valuationCurrencyId: accounts.currencyId, description, sourceSystem: invoicePostingSource, sourceId: row.invoice_id,
       lineItems: [arLine, ...billingLines], post: false,
-    }, (work) => work(db));
+    }, (work) => work(db), { legacySigned });
     transactionId = result.transactionId;
     await db.execute("UPDATE accounting_invoices SET ledger_transaction_id = ? WHERE invoice_id = ? AND owner_person_id = ?",
       [transactionId, row.invoice_id, owner]);
@@ -116,21 +118,21 @@ export async function saveInvoiceLedger(db, row, accounts, lines, existing, post
   if (!edit && transaction.TransactionState !== "draft") throw new Error("Only an invoice draft can replace its ledger lines.");
   if (!edit && postingDate != null) await updateInvoiceLedgerDate(db, row, transaction, postingDate);
   const chargeFilter = edit ? "account_id = ?" : "source_id IS NULL";
-  const [updated] = await db.execute(`UPDATE line_items SET account_id = ?, amount_units = ?, value_units = ?, memo = ?
+  const [updated] = await db.execute(`UPDATE line_items SET account_id = ?, side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?
     WHERE transaction_id = ? AND ${chargeFilter}`,
-  [arLine.accountId, arLine.amountUnits, arLine.amountUnits, arLine.memo, transactionId, ...(edit ? [edit.previousReceivableId] : [])]);
+  [arLine.accountId, ...postingStorageUnits(arLine.amountUnits, arLine.amountUnits), arLine.memo, transactionId, ...(edit ? [edit.previousReceivableId] : [])]);
   if (updated.affectedRows !== 1) throw new Error("Invoice must have one receivable posting.");
   for (const line of edit?.removed ?? []) {
     await db.execute("DELETE FROM line_items WHERE line_item_id = ? AND transaction_id = ?", [line.line_item_id, transactionId]);
   }
   for (const [index, line] of billingLines.entries()) {
     if (existing[index]) {
-      await db.execute(`UPDATE line_items SET account_id = ?, amount_units = ?, value_units = ?, memo = ?, invoice_receipt_ref = ?
-        WHERE transaction_id = ? AND line_item_id = ?`, [line.accountId, line.amountUnits, line.amountUnits,
+      await db.execute(`UPDATE line_items SET account_id = ?, side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?, invoice_receipt_ref = ?
+        WHERE transaction_id = ? AND line_item_id = ?`, [line.accountId, ...postingStorageUnits(line.amountUnits, line.amountUnits),
         line.memo, line.receiptRef, transactionId, existing[index].line_item_id]);
     } else {
-      await db.execute(`INSERT INTO line_items (transaction_id, account_id, amount_units, value_units, memo, source_id, invoice_receipt_ref)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`, [transactionId, line.accountId, line.amountUnits, line.amountUnits,
+      await db.execute(`INSERT INTO line_items (transaction_id, account_id, side, amount_magnitude_units, value_magnitude_units, memo, source_id, invoice_receipt_ref)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [transactionId, line.accountId, ...postingStorageUnits(line.amountUnits, line.amountUnits),
         line.memo, line.sourceId, line.receiptRef]);
     }
     await savePresentation(transactionId, index);
@@ -173,9 +175,9 @@ export async function setInvoiceAdvancePosting(db, row, line, amountMinor, sourc
   const transactionId = row.ledger_transaction_id;
   const units = invoiceMinorToLedgerUnits(amountMinor, row.currency, Number(line.scale));
   // Keep the invoice's one A/R line, including a zero line for a fully covered invoice.
-  const [updated] = await db.execute(`UPDATE line_items SET amount_units = ?, value_units = ?
+  const [updated] = await db.execute(`UPDATE line_items SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ?
     WHERE transaction_id = ? AND account_id = ?`,
-  [String(units), String(units), transactionId, row.receivable_account_id]);
+  [...postingStorageUnits(units, units), transactionId, row.receivable_account_id]);
   if (updated.affectedRows !== 1) throw new Error("Invoice must have one receivable posting.");
   if (sourceInvoiceNumber == null) {
     const [removed] = await db.execute("DELETE FROM line_items WHERE transaction_id = ? AND source_id = ?",
@@ -183,8 +185,8 @@ export async function setInvoiceAdvancePosting(db, row, line, amountMinor, sourc
     if (removed.affectedRows !== 1) throw new Error("Invoice advance posting is missing.");
   } else {
     const advance = String(invoiceMinorToLedgerUnits(row.advance_amount_minor, row.currency, Number(line.scale)));
-    await db.execute(`INSERT INTO line_items (transaction_id, account_id, amount_units, value_units, memo, source_id)
-      VALUES (?, ?, ?, ?, ?, ?)`, [transactionId, line.account_id, advance, advance,
+    await db.execute(`INSERT INTO line_items (transaction_id, account_id, side, amount_magnitude_units, value_magnitude_units, memo, source_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`, [transactionId, line.account_id, ...postingStorageUnits(advance, advance),
       `Advance applied from invoice #${sourceInvoiceNumber}`, row.invoice_id]);
   }
 }

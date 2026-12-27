@@ -1,3 +1,4 @@
+import { signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { createHash, randomUUID } from "node:crypto";
 import { withPoolTransaction } from "./db.js";
 import { pruneOwnerAccountingImportPlans } from "./import-plan-retention.js";
@@ -55,7 +56,7 @@ async function loadTransactionSnapshot(connection, personId, importJobId, lock =
     [importJobId, personId],
   );
   const [lines] = await connection.query(
-    `SELECT li.line_item_id, li.transaction_id, li.amount_units, li.value_units,
+    `SELECT li.line_item_id, li.transaction_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units,
             li.memo, li.account_id, li.reconciliation_state, li.reconciled_at, li.source_id
        FROM line_items li
        JOIN transactions t ON t.transaction_id = li.transaction_id

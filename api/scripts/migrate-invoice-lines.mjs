@@ -81,14 +81,15 @@ export async function migrateInvoiceLines(connection) {
           await saveInvoiceLedgerDraft(db, invoice, { receivableId: Number(invoice.receivable_account_id),
             currencyId: Number(invoice.account_currency_id), scale: Number(invoice.scale),
             lineIds: lines.map((line) => Number(line.account_id)) },
-          lines.map((line) => ({ ...line, id: line.invoice_line_id })));
+          lines.map((line) => ({ ...line, id: line.invoice_line_id })), [], undefined, { legacySigned: true });
           const [[saved]] = await db.execute("SELECT ledger_transaction_id FROM accounting_invoices WHERE invoice_id = ?",
             [invoice.invoice_id]);
           invoice.ledger_transaction_id = saved.ledger_transaction_id;
         }
         if (!invoice.ledger_transaction_id) continue;
         const transaction = await invoiceTransaction(db, invoice);
-        await validateTransaction(db, Number(transaction.transaction_id), Number(invoice.owner_person_id), { lock: true });
+        await validateTransaction(db, Number(transaction.transaction_id), Number(invoice.owner_person_id),
+          { lock: true, legacySigned: true });
         const projected = await readInvoiceLines(db, invoice, transaction, false, { legacyOrder: true });
         requireMatch(projected.reduce((sum, line) => sum + BigInt(line.amount_minor), 0n) === total,
           invoice, "the projected ledger lines do not equal the invoice total.");

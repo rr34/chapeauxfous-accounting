@@ -1,3 +1,4 @@
+import { signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { createHash } from "node:crypto";
 import { invoicePostingSource } from "./accounting.js";
 import { accountingQuestionTagKeys } from "./accounting-questions.js";
@@ -71,7 +72,7 @@ export async function replacePostingAccount({ pool, personId, sourceAccountId, t
     }
 
     const [splits] = await connection.query(
-      `SELECT li.line_item_id, li.transaction_id, li.amount_units, li.value_units, li.reconciliation_state,
+      `SELECT li.line_item_id, li.transaction_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.reconciliation_state,
               t.TransactionDate,
               EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = li.line_item_id) AS applied_payment,
               EXISTS (SELECT 1 FROM lineitems_tags_join j JOIN tags g ON g.tag_id = j.tag_id

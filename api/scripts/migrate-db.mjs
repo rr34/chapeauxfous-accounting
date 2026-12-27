@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { pool, databaseName } from "../src/db.js";
 import { pendingMigrations, readMigrationLedger, splitMariaDbStatements } from "./migrations.mjs";
 import { migrateInvoiceLines } from "./migrate-invoice-lines.mjs";
+import { signedPostingAmount, signedPostingValue } from "../src/posting-units.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ledgerFilename = path.resolve(here, "../../db/migrations.sql");
@@ -54,6 +55,47 @@ async function assertInvoiceAccountBackfill(connection) {
   }
 }
 
+async function migratePostingSides(connection, statements) {
+  const [legacyColumns] = await connection.query(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'line_items'
+      AND COLUMN_NAME IN ('amount_units', 'value_units')`);
+  // A retry can follow a successful final ALTER and a failed schema-version update.
+  if (legacyColumns.length === 0) {
+    const [columns] = await connection.query(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'line_items'
+        AND (COLUMN_NAME = 'value_magnitude_units'
+          OR (COLUMN_NAME IN ('side', 'amount_magnitude_units') AND IS_NULLABLE = 'NO'))`);
+    if (columns.length !== 3) throw new Error("Posting side migration found an incomplete line_items schema.");
+    return;
+  }
+  if (legacyColumns.length !== 2) throw new Error("Posting side migration requires both legacy posting columns.");
+  const [addColumns, backfill, finalize] = statements;
+  await connection.query(addColumns);
+  const [[firstPending]] = await connection.query(
+    "SELECT MIN(line_item_id) AS first_id FROM line_items WHERE side IS NULL",
+  );
+  let firstId = firstPending.first_id;
+  while (firstId != null) {
+    const [batch] = await connection.query(
+      "SELECT line_item_id FROM line_items WHERE line_item_id >= ? ORDER BY line_item_id LIMIT 10000",
+      [firstId],
+    );
+    if (!batch.length) break;
+    const lastId = batch.at(-1).line_item_id;
+    await connection.query(backfill, [firstId, lastId]);
+    firstId = String(BigInt(lastId) + 1n);
+  }
+  const [inexact] = await connection.query(`SELECT li.line_item_id FROM line_items li
+    WHERE li.side IS NULL OR li.side NOT IN ('debit', 'credit')
+      OR NOT (${signedPostingAmount("li")} <=> li.amount_units)
+      OR NOT (${signedPostingValue("li")} <=> li.value_units)
+    LIMIT 1`);
+  if (inexact.length) {
+    throw new Error(`Posting ${inexact[0].line_item_id} cannot be converted exactly to a shared debit or credit side. The legacy columns are intact.`);
+  }
+  await connection.query(finalize);
+}
+
 async function main() {
   const migrations = readMigrationLedger(ledgerFilename);
   const connection = await pool.getConnection();
@@ -75,11 +117,16 @@ async function main() {
     for (const migration of pending) {
       if (migration.version === 30) await assertInvoiceAccountBackfill(connection);
       console.log(`Applying ${migration.label}...`);
-      for (const statement of splitMariaDbStatements(migration.sql, migration.label)) {
-        if (migration.version === 33 && statement === "DROP TABLE IF EXISTS accounting_invoice_lines;") {
-          await migrateInvoiceLines(connection);
+      const statements = splitMariaDbStatements(migration.sql, migration.label);
+      if (migration.version === 44) {
+        await migratePostingSides(connection, statements);
+      } else {
+        for (const statement of statements) {
+          if (migration.version === 33 && statement === "DROP TABLE IF EXISTS accounting_invoice_lines;") {
+            await migrateInvoiceLines(connection);
+          }
+          await connection.query(statement);
         }
-        await connection.query(statement);
       }
       const [result] = await connection.query(
         `UPDATE ${metadataTable}

@@ -1,3 +1,4 @@
+import { signedFixtureUnits } from "./posting-fixtures.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -237,9 +238,11 @@ function memoryPool() {
             return [{ insertId: row.transaction_id }];
           }
           if (sql.includes("INSERT INTO line_items")) {
-            const [transactionId, amountUnits, valueUnits, memo, accountId, sourceId, reconciliationState] = params;
+            const [transactionId, side, amount, value, memo, accountId, sourceId, reconciliationState] = params;
             const row = { line_item_id: state.nextLineItemId++, transaction_id: transactionId,
-              amount_units: amountUnits, value_units: valueUnits, memo, account_id: accountId, source_id: sourceId,
+              side, amount_magnitude_units: amount, value_magnitude_units: value,
+              amount_units: signedFixtureUnits(side, amount), value_units: signedFixtureUnits(side, value),
+              memo, account_id: accountId, source_id: sourceId,
               reconciliation_state: reconciliationState };
             state.lineItems.push(row);
             return [{ insertId: row.line_item_id }];

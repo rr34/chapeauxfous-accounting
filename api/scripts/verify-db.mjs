@@ -64,7 +64,7 @@ try {
       JOIN line_items l ON l.line_item_id = p.line_item_id
       JOIN transactions t ON t.transaction_id = l.transaction_id
       WHERE t.owner_person_id <> i.owner_person_id OR t.TransactionState <> 'posted'
-        OR l.account_id <> i.receivable_account_id OR l.amount_units >= 0
+        OR l.account_id <> i.receivable_account_id OR l.side <> 'credit' OR l.amount_magnitude_units = 0
         OR p.amount_minor = 0 OR i.stripe_invoice_id IS NOT NULL LIMIT 1`);
     const [unbalanced] = await pool.query(`SELECT i.invoice_id FROM accounting_invoices i
       JOIN accounting_invoice_payments p ON p.invoice_id = i.invoice_id
@@ -74,14 +74,14 @@ try {
         OR (i.amount_remaining_minor = 0 AND i.invoice_status <> 'paid')
         OR (i.amount_remaining_minor > 0 AND i.invoice_status <> 'open') LIMIT 1`);
     if (invalid.length || unbalanced.length) throw new Error("Invoice payment allocations failed ledger or balance verification.");
-    const [credits] = await pool.query(`SELECT i.currency, c.scale, l.amount_units, SUM(p.amount_minor) AS applied_minor
+    const [credits] = await pool.query(`SELECT i.currency, c.scale, l.amount_magnitude_units, SUM(p.amount_minor) AS applied_minor
       FROM accounting_invoice_payments p
       JOIN accounting_invoices i ON i.invoice_id = p.invoice_id
       JOIN line_items l ON l.line_item_id = p.line_item_id
       JOIN accounts a ON a.account_id = l.account_id
       JOIN currencies c ON c.currency_id = a.account_currency_id
-      GROUP BY l.line_item_id, i.currency, c.scale, l.amount_units`);
-    if (credits.some((line) => invoiceMinorToLedgerUnits(line.applied_minor, line.currency, line.scale) > -BigInt(line.amount_units))) {
+      GROUP BY l.line_item_id, i.currency, c.scale, l.amount_magnitude_units`);
+    if (credits.some((line) => invoiceMinorToLedgerUnits(line.applied_minor, line.currency, line.scale) > BigInt(line.amount_magnitude_units))) {
       throw new Error("An invoice payment allocation exceeds its ledger credit.");
     }
   }

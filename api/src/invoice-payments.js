@@ -1,3 +1,4 @@
+import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { z } from "zod";
 import { invoicePostingSource, validateTransaction } from "./accounting.js";
 import { accountingQuestionTagKeys, resolveAccountingQuestionWithConnection } from "./accounting-questions.js";
@@ -65,11 +66,12 @@ const eligibleCredit = `
   WHERE t.owner_person_id = ? AND t.TransactionState = 'posted' AND t.valuation_currency_id = ?
     AND (t.source_system IS NULL OR t.source_system <> ?) AND a.account_currency_id = ?
     AND NOT EXISTS (SELECT 1 FROM accounting_invoices issued WHERE issued.ledger_transaction_id = t.transaction_id)
-    AND li.amount_units < 0 AND (li.value_units IS NULL OR li.value_units = li.amount_units)
+    AND li.side = 'credit' AND li.amount_magnitude_units > 0
+    AND (li.value_magnitude_units IS NULL OR li.value_magnitude_units = li.amount_magnitude_units)
     AND (a.account_id = ? OR (a.is_suspense = 1 AND li.reconciliation_state = 'unreconciled'))
     AND EXISTS (SELECT 1 FROM line_items deposit
       JOIN accounts receiving ON receiving.account_id = deposit.account_id
-      WHERE deposit.transaction_id = t.transaction_id AND deposit.amount_units > 0
+      WHERE deposit.transaction_id = t.transaction_id AND deposit.side = 'debit' AND deposit.amount_magnitude_units > 0
         AND receiving.owner_person_id = t.owner_person_id AND receiving.account_currency_id = a.account_currency_id
         AND receiving.AccountType = 'asset' AND receiving.is_suspense = 0 AND receiving.is_placeholder = 0
         AND receiving.account_id <> ?)`;
@@ -85,7 +87,7 @@ export async function findInvoicePaymentCredits(db, row, ar, text, transactionId
   const [rows] = await db.execute(`SELECT eligible.* FROM (
       SELECT li.line_item_id, t.transaction_id, t.TransactionDate,
         ${description} AS description,
-        a.AccountName, a.is_suspense, li.amount_units,
+        a.AccountName, a.is_suspense, ${signedPostingAmount("li")} AS amount_units,
         COALESCE((SELECT SUM(p.amount_minor) FROM accounting_invoice_payments p WHERE p.line_item_id = li.line_item_id), 0) AS applied_minor
       ${eligibleCredit}
       AND ${match}
@@ -113,7 +115,7 @@ export async function readInvoicePayments(db, invoiceId) {
     JOIN line_items li ON li.line_item_id = p.line_item_id
     JOIN transactions t ON t.transaction_id = li.transaction_id
     LEFT JOIN line_items deposit ON deposit.transaction_id = t.transaction_id
-      AND deposit.amount_units > 0 AND deposit.account_id <> li.account_id
+      AND deposit.side = 'debit' AND deposit.amount_magnitude_units > 0 AND deposit.account_id <> li.account_id
     LEFT JOIN accounts receiving ON receiving.account_id = deposit.account_id
       AND receiving.owner_person_id = t.owner_person_id AND receiving.AccountType = 'asset'
       AND receiving.is_suspense = 0 AND receiving.is_placeholder = 0
@@ -157,7 +159,7 @@ export async function recordInvoicePayment(db, row, ar, input, units, postTransa
 }
 
 export async function linkInvoicePayment(db, row, ar, input, units) {
-  const [[line]] = await db.execute(`SELECT li.line_item_id, li.amount_units, li.value_units, li.memo,
+  const [[line]] = await db.execute(`SELECT li.line_item_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo,
       a.is_suspense, t.transaction_id ${eligibleCredit} AND li.line_item_id = ? FOR UPDATE`,
   [...creditParameters(row, ar), input.line_item_id]);
   if (!line) throw error("That ledger line is no longer available as an invoice payment.", "INVOICE_PAYMENT_LINE_UNAVAILABLE");
@@ -171,7 +173,7 @@ export async function linkInvoicePayment(db, row, ar, input, units) {
 
 async function depositPaymentOptions(db, row, ar, depositId, lock = false) {
   const [lines] = await db.execute(`SELECT li.line_item_id, li.transaction_id, li.account_id,
-      li.amount_units, li.value_units, li.memo, li.reconciliation_state, a.AccountName,
+      ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo, li.reconciliation_state, a.AccountName,
       a.AccountType, a.account_currency_id, a.is_suspense, a.is_placeholder,
       t.TransactionDate, t.description
     FROM line_items deposit
@@ -271,10 +273,10 @@ async function settlePaymentCredit(db, row, ar, line, units, move) {
       await db.execute("UPDATE line_items SET account_id = ? WHERE line_item_id = ?", [ar.account_id, lineItemId]);
     }
   } else {
-    await db.execute("UPDATE line_items SET amount_units = ?, value_units = ? WHERE line_item_id = ?",
-      [String(remaining), line.value_units == null ? null : String(remaining), lineItemId]);
-    const [credit] = await db.execute(`INSERT INTO line_items (transaction_id, amount_units, value_units, memo, account_id)
-      VALUES (?, ?, ?, ?, ?)`, [transactionId, String(-units), String(-units), line.memo, ar.account_id]);
+    await db.execute("UPDATE line_items SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ? WHERE line_item_id = ?",
+      [...postingStorageUnits(remaining, line.value_units == null ? null : remaining), lineItemId]);
+    const [credit] = await db.execute(`INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id)
+      VALUES (?, ?, ?, ?, ?, ?)`, [transactionId, ...postingStorageUnits(-units, -units), line.memo, ar.account_id]);
     lineItemId = credit.insertId;
   }
   await validateTransaction(db, transactionId, Number(row.owner_person_id), { lock: true });

@@ -1,3 +1,4 @@
+import { storedPosting } from "./posting-fixtures.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -271,9 +272,9 @@ test("an existing transaction is updated atomically without replacing retained l
       }
       if (sql.includes("FROM line_items li") && sql.includes("JOIN accounts")) {
         return [[
-          { line_item_id: 10, amount_units: "1250", value_units: "1250", account_id: 20,
+          { line_item_id: 10, side: "debit", amount_magnitude_units: "1250", value_magnitude_units: "1250", account_id: 20,
             account_owner_person_id: 7, account_currency_id: 3, is_placeholder: 0 },
-          { line_item_id: 11, amount_units: "-1250", value_units: "-1250", account_id: 21,
+          { line_item_id: 11, side: "credit", amount_magnitude_units: "1250", value_magnitude_units: "1250", account_id: 21,
             account_owner_person_id: 7, account_currency_id: 3, is_placeholder: 0 },
         ]];
       }
@@ -297,6 +298,8 @@ test("an existing transaction is updated atomically without replacing retained l
   assert.equal(result.validation.valid, true);
   const lineUpdates = statements.filter(({ sql }) => sql.includes("UPDATE line_items"));
   assert.equal(lineUpdates.length, 2);
+  assert.deepEqual(lineUpdates.map(({ params }) => params.slice(0, 3)),
+    [["debit", "1250", "1250"], ["credit", "1250", "1250"]]);
   assert.deepEqual(lineUpdates.map(({ params }) => params.slice(-2)), [[10, 44], [11, 44]]);
   assert.equal(statements.some(({ sql }) => sql.startsWith("INSERT INTO line_items")), false);
   const headerUpdate = statements.find(({ sql }) => sql.startsWith("UPDATE transactions"));
@@ -358,7 +361,7 @@ function fakeConnection({ lines, rates }) {
       if (sql.includes("FROM transactions")) {
         return [[{ transaction_id: 44, owner_person_id: 7, valuation_currency_id: 3, TransactionState: "draft" }]];
       }
-      if (sql.includes("FROM line_items li")) return [lines];
+      if (sql.includes("FROM line_items li")) return [lines.map(storedPosting)];
       if (sql.includes("FROM xrates")) return [rates];
       throw new Error(`Unexpected query: ${sql}`);
     },

@@ -1,3 +1,4 @@
+import { signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { createHash } from "node:crypto";
 import { normalizeDecimalInput, UNSIGNED_DECIMAL_18_INPUT_PATTERN } from "./money.js";
 
@@ -474,7 +475,7 @@ export async function searchTransactionsPage(pool, personId, options = {}) {
             t.TransactionState, t.valuation_currency_id,
             vc.CurrencyAbbreviation AS valuation_currency_code, vc.scale AS valuation_scale,
             t.source_system AS transaction_source_system, t.source_id AS transaction_source_id,
-            li.line_item_id, li.amount_units, li.value_units, li.memo AS line_memo,
+            li.line_item_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo AS line_memo,
             li.source_id AS line_source_id, li.reconciliation_state, li.reconciled_at,
             li.account_id, a.AccountName, a.account_currency_id,
             ac.CurrencyAbbreviation AS account_currency_code, ac.scale AS account_scale,

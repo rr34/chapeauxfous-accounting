@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { z } from "zod";
 import { invoiceLineId, readInvoiceLines } from "./invoice-ledger.js";
 import { ledgerUnitsToInvoiceMinor } from "./invoice-payments.js";
@@ -36,7 +37,7 @@ export async function findInvoiceAdvances(db, row, invoiceNumber) {
       AND (? IS NULL OR i.invoice_number = ?)
       AND EXISTS (SELECT 1 FROM line_items li JOIN accounts a USING (account_id)
         WHERE li.transaction_id = t.transaction_id AND a.AccountType = 'liability'
-          AND a.archived_at IS NULL AND a.is_placeholder = 0 AND a.is_suspense = 0 AND li.amount_units < 0)
+          AND a.archived_at IS NULL AND a.is_placeholder = 0 AND a.is_suspense = 0 AND li.side = 'credit' AND li.amount_magnitude_units > 0)
     ORDER BY i.invoice_number DESC LIMIT 50`, [row.owner_person_id, row.currency, row.invoice_id,
     normalizedPayer(row.payer_email), normalizedPayer(row.payer_email), normalizedPayer(row.payer_name),
     invoiceNumber ?? null, invoiceNumber ?? null]);
@@ -68,7 +69,7 @@ export function sameInvoicePayer(source, target) {
 
 export async function readAppliedAdvance(db, row) {
   if (!row.advance_source_line_item_id) return null;
-  const [[source]] = await db.execute(`SELECT i.invoice_id, i.invoice_number, li.line_item_id, li.source_id, li.amount_units,
+  const [[source]] = await db.execute(`SELECT i.invoice_id, i.invoice_number, li.line_item_id, li.source_id, ${signedPostingAmount("li")} AS amount_units,
       c.scale, (SELECT SUM(target.advance_amount_minor) FROM accounting_invoices target
         WHERE target.advance_source_line_item_id = li.line_item_id) AS drawn_minor
     FROM line_items li JOIN accounting_invoices i ON i.ledger_transaction_id = li.transaction_id

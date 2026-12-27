@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { withPoolTransaction } from "./db.js";
 import { normalBalanceUnits } from "./account-balances.js";
 
@@ -39,7 +40,7 @@ export async function reconcileAccountThroughDate({ pool, personId, accountId, b
         "BALANCE_ASSERTION_REQUIRED", { accountId: resolvedAccountId, balanceDate: date }, 409);
     }
     const [lines] = await connection.query(
-      `SELECT li.line_item_id, li.amount_units, li.reconciliation_state, li.reconciled_at
+      `SELECT li.line_item_id, ${signedPostingAmount("li")} AS amount_units, li.reconciliation_state, li.reconciled_at
          FROM line_items li
          JOIN transactions t ON t.transaction_id = li.transaction_id
         WHERE li.account_id = ? AND t.owner_person_id = ?

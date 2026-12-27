@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import Stripe from "stripe";
 import { z } from "zod";
@@ -298,7 +299,7 @@ async function reclassifyInvoicePosting(db, owner, posting, assignments) {
 }
 
 async function reclassifyInvoiceReceivable(db, row, posting, accountId, scale) {
-  const [charges] = await db.execute(`SELECT line_item_id, amount_units, reconciliation_state
+  const [charges] = await db.execute(`SELECT line_item_id, ${signedPostingAmount("line_items")} AS amount_units, reconciliation_state
     FROM line_items WHERE transaction_id = ? AND account_id = ? FOR UPDATE`,
   [posting.transaction_id, row.receivable_account_id]);
   const [charge] = charges;
@@ -306,9 +307,9 @@ async function reclassifyInvoiceReceivable(db, row, posting, accountId, scale) {
     throw fail("The posted receivable does not match the invoice total.", "INVOICE_POSTING_LINE_MISMATCH");
   }
   const [credits] = await db.execute(`SELECT li.line_item_id, li.transaction_id, li.account_id,
-      li.amount_units, li.reconciliation_state, t.TransactionState,
+      ${signedPostingAmount("li")} AS amount_units, li.reconciliation_state, t.TransactionState,
       EXISTS (SELECT 1 FROM line_items deposit WHERE deposit.transaction_id = li.transaction_id
-        AND deposit.account_id = ? AND deposit.amount_units > 0) AS target_is_receiving_account
+        AND deposit.account_id = ? AND deposit.side = 'debit' AND deposit.amount_magnitude_units > 0) AS target_is_receiving_account
     FROM line_items li JOIN transactions t USING (transaction_id)
     WHERE t.owner_person_id = ? AND EXISTS (
       SELECT 1 FROM accounting_invoice_payments p WHERE p.invoice_id = ? AND p.line_item_id = li.line_item_id)
@@ -969,7 +970,7 @@ export function createInvoiceService(pool, {
     const splitsByInvoice = new Map(page.map(({ invoice_id }) => [invoice_id, []]));
     if (page.length) {
       const [splits] = await pool.execute(`SELECT i.invoice_id, i.currency, a.account_id, a.AccountName AS account_name,
-        c.scale, SUM(li.amount_units) AS amount_units
+        c.scale, SUM(${signedPostingAmount("li")}) AS amount_units
         FROM accounting_invoices i
         JOIN transactions t ON t.transaction_id = i.ledger_transaction_id AND t.owner_person_id = i.owner_person_id
         JOIN line_items li ON li.transaction_id = t.transaction_id AND li.account_id <> i.receivable_account_id

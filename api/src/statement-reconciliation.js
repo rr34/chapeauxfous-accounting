@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { normalBalanceSign, normalBalanceUnits } from "./account-balances.js";
 
 function applicationError(message, status = 400, code = "INVALID_RECONCILIATION_CONTEXT", details = undefined) {
@@ -77,9 +78,9 @@ export async function getStatementReconciliationContext({ pool, personId, accoun
             closing.account_balance_assertion_id AS closing_assertion_id,
             closing.known_balance_units AS closing_known_balance_units,
             COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' AND t.TransactionDate <= ?
-                              THEN li.amount_units ELSE 0 END), 0) AS opening_posting_units,
+                              THEN ${signedPostingAmount("li")} ELSE 0 END), 0) AS opening_posting_units,
             COALESCE(SUM(CASE WHEN t.TransactionState = 'posted' AND t.TransactionDate <= ?
-                              THEN li.amount_units ELSE 0 END), 0) AS closing_posting_units
+                              THEN ${signedPostingAmount("li")} ELSE 0 END), 0) AS closing_posting_units
        FROM accounts a
        JOIN currencies c ON c.currency_id = a.account_currency_id
        LEFT JOIN account_balance_assertions opening

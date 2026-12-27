@@ -1,3 +1,4 @@
+import { signedPostingAmount } from "./posting-units.js";
 import { createHash } from "node:crypto";
 import { decimalToUnits } from "./money.js";
 import { normalBalanceSign } from "./account-balances.js";
@@ -427,7 +428,7 @@ export async function analyzeStatementObservations({ pool, personId, observation
   const [existingRows] = await pool.query(
     `SELECT t.transaction_id, t.TransactionDate, t.TransactionState,
             t.description AS transaction_description, t.source_system AS transaction_source_system,
-            t.source_id AS transaction_source_id, li.line_item_id, li.amount_units,
+            t.source_id AS transaction_source_id, li.line_item_id, ${signedPostingAmount("li")} AS amount_units,
             li.memo AS line_memo, li.source_id AS line_source_id, li.account_id
        FROM line_items li
        JOIN transactions t ON t.transaction_id = li.transaction_id

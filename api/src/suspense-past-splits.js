@@ -1,3 +1,4 @@
+import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { findOrCreateTag, invoicePostingSource, validateTransaction } from "./accounting.js";
@@ -31,7 +32,7 @@ function splitError(message, code = "INVALID_PAST_SPLIT", status = 400) {
 
 async function readTarget(db, personId, lineItemId, lock = false) {
   const [[row]] = await db.query(
-    `SELECT li.line_item_id, li.transaction_id, li.account_id, li.amount_units, li.value_units, li.memo,
+    `SELECT li.line_item_id, li.transaction_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo,
             li.reconciliation_state, a.account_currency_id, a.is_suspense, c.CurrencyAbbreviation, c.scale,
             t.TransactionState, t.TransactionDate, t.description, t.source_system, t.valuation_currency_id,
             EXISTS (SELECT 1 FROM accounting_invoices i WHERE i.ledger_transaction_id = t.transaction_id) AS has_invoice,
@@ -60,10 +61,10 @@ async function readTarget(db, personId, lineItemId, lock = false) {
     currencyId: Number(row.account_currency_id), currencyCode: row.CurrencyAbbreviation.trim(), scale: Number(row.scale),
   };
   const [anchors] = await db.query(
-    `SELECT li.account_id, li.amount_units, a.AccountName
+    `SELECT li.account_id, ${signedPostingAmount("li")} AS amount_units, a.AccountName
        FROM line_items li JOIN accounts a ON a.account_id = li.account_id
        WHERE li.transaction_id = ? AND a.owner_person_id = ? AND a.account_currency_id = ?
-         AND a.AccountType IN ('asset', 'liability') AND a.is_suspense = 0 AND SIGN(li.amount_units) = ?
+         AND a.AccountType IN ('asset', 'liability') AND a.is_suspense = 0 AND SIGN(${signedPostingAmount("li")}) = ?
        ORDER BY li.line_item_id${lock ? " FOR UPDATE" : ""}`,
     [target.transactionId, personId, target.currencyId, amount < 0n ? 1 : -1],
   );
@@ -79,7 +80,7 @@ async function readPastSplits(db, personId, target, { text = "", transactionId =
   const term = recurrenceMerchantSearchTerm(target.description ?? target.memo ?? "");
   const [rows] = await db.query(
     `WITH candidates AS (
-       SELECT t.transaction_id, t.TransactionDate, t.description, funding.amount_units AS funding_amount_units,
+       SELECT t.transaction_id, t.TransactionDate, t.description, ${signedPostingAmount("funding")} AS funding_amount_units,
               EXISTS (SELECT 1 FROM transactions_tags_join j JOIN tags tag ON tag.tag_id = j.tag_id
                 WHERE j.tagged_transaction_id = t.transaction_id AND tag.owner_person_id = t.owner_person_id
                   AND tag.tag_key = ?) AS pinned,
@@ -88,16 +89,16 @@ async function readPastSplits(db, personId, target, { text = "", transactionId =
          FROM transactions t JOIN line_items funding ON funding.transaction_id = t.transaction_id AND funding.account_id = ?
          WHERE t.owner_person_id = ? AND t.TransactionState = 'posted' AND t.valuation_currency_id = ?
            AND (t.TransactionDate < ? OR (t.TransactionDate = ? AND t.transaction_id < ?))
-           AND SIGN(funding.amount_units) = ?
+           AND SIGN(${signedPostingAmount("funding")}) = ?
            AND NOT EXISTS (SELECT 1 FROM line_items sibling WHERE sibling.transaction_id = t.transaction_id
                  AND sibling.account_id = funding.account_id AND sibling.line_item_id <> funding.line_item_id)
            AND (? IS NULL OR t.transaction_id = ?)
            AND (? = '' OR LOCATE(LOWER(?), LOWER(t.description)) > 0 OR CAST(t.transaction_id AS CHAR) = ?)
          ORDER BY (? <> '' AND LOCATE(?, LOWER(t.description)) > 0) DESC,
-           pinned DESC, recurrence_template DESC, (funding.amount_units = ?) DESC, t.TransactionDate DESC, t.transaction_id DESC
+           pinned DESC, recurrence_template DESC, (${signedPostingAmount("funding")} = ?) DESC, t.TransactionDate DESC, t.transaction_id DESC
          LIMIT 200
      )
-     SELECT c.*, li.line_item_id, li.account_id, li.amount_units, li.value_units, li.memo,
+     SELECT c.*, li.line_item_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo,
             a.AccountName, a.account_currency_id, a.is_suspense, a.is_placeholder, a.archived_at
        FROM candidates c JOIN line_items li ON li.transaction_id = c.transaction_id
        JOIN accounts a ON a.account_id = li.account_id AND a.owner_person_id = ?
@@ -203,13 +204,13 @@ export async function applyPastSuspenseSplit({ pool, personId, rawLineItemId, in
     }
     const question = await currentQuestionStatus(db, personId, lineItemId);
     const [first, ...rest] = lines;
-    await db.query(`UPDATE line_items SET account_id = ?, amount_units = ?, value_units = ?, memo = ?
+    await db.query(`UPDATE line_items SET account_id = ?, side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?
       WHERE line_item_id = ? AND transaction_id = ?`,
-    [first.accountId, first.amountUnits, first.amountUnits, first.memo || null, lineItemId, target.transactionId]);
+    [first.accountId, ...postingStorageUnits(first.amountUnits, first.amountUnits), first.memo || null, lineItemId, target.transactionId]);
     const lineItemIds = [lineItemId];
     for (const line of rest) {
-      const [inserted] = await db.query(`INSERT INTO line_items (transaction_id, account_id, amount_units, value_units, memo)
-        VALUES (?, ?, ?, ?, ?)`, [target.transactionId, line.accountId, line.amountUnits, line.amountUnits, line.memo || null]);
+      const [inserted] = await db.query(`INSERT INTO line_items (transaction_id, account_id, side, amount_magnitude_units, value_magnitude_units, memo)
+        VALUES (?, ?, ?, ?, ?, ?)`, [target.transactionId, line.accountId, ...postingStorageUnits(line.amountUnits, line.amountUnits), line.memo || null]);
       lineItemIds.push(Number(inserted.insertId));
     }
     if (question === "open") {

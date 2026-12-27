@@ -1,3 +1,4 @@
+import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { randomUUID } from "node:crypto";
 import { withPoolTransaction } from "./db.js";
 import { attachTags, validateTransaction } from "./accounting.js";
@@ -380,7 +381,7 @@ export async function createPurchaseEvidenceJob({ pool, personId, lineItemIds })
   await withPoolTransaction(pool, async (connection) => {
     const placeholders = ids.map(() => "?").join(", ");
     const [rows] = await connection.query(
-      `SELECT li.line_item_id, li.account_id, li.amount_units, li.reconciliation_state,
+      `SELECT li.line_item_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, li.reconciliation_state,
               a.account_currency_id, a.is_suspense, a.is_placeholder, a.archived_at, t.TransactionState,
               EXISTS (
                 SELECT 1 FROM lineitems_tags_join tagged
@@ -615,7 +616,7 @@ export async function submitPurchaseEvidencePreview({
     if (row.job_status !== "processing") throw purchaseError("Start this purchase-evidence job before submitting evidence.",
       "PURCHASE_EVIDENCE_JOB_NOT_PROCESSING", undefined, 409);
     const [targetRows] = await connection.query(
-      `SELECT pejl.line_item_id, pejl.original_amount_units, li.amount_units, li.account_id,
+      `SELECT pejl.line_item_id, pejl.original_amount_units, ${signedPostingAmount("li")} AS amount_units, li.account_id,
               li.reconciliation_state, t.TransactionState
          FROM accounting_purchase_evidence_job_lines pejl
          JOIN line_items li ON li.line_item_id = pejl.line_item_id
@@ -720,7 +721,7 @@ export async function commitPurchaseEvidenceJob({ pool, personId, purchaseEviden
       "PURCHASE_EVIDENCE_PREVIEW_NOT_READY", undefined, 409);
     const [records] = await connection.query(
       `SELECT per.purchase_evidence_record_id, per.target_line_item_id, per.merchant,
-              pejl.original_amount_units, li.amount_units, li.value_units, li.account_id,
+              pejl.original_amount_units, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.account_id,
               li.transaction_id, li.reconciliation_state, t.TransactionState
          FROM accounting_purchase_evidence_records per
          JOIN accounting_purchase_evidence_job_lines pejl
@@ -759,9 +760,9 @@ export async function commitPurchaseEvidenceJob({ pool, personId, purchaseEviden
         if (index === 0) {
           resultingLineItemId = Number(record.target_line_item_id);
           await connection.query(
-            `UPDATE line_items SET amount_units = ?, value_units = ?, memo = ?, source_id = ?
+            `UPDATE line_items SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?, source_id = ?
               WHERE line_item_id = ?`,
-            [amountUnits.toString(), valueUnits?.toString() ?? null, String(item.description),
+            [...postingStorageUnits(amountUnits, valueUnits), String(item.description),
               `purchase-evidence:${record.purchase_evidence_record_id}:${item.item_ordinal}`, resultingLineItemId],
           );
           await replaceQuestionTag(connection, personId, resultingLineItemId,
@@ -769,9 +770,9 @@ export async function commitPurchaseEvidenceJob({ pool, personId, purchaseEviden
         } else {
           const [inserted] = await connection.query(
             `INSERT INTO line_items
-              (transaction_id, amount_units, value_units, memo, account_id, source_id)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [Number(record.transaction_id), amountUnits.toString(), valueUnits?.toString() ?? null,
+              (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [Number(record.transaction_id), ...postingStorageUnits(amountUnits, valueUnits),
               String(item.description), Number(record.account_id),
               `purchase-evidence:${record.purchase_evidence_record_id}:${item.item_ordinal}`],
           );

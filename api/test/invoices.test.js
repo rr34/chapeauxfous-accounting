@@ -1,3 +1,4 @@
+import { signedFixtureUnits, storedPosting } from "./posting-fixtures.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -53,7 +54,7 @@ test("invoice table filters before paginating and totals ledger splits by accoun
     receivable_account_id: "11", currency: "USD" };
   const invoiceIds = [id, ...Array.from({ length: 25 }, (_, index) => `${id.slice(0, -2)}${String(index).padStart(2, "0")}`)];
   const service = createInvoiceService({ async execute(sql, params) {
-    if (sql.includes("SUM(li.amount_units)")) {
+    if (sql.includes("SUM(") && sql.includes("AS amount_units")) {
       assert.match(sql, /li.transaction_id = t.transaction_id AND li.account_id <> i.receivable_account_id/);
       assert.match(sql, /WHERE i.owner_person_id = \? AND i.invoice_id IN/);
       assert.match(sql, /GROUP BY i.invoice_id, i.currency, a.account_id/);
@@ -148,12 +149,15 @@ test("drafts can change recipient and append a line, while local paid invoices c
       if (sql.includes("FROM accounts a JOIN currencies")) return [accounts];
       if (sql.startsWith("UPDATE line_items")) {
         const line = sql.includes("source_id IS NULL") ? lines[0] : lines.find((item) => item.line_item_id === values.at(-1));
-        [line.account_id, line.amount_units, , line.description, line.receipt_ref] = values;
+        const [accountId, side, amount, , description, receiptRef] = values;
+        Object.assign(line, { account_id: accountId, amount_units: signedFixtureUnits(side, amount),
+          description, receipt_ref: receiptRef });
         line.receipt_ref = sql.includes("source_id IS NULL") ? null : line.receipt_ref;
         return [{ affectedRows: 1 }];
       }
       if (sql.startsWith("INSERT INTO line_items")) {
-        const [, account_id, amount_units, , description, source_id, receipt_ref] = values;
+        const [, account_id, side, amount, , description, source_id, receipt_ref] = values;
+        const amount_units = signedFixtureUnits(side, amount);
         lines.push({ line_item_id: lines.length + 1, account_id, amount_units, description, source_id, receipt_ref });
         return [[]];
       }
@@ -174,7 +178,7 @@ test("drafts can change recipient and append a line, while local paid invoices c
     async query(sql) {
       if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1 }]];
       if (sql.includes("FROM line_items")) return [lines.map((line) => ({
-        ...line, account_owner_person_id: 7, account_currency_id: 1, is_placeholder: 0,
+        ...storedPosting(line), account_owner_person_id: 7, account_currency_id: 1, is_placeholder: 0,
       }))];
       assert.match(sql, /FROM xrates/);
       return [[]];
@@ -277,7 +281,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
         ...accounts.map((account) => ({ ...account, scale: 3 })),
         { account_id: 14, type: "asset", name: "Other receivables", is_suspense: 0, account_currency_id: 1, scale: 3 },
       ]];
-      if (sql.startsWith("SELECT line_item_id, amount_units")) {
+      if (sql.startsWith("SELECT line_item_id,") && sql.includes("AS amount_units")) {
         assert.deepEqual(args, [42, 11]);
         return [[ledgerLines[0]]];
       }
@@ -299,12 +303,14 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
       }
       if (sql.startsWith("UPDATE line_items")) {
         assert.equal(transactionOpen, true);
-        if (sql.includes("amount_units = ?")) {
+        if (sql.includes("amount_magnitude_units = ?")) {
+          const [accountId, side, amount, value, memo, receiptRef] = args;
           const line = sql.includes("AND account_id = ?")
-            ? ledgerLines.find((item) => item.account_id === args[5])
-            : ledgerLines.find((item) => item.line_item_id === args[6]);
-          [line.account_id, line.amount_units, line.value_units, line.memo] = args;
-          if (args.length === 7) line.receipt_ref = args[4];
+            ? ledgerLines.find((item) => item.account_id === args.at(-1))
+            : ledgerLines.find((item) => item.line_item_id === args.at(-1));
+          Object.assign(line, { account_id: accountId, amount_units: signedFixtureUnits(side, amount),
+            value_units: signedFixtureUnits(side, value), memo });
+          if (args.length === 8) line.receipt_ref = receiptRef;
           return [{ affectedRows: 1 }];
         }
         const line = (args[2] === 42 ? ledgerLines : paymentLines).find((line) => line.line_item_id === args[1]);
@@ -319,7 +325,9 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
         return [[]];
       }
       if (sql.startsWith("INSERT INTO line_items")) {
-        const [transactionId, account_id, amount_units, value_units, memo, source_id, receipt_ref] = args;
+        const [transactionId, account_id, side, amount, value, memo, source_id, receipt_ref] = args;
+        const amount_units = signedFixtureUnits(side, amount);
+        const value_units = signedFixtureUnits(side, value);
         assert.equal(transactionId, 42);
         ledgerLines.push({ line_item_id: 4, account_id, amount_units, value_units, memo, source_id, receipt_ref,
           account_owner_person_id: 7, account_currency_id: 1 });
@@ -393,7 +401,7 @@ test("issuing a draft posts its assigned accounts once and rolls back a failed l
         assert.equal(args[1], 7);
         return [[{ ...posting, transaction_id: args[0], valuation_currency_id: posting.valuation_currency_id ?? 1 }]];
       }
-      if (sql.includes("FROM line_items")) return [args[0] === 42 ? ledgerLines : paymentLines];
+      if (sql.includes("FROM line_items")) return [(args[0] === 42 ? ledgerLines : paymentLines).map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
     },
@@ -591,8 +599,8 @@ test("a confirmed invoice sends once, with an owner- and revision-bound handoff"
     async query(sql) {
       if (sql.includes("FROM transactions")) return [[{ ...posting, valuation_currency_id: 1 }]];
       if (sql.includes("FROM line_items")) return [[
-        { amount_units: "2500", account_owner_person_id: 7, account_currency_id: 1 },
-        { amount_units: "-2500", account_owner_person_id: 7, account_currency_id: 1 },
+        { side: "debit", amount_magnitude_units: "2500", value_magnitude_units: "2500", account_owner_person_id: 7, account_currency_id: 1 },
+        { side: "credit", amount_magnitude_units: "2500", value_magnitude_units: "2500", account_owner_person_id: 7, account_currency_id: 1 },
       ]];
       assert.match(sql, /FROM xrates/);
       return [[]];
@@ -718,13 +726,15 @@ test("adoption retains the original Stripe invoice and only reads Stripe", async
       if (sql.startsWith("INSERT INTO transactions")) return [{ insertId: 42 }];
       if (sql.includes("FROM accounts")) return [[{ account_id: args[0], account_currency_id: 1, is_placeholder: 0 }]];
       if (sql.startsWith("INSERT INTO line_items")) {
-        const [, amount_units, value_units, description, account_id, source_id] = args;
+        const [, side, amount, value, description, account_id, source_id] = args;
+        const amount_units = signedFixtureUnits(side, amount);
+        const value_units = signedFixtureUnits(side, value);
         lines.push({ line_item_id: lines.length + 1, amount_units, value_units, description, account_id, source_id,
           account_owner_person_id: 7, account_currency_id: 1, is_placeholder: 0, scale: 2, receipt_ref: null });
         return [{ insertId: lines.length }];
       }
       if (sql.includes("FROM transactions")) return [[transaction]];
-      if (sql.includes("FROM line_items")) return [lines];
+      if (sql.includes("FROM line_items")) return [lines.map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
     },

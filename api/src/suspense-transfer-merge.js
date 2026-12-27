@@ -1,3 +1,4 @@
+import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { withPoolTransaction } from "./db.js";
 import { getTransaction, validateTransaction } from "./accounting.js";
 import { accountingQuestionTagKeys } from "./accounting-questions.js";
@@ -142,7 +143,7 @@ export async function mergeSuspenseTransferPair({
   const result = await withPoolTransaction(pool, async (connection) => {
     const placeholders = ids.map(() => "?").join(", ");
     const [selected] = await connection.query(
-      `SELECT li.line_item_id, li.transaction_id, li.amount_units, li.account_id,
+      `SELECT li.line_item_id, li.transaction_id, ${signedPostingAmount("li")} AS amount_units, li.account_id,
               li.reconciliation_state, a.account_currency_id, a.is_suspense,
               t.TransactionDate, t.description, t.valuation_currency_id, c.CurrencyAbbreviation AS valuation_currency_code,
               t.TransactionState,
@@ -212,7 +213,7 @@ export async function mergeSuspenseTransferPair({
 
     const txPlaceholders = transactionIds.map(() => "?").join(", ");
     const [lines] = await connection.query(
-      `SELECT li.line_item_id, li.transaction_id, li.account_id, li.amount_units, li.value_units, li.memo,
+      `SELECT li.line_item_id, li.transaction_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo,
               a.account_currency_id, a.AccountName, a.is_suspense
          FROM line_items li
          JOIN accounts a ON a.account_id = li.account_id
@@ -290,14 +291,17 @@ export async function mergeSuspenseTransferPair({
       const lineId = Number(line.line_item_id);
       const value = values.get(lineId).toString();
       if (line.value_units == null || String(line.value_units) !== value) {
-        await connection.query("UPDATE line_items SET value_units = ? WHERE line_item_id = ?", [value, lineId]);
+        const [side, , magnitude] = postingStorageUnits(line.amount_units, value);
+        await connection.query("UPDATE line_items SET side = ?, value_magnitude_units = ? WHERE line_item_id = ?",
+          [side, magnitude, lineId]);
       }
     }
     for (const line of absorbedLines) {
       const lineId = Number(line.line_item_id);
       const memo = line === absorbedOther ? appendAbsorbedHeaderToMemo(line.memo, absorbedSelected.description) : line.memo;
-      await connection.query("UPDATE line_items SET transaction_id = ?, memo = ?, value_units = ? WHERE line_item_id = ?",
-        [retainedId, memo, values.get(lineId).toString(), lineId]);
+      const [side, , magnitude] = postingStorageUnits(line.amount_units, values.get(lineId));
+      await connection.query("UPDATE line_items SET transaction_id = ?, memo = ?, side = ?, value_magnitude_units = ? WHERE line_item_id = ?",
+        [retainedId, memo, side, magnitude, lineId]);
     }
     if (ratesToMove.length) {
       await connection.query("UPDATE xrates SET transaction_id = ? WHERE owner_person_id = ? AND xrate_id IN (?)",
