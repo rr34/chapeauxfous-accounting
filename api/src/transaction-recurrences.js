@@ -18,13 +18,14 @@ function seriesFromRow(row) {
     tagId: Number(row.tag_id), label: row.tag_value, cadence: row.recurrence_cadence, anchorDate: row.recurrence_anchor_date,
     templateTransactionId: row.recurrence_template_transaction_id == null ? null : Number(row.recurrence_template_transaction_id),
     active: Number(row.recurrence_active) === 1,
+    dismissedThrough: row.recurrence_dismissed_through ?? null,
   };
 }
 
 async function readSeriesRows(pool, personId, tagId = null, lock = false) {
   const [rows] = await pool.query(
     `SELECT tag.tag_id, tag.tag_value, tag.recurrence_cadence, tag.recurrence_anchor_date,
-            tag.recurrence_template_transaction_id, tag.recurrence_active
+            tag.recurrence_template_transaction_id, tag.recurrence_active, tag.recurrence_dismissed_through
        FROM tags tag
       WHERE tag.owner_person_id = ? AND tag.tag_key = ? AND ${recurrenceScheduleSql}
         ${tagId == null ? "" : "AND tag.tag_id = ?"}
@@ -254,7 +255,8 @@ function expectedDates(rule, lastConfirmed, through) {
   const savedDateIsLaterCycle = nextFromHistory < rule.anchorDate
     && recurrenceDates(nextFromHistory, rule.cadence, rule.anchorDate, rule.anchorDate).length > 0;
   const anchor = savedDateIsLaterCycle ? nextFromHistory : rule.anchorDate;
-  return recurrenceDates(anchor, rule.cadence, addDays(lastConfirmed, 1), through);
+  const after = rule.dismissedThrough && rule.dismissedThrough > lastConfirmed ? rule.dismissedThrough : lastConfirmed;
+  return recurrenceDates(anchor, rule.cadence, addDays(after, 1), through);
 }
 
 export async function dismissRecurrenceProjection(pool, personId, rawTagId, rawDate, rawAsOf) {
@@ -264,15 +266,14 @@ export async function dismissRecurrenceProjection(pool, personId, rawTagId, rawD
   if (date >= asOf) throw recurrenceError("Only overdue projections can be dismissed.");
   return withPoolTransaction(pool, async (connection) => {
     const rule = await requireSeries(connection, personId, tagId, true);
-    const history = await readOccurrences(connection, personId, tagId);
-    const lastConfirmed = history.find(({ state }) => state === "posted")?.date;
-    if (expectedDates(rule, lastConfirmed, date).includes(date)) {
+    if (!rule.dismissedThrough || rule.dismissedThrough < date) {
       await connection.query(
-        `INSERT INTO recurrence_projection_dismissals (tag_id, expected_date) VALUES (?, ?)
-         ON DUPLICATE KEY UPDATE expected_date = VALUES(expected_date)`, [tagId, date],
+        "UPDATE tags SET recurrence_dismissed_through = ? WHERE tag_id = ? AND owner_person_id = ?",
+        [date, tagId, personId],
       );
+      return { tagId, dismissedThrough: date };
     }
-    return { tagId, date };
+    return { tagId, dismissedThrough: rule.dismissedThrough };
   });
 }
 
@@ -281,15 +282,7 @@ export async function forecastRecurrences(pool, personId, start, range) {
   const days = Number(range ?? 30);
   if (![30, 90, 365].includes(days)) throw recurrenceError("Choose a forecast of 30, 90, or 365 days.");
   const through = addDays(asOf, days - 1);
-  const [series, occurrences, [dismissals]] = await Promise.all([
-    readSeriesRows(pool, personId),
-    readOccurrences(pool, personId),
-    pool.query(
-      `SELECT d.tag_id, d.expected_date FROM recurrence_projection_dismissals d
-         JOIN tags tag ON tag.tag_id = d.tag_id WHERE tag.owner_person_id = ?`, [personId],
-    ),
-  ]);
-  const dismissed = new Set(dismissals.map(({ tag_id, expected_date }) => `${tag_id}:${expected_date}`));
+  const [series, occurrences] = await Promise.all([readSeriesRows(pool, personId), readOccurrences(pool, personId)]);
   const historyByTag = new Map();
   for (const occurrence of occurrences) {
     if (occurrence.state !== "posted") continue;
@@ -300,7 +293,7 @@ export async function forecastRecurrences(pool, personId, start, range) {
     const history = historyByTag.get(rule.tagId) ?? [];
     const template = history.find((occurrence) => occurrence.id === rule.templateTransactionId) ?? history[0];
     if (!template) return [];
-    const dates = expectedDates(rule, history[0].date, through).filter((date) => !dismissed.has(`${rule.tagId}:${date}`));
+    const dates = expectedDates(rule, history[0].date, through);
     if (dates.length === 0) return [];
     try {
       const { description, lineItems, state } = await getTransaction(pool, personId, template.id);

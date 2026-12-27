@@ -7,6 +7,29 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0043: recurrence-dismissal-cutoff
+ALTER TABLE tags
+  ADD COLUMN IF NOT EXISTS recurrence_dismissed_through DATE NULL DEFAULT NULL
+    COMMENT 'Last expected date excluded from the forecast for this recurrence tag.';
+
+-- On retry the old table may already have been dropped after copying the cutoffs.
+SET @accounting_copy_dismissals = IF(
+  EXISTS (SELECT 1 FROM information_schema.TABLES
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'recurrence_projection_dismissals'),
+  'UPDATE tags tag
+     JOIN (SELECT tag_id, MAX(expected_date) AS cutoff
+             FROM recurrence_projection_dismissals GROUP BY tag_id) d ON d.tag_id = tag.tag_id
+      SET tag.recurrence_dismissed_through = d.cutoff
+    WHERE tag.tag_key = ''accounting.recurrence''
+      AND (tag.recurrence_dismissed_through IS NULL OR tag.recurrence_dismissed_through < d.cutoff)',
+  'DO 0'
+);
+PREPARE accounting_copy_dismissals FROM @accounting_copy_dismissals;
+EXECUTE accounting_copy_dismissals;
+DEALLOCATE PREPARE accounting_copy_dismissals;
+DROP TABLE IF EXISTS recurrence_projection_dismissals;
+-- end migration 0043
+
 -- migration 0042: recurrence-projection-dismissals
 CREATE TABLE IF NOT EXISTS recurrence_projection_dismissals (
   tag_id INT NOT NULL,

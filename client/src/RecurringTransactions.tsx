@@ -239,7 +239,7 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const account = accounts.find((entry) => entry.id === accountId);
-  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
+  const [dismissedThrough, setDismissedThrough] = useState<Map<number, string>>(() => new Map());
   const [dismissing, setDismissing] = useState<string | null>(null);
   const [dismissError, setDismissError] = useState("");
 
@@ -247,10 +247,10 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
     const key = `${entry.tagId}:${entry.date}`;
     setDismissing(key); setDismissError("");
     try {
-      await api(`/transaction-recurrences/${entry.tagId}/dismissals`, {
+      const result = await api<{ tagId: number; dismissedThrough: string }>(`/transaction-recurrences/${entry.tagId}/dismissals`, {
         method: "POST", body: JSON.stringify({ date: entry.date, asOf }),
       }, token);
-      setDismissed((current) => new Set(current).add(key));
+      setDismissedThrough((current) => new Map(current).set(result.tagId, result.dismissedThrough));
     } catch (error) { setDismissError(errorText(error)); }
     finally { setDismissing(null); }
   }
@@ -268,14 +268,15 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
     let balance = BigInt(account?.balanceUnits ?? 0);
     const sign = account && !debitIncreasesAccount(account.type) ? -1n : 1n;
     return (forecast?.projected ?? []).flatMap((entry) => {
-      if (dismissed.has(`${entry.tagId}:${entry.date}`)) return [];
+      const cutoff = dismissedThrough.get(entry.tagId);
+      if (cutoff && entry.date <= cutoff) return [];
       const lines = entry.transaction.lineItems.filter((line) => line.accountId === account?.id);
       if (account && !lines.length) return [];
       const movement = lines.reduce((total, line) => total + BigInt(line.amountUnits), 0n) * sign;
       balance += movement;
       return [{ ...entry, movement: movement.toString(), balance: balance.toString() }];
     });
-  }, [account, forecast, dismissed]);
+  }, [account, forecast, dismissedThrough]);
   const displayedRows = sortDirection === "asc" ? rows : [...rows].reverse();
   const pastCount = rows.filter((entry) => entry.date < asOf).length;
   const todayIndex = sortDirection === "asc" ? pastCount : rows.length - pastCount;
@@ -305,8 +306,8 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
             <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
           </div>}
           {entry.overdue && <button type="button" className="link-button" disabled={dismissing != null}
-            aria-label={`Dismiss projected ${entry.transaction.description || "transaction"} for ${formatRegisterDate(entry.date)}`}
-            onClick={() => void dismiss(entry)}>{dismissing === `${entry.tagId}:${entry.date}` ? "Dismissing…" : "Dismiss"}</button>}
+            aria-label={`Dismiss ${entry.transaction.description || "transaction"} projections through ${formatRegisterDate(entry.date)}`}
+            onClick={() => void dismiss(entry)}>{dismissing === `${entry.tagId}:${entry.date}` ? "Dismissing…" : "Dismiss through this date"}</button>}
         </>} />} />
     {Boolean(forecast?.series.length) && <details className="recurrence-manage">
       <summary>Manage recurring series</summary>

@@ -6,7 +6,8 @@ process.env.MYSQL_HOST = "127.0.0.1";
 process.env.MYSQL_USER = "test";
 process.env.MYSQL_DATABASE = "accounting_test";
 
-const { forecastRecurrences, recurrenceCandidates, saveRecurrence, setRecurrenceActive } = await import("../src/transaction-recurrences.js");
+const { dismissRecurrenceProjection, forecastRecurrences, recurrenceCandidates, saveRecurrence, setRecurrenceActive } =
+  await import("../src/transaction-recurrences.js");
 
 test("candidate search includes older merchant matches across bank wording, account, and amount changes", async () => {
   const seedDescription = "RECURRING PURCHASE AT HOSTWINDS.COM, SEATTLE, WA ON 111726 FROM CARD";
@@ -206,6 +207,33 @@ test("forecast keeps overdue rent visible until the series includes the posted p
   ]);
   const paidLate = await forecastRecurrences(forecastFixture(rent, "2026-12-06"), 7, "2026-12-06", 30);
   assert.deepEqual(paidLate.projected.map(({ date, overdue }) => [date, overdue]), [["2027-01-01", false]]);
+});
+
+test("dismissing through an overdue date advances the tag cutoff and leaves later cycles visible", async () => {
+  const rent = { ...recurrenceTag, tag_value: "Rent", recurrence_cadence: "monthly", recurrence_anchor_date: "2026-10-01" };
+  const reads = forecastFixture(rent, "2026-09-01");
+  const connection = {
+    async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
+    async query(sql, params) {
+      if (sql.includes("FOR UPDATE")) {
+        assert.deepEqual(params, [7, "accounting.recurrence", 20]);
+      }
+      if (sql.startsWith("UPDATE tags SET recurrence_dismissed_through")) {
+        assert.deepEqual(params, ["2026-11-01", 20, 7]);
+        rent.recurrence_dismissed_through = params[0];
+        return [{}];
+      }
+      return reads.query(sql, params);
+    },
+  };
+  const pool = { ...reads, async getConnection() { return connection; } };
+  await assert.rejects(dismissRecurrenceProjection(pool, 7, 20, "2027-01-01", "2026-12-06"), /Only overdue/);
+  assert.deepEqual(await dismissRecurrenceProjection(pool, 7, 20, "2026-11-01", "2026-12-06"),
+    { tagId: 20, dismissedThrough: "2026-11-01" });
+  assert.deepEqual(await dismissRecurrenceProjection(pool, 7, 20, "2026-10-01", "2026-12-06"),
+    { tagId: 20, dismissedThrough: "2026-11-01" });
+  const forecast = await forecastRecurrences(pool, 7, "2026-12-06", 30);
+  assert.deepEqual(forecast.projected.map(({ date }) => date), ["2026-12-01", "2027-01-01"]);
 });
 
 test("forecast recovers a missed cycle skipped by older setup when the saved date follows the same schedule", async () => {

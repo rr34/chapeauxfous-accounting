@@ -17,8 +17,12 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 42 }, (_, index) => index + 1));
-  assert.match(migrations.at(-1).sql, /PRIMARY KEY \(tag_id, expected_date\)/);
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 43 }, (_, index) => index + 1));
+  const cutoff = migrations.at(-1);
+  assert.match(cutoff.sql, /ADD COLUMN IF NOT EXISTS recurrence_dismissed_through DATE/);
+  assert.match(cutoff.sql, /MAX\(expected_date\)/);
+  assert.match(cutoff.sql, /DROP TABLE IF EXISTS recurrence_projection_dismissals/);
+  assert.doesNotMatch(cutoff.sql, /CREATE TABLE/);
   assert.match(migrations.find(({ version }) => version === 41).sql, /CREATE TABLE IF NOT EXISTS accounts_tags_join/);
   const removal = migrations.find((migration) => migration.version === 40);
   assert.match(removal.sql, /ADD COLUMN IF NOT EXISTS payer_contact_ref VARCHAR\(512\)/);
