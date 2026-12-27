@@ -43,6 +43,7 @@ export type Account = {
   currencyCode: string;
   scale: number;
   balanceUnits: string;
+  tags?: LedgerTag[];
   latestReconciledDate: string | null;
   archivedAt: string | null;
   lastViewedAt: string | null;

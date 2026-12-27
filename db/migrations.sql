@@ -7,6 +7,28 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0042: recurrence-projection-dismissals
+CREATE TABLE IF NOT EXISTS recurrence_projection_dismissals (
+  tag_id INT NOT NULL,
+  expected_date DATE NOT NULL,
+  PRIMARY KEY (tag_id, expected_date),
+  FOREIGN KEY (tag_id) REFERENCES tags (tag_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  COMMENT='Expected dates hidden by the owner of a recurring transaction series.';
+-- end migration 0042
+
+-- migration 0041: account-tags
+CREATE TABLE IF NOT EXISTS accounts_tags_join (
+  tagged_account_id INT NOT NULL,
+  tag_id INT NOT NULL,
+  PRIMARY KEY (tag_id, tagged_account_id),
+  KEY accounts_tags_join_account (tagged_account_id),
+  FOREIGN KEY (tagged_account_id) REFERENCES accounts (account_id) ON DELETE CASCADE,
+  FOREIGN KEY (tag_id) REFERENCES tags (tag_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  COMMENT='Assignments of shared tags to accounts.';
+-- end migration 0041
+
 -- migration 0040: remove-project-log-and-add-invoice-contact-reference
 -- Stop Accounting writers before applying. Keep existing invoices, ledger
 -- transactions, lines, and payment allocations, including unposted drafts.

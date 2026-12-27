@@ -5,7 +5,7 @@ process.env.MYSQL_HOST = "127.0.0.1";
 process.env.MYSQL_USER = "test";
 process.env.MYSQL_DATABASE = "accounting_test";
 
-const { changeTransactionTag } = await import("../src/transaction-tags.js");
+const { changeAccountTag, changeTransactionTag } = await import("../src/transaction-tags.js");
 const { listTransactionsPage } = await import("../src/accounting.js");
 
 function fixture(responses) {
@@ -54,6 +54,25 @@ test("removing a tag affects only the chosen assignment", async () => {
   assert.equal(queries[2].sql, "DELETE FROM transactions_tags_join WHERE tagged_transaction_id = ? AND tag_id = ?");
   assert.deepEqual(queries[2].params, [33, 4]);
   assert.equal(result[0].lineItemId, 12);
+});
+
+test("account tag edits reuse the owned tag catalog and change only the account assignment", async () => {
+  const assignment = { account_id: 17, tag_id: 4, tag_key: "label", tag_value: "Working balances" };
+  const account = fixture([[{ account_id: 17 }], [{ tag_id: 4 }], {}, [assignment]]);
+  const input = { personId: 7, accountId: 17, tagId: 4 };
+  const tags = await changeAccountTag({ ...input, pool: account.pool, action: "add" });
+  assert.deepEqual(account.queries[0].params, [17, 7]);
+  assert.deepEqual(account.queries[1].params, [4, 7]);
+  assert.match(account.queries[1].sql, /tag_key <> 'accounting\.recurrence' FOR UPDATE/);
+  assert.match(account.queries[2].sql, /INSERT INTO accounts_tags_join.*ON DUPLICATE KEY UPDATE/);
+  assert.deepEqual(account.queries[2].params, [17, 4]);
+  assert.deepEqual(tags, [{ id: 4, key: "label", value: "Working balances" }]);
+
+  const removal = fixture([[{ account_id: 17 }], [{ tag_id: 4 }], {}, []]);
+  assert.deepEqual(await changeAccountTag({ ...input, pool: removal.pool, action: "remove" }), []);
+  assert.equal(removal.queries[2].sql, "DELETE FROM accounts_tags_join WHERE tagged_account_id = ? AND tag_id = ?");
+  const forbidden = fixture([[]]);
+  await assert.rejects(changeAccountTag({ ...input, pool: forbidden.pool, action: "add" }), { code: "ACCOUNT_NOT_FOUND" });
 });
 
 test("tag edits require ownership, an in-transaction split, and a non-question tag", async () => {

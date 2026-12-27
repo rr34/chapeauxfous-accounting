@@ -11,8 +11,10 @@ import { invoicePdfFilename, renderInvoicePdf } from "./invoice-pdf.js";
 import { invoicePaymentInput } from "./invoice-payments.js";
 import { readLedgerInvoiceLinks } from "./invoice-ledger.js";
 import { searchTransactionsPage } from "./transaction-search.js";
-import { changeTransactionTag, getTransactionTag, listTransactionTagCatalog, readTransactionTags, tagIdentifier } from "./transaction-tags.js";
-import { forecastRecurrences, getRecurrence, previewTagRecurrence, recurrenceCandidates, saveRecurrence, setRecurrenceActive } from "./transaction-recurrences.js";
+import { changeAccountTag, changeTransactionTag, getTransactionTag, listTransactionTagCatalog, readAccountTags,
+  readTransactionTags, tagIdentifier } from "./transaction-tags.js";
+import { dismissRecurrenceProjection, forecastRecurrences, getRecurrence, previewTagRecurrence, recurrenceCandidates,
+  saveRecurrence, setRecurrenceActive } from "./transaction-recurrences.js";
 import { replacePostingAccount } from "./posting-account-replacement.js";
 import { appendInvoiceReceipts, invoiceReceiptMaximumBytes, invoiceReceiptMediaTypes, listInvoiceReceipts,
   loadInvoiceReceipts, uploadInvoiceReceipt } from "./invoice-receipts.js";
@@ -371,7 +373,16 @@ app.delete("/api/auth/tokens/:tokenId", requireAuth, async (req, res, next) => {
 });
 
 app.get("/api/accounts", requireAuth, async (req, res, next) => {
-  try { res.json({ accounts: await listAccounts(pool, req.auth.personId) }); } catch (error) { next(error); }
+  try {
+    const personId = req.auth.personId;
+    const [accounts, assignments] = await Promise.all([listAccounts(pool, personId), readAccountTags(pool, personId)]);
+    const tagsByAccount = new Map();
+    for (const { accountId, tag } of assignments) {
+      if (!tagsByAccount.has(accountId)) tagsByAccount.set(accountId, []);
+      tagsByAccount.get(accountId).push(tag);
+    }
+    res.json({ accounts: accounts.map((account) => ({ ...account, tags: tagsByAccount.get(account.id) ?? [] })) });
+  } catch (error) { next(error); }
 });
 
 app.get("/api/accounts/:accountId/ledger", requireAuth, async (req, res, next) => {
@@ -497,6 +508,14 @@ app.post("/api/accounts", requireAuth, async (req, res, next) => {
 app.patch("/api/accounts/:accountId", requireAuth, async (req, res, next) => {
   try {
     res.json(await updateAccount({ ...req.body, personId: req.auth.personId, accountId: req.params.accountId }));
+  } catch (error) { next(error); }
+});
+
+app.patch("/api/accounts/:accountId/tags", requireAuth, async (req, res, next) => {
+  try {
+    const { label, tagId, action } = req.body ?? {};
+    res.json({ tags: await changeAccountTag({ pool, personId: req.auth.personId,
+      accountId: req.params.accountId, label, tagId, action }) });
   } catch (error) { next(error); }
 });
 
@@ -702,6 +721,12 @@ app.put("/api/transaction-recurrences/:tagId", requireAuth, async (req, res, nex
 app.patch("/api/transaction-recurrences/:tagId", requireAuth, async (req, res, next) => {
   try { res.json(await setRecurrenceActive(pool, req.auth.personId, req.params.tagId, req.body?.active)); }
   catch (error) { next(error); }
+});
+
+app.post("/api/transaction-recurrences/:tagId/dismissals", requireAuth, async (req, res, next) => {
+  try {
+    res.json(await dismissRecurrenceProjection(pool, req.auth.personId, req.params.tagId, req.body?.date, req.body?.asOf));
+  } catch (error) { next(error); }
 });
 
 app.get("/api/transactions/:transactionId", requireAuth, async (req, res, next) => {

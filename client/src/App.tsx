@@ -13,7 +13,8 @@ import LedgerInvoicePaymentPicker, { isInvoiceDeposit } from "./LedgerInvoicePay
 import type { InvoicePaymentCredit, InvoicePaymentReturn, InvoicePaymentTarget } from "./InvoicePaymentForm";
 import AccountCombobox from "./AccountCombobox";
 import { accountFullNames } from "./account-names";
-import { TaggedTransactionGroup, tagName, TransactionTags, useTransactionTags } from "./TransactionTags";
+import { AccountTags, TaggedTransactionGroup, tagName, TransactionTags, useTransactionTags } from "./TransactionTags";
+import TaggedAccounts from "./TaggedAccounts";
 import TransactionDetailView, { type DisplayLine } from "./TransactionDetailView";
 import { formatRegisterDate, GroupedLedgerTransaction, LedgerPostingRow, LedgerTransactionRow,
   movementEffectClass, signedAccountMovement } from "./LedgerTransactionRows";
@@ -384,9 +385,10 @@ function AuthScreen({ onAuthenticated }: AuthProps) {
   </main>;
 }
 
-function AccountEditDialog({ account, accounts, currencies, token, onClose, onChanged }: {
+function AccountEditDialog({ account, accounts, currencies, token, onClose, onChanged, onBrowseAccountTag, onAccountTagsChanged }: {
   account: Account; accounts: Account[]; currencies: Currency[]; token: string;
   onClose: () => void; onChanged: () => Promise<void>;
+  onBrowseAccountTag?: (tag: LedgerTag) => void; onAccountTagsChanged?: (accountId: number, tags: LedgerTag[]) => void;
 }) {
   const [name, setName] = useState(account.name);
   const [description, setDescription] = useState(account.description ?? "");
@@ -469,6 +471,8 @@ function AccountEditDialog({ account, accounts, currencies, token, onClose, onCh
           onChange={(event) => setPlaceholder(event.target.checked)} />Placeholder (cannot receive transactions)</label>
         <label className="checkbox-field"><input type="checkbox" checked={suspense}
           onChange={(event) => setSuspense(event.target.checked)} />Use for unresolved imported entries in {account.currencyCode}</label>
+        {onBrowseAccountTag && onAccountTagsChanged && <AccountTags account={account} token={token}
+          onBrowse={onBrowseAccountTag} onChanged={onAccountTagsChanged} />}
         {deletePreview && <section className="delete-confirmation-panel">
           <strong>Delete this empty account?</strong>
           <p>This permanently removes only <b>{deletePreview.summary.accountName}</b>. Accounts with children, postings, or known balances cannot be deleted.</p>
@@ -488,9 +492,10 @@ function AccountEditDialog({ account, accounts, currencies, token, onClose, onCh
 }
 
 function ChartOfAccounts({ accounts, currencies, selectedAccountId,
-  token, onSelectAccount, onChanged }: {
+  token, onSelectAccount, onChanged, onBrowseAccountTag, onAccountTagsChanged }: {
   accounts: Account[]; currencies: Currency[]; selectedAccountId: number | null; token: string;
   onSelectAccount: (account: Account) => void; onChanged: () => Promise<void>;
+  onBrowseAccountTag: (tag: LedgerTag) => void; onAccountTagsChanged: (accountId: number, tags: LedgerTag[]) => void;
 }) {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
@@ -503,6 +508,8 @@ function ChartOfAccounts({ accounts, currencies, selectedAccountId,
   const [filter, setFilter] = useState("");
   const [error, setError] = useState("");
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const accountTags = [...new Map(accounts.flatMap((account) => (account.tags ?? []).map((tag) => [tag.id, tag] as const))).values()]
+    .sort((left, right) => tagName(left).localeCompare(tagName(right)));
 
   async function submit(event: FormEvent) {
     event.preventDefault(); setError("");
@@ -519,6 +526,13 @@ function ChartOfAccounts({ accounts, currencies, selectedAccountId,
         <input type="search" value={filter} placeholder="Type an account name, path, type, or currency…"
           onChange={(event) => setFilter(event.target.value)} />
       </label>
+      {accountTags.length > 0 && <label>Browse account tag<select value="" onChange={(event) => {
+        const tag = accountTags.find((option) => option.id === Number(event.target.value));
+        if (tag) onBrowseAccountTag(tag);
+      }}>
+        <option value="">Choose a tag…</option>
+        {accountTags.map((tag) => <option key={tag.id} value={tag.id}>{tagName(tag)}</option>)}
+      </select></label>}
       <button aria-label={showForm ? "Close new account form" : "Add account"} onClick={() => setShowForm(!showForm)}>＋</button>
     </div>
     {showForm && <form className="compact-form" onSubmit={submit}>
@@ -540,8 +554,10 @@ function ChartOfAccounts({ accounts, currencies, selectedAccountId,
     </form>}
     <AccountTree accounts={accounts} selectedAccountId={selectedAccountId} query={filter}
       onSelect={onSelectAccount} onEdit={setEditingAccount} />
-    {editingAccount && <AccountEditDialog key={editingAccount.id} account={editingAccount} accounts={accounts} currencies={currencies}
-      token={token} onClose={() => setEditingAccount(null)} onChanged={onChanged} />}
+    {editingAccount && <AccountEditDialog key={editingAccount.id}
+      account={accounts.find(({ id }) => id === editingAccount.id) ?? editingAccount} accounts={accounts} currencies={currencies}
+      token={token} onClose={() => setEditingAccount(null)} onChanged={onChanged}
+      onBrowseAccountTag={onBrowseAccountTag} onAccountTagsChanged={onAccountTagsChanged} />}
   </section>;
 }
 
@@ -2650,7 +2666,7 @@ type PostingAccountReview = {
 
 function AccountRegister({ account, accounts, currencies, entries, assertions, loading, error, token,
   openTransaction, onOpenTransactionHandled, onTransactionCreated, onChanged, paymentPicker, onOpenInvoiceLinks, onBrowseTag,
-  onRecurrence, onLookAhead, recurrenceRevision }: {
+  onRecurrence, onLookAhead, recurrenceRevision, onBrowseAccountTag, onAccountTagsChanged }: {
   account: Account; accounts: Account[]; currencies: Currency[]; entries: AccountLedgerEntry[];
   assertions: BalanceAssertion[]; loading: boolean; error: string; token: string;
   openTransaction: { transactionId: number; lineItemId: number } | null;
@@ -2662,6 +2678,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   onRecurrence: (request: RecurrenceRequest) => void;
   onLookAhead: () => void;
   recurrenceRevision: number;
+  onBrowseAccountTag: (tag: LedgerTag) => void; onAccountTagsChanged: (accountId: number, tags: LedgerTag[]) => void;
 }) {
   const [view, setView] = useState<"basic" | "auto-split" | "journal">("basic");
   const [registerSort, setRegisterSort] = useState<RegisterSort>({ key: "date", direction: "desc" });
@@ -3514,6 +3531,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           {importReviews.length > 0 && <small>Projected {unitsToDecimal(projectedImportBalanceUnits, account.scale)} {account.currencyCode}</small>}
         </div>
       </div></div>
+    <AccountTags key={account.id} account={account} token={token}
+      onBrowse={onBrowseAccountTag} onChanged={onAccountTagsChanged} />
     {bulkEditing && <section className="register-bulk-edit" aria-label="Bulk edit transactions">
       <div className="register-bulk-toolbar">
         <strong>Replace posting account</strong>
@@ -4476,6 +4495,7 @@ export default function App() {
   const [importJobs, setImportJobs] = useState<TransactionImportJob[]>([]);
   const [selected, setSelected] = useState<TransactionDetail | null>(null);
   const [taggedGroup, setTaggedGroup] = useState<LedgerTag | null>(null);
+  const [taggedAccounts, setTaggedAccounts] = useState<LedgerTag | null>(null);
   const [recurrenceReview, setRecurrenceReview] = useState<RecurrenceRequest | null>(null);
   const [lookAhead, setLookAhead] = useState<{ accountId: number | null } | null>(null);
   const [recurrenceRevision, setRecurrenceRevision] = useState(0);
@@ -4680,7 +4700,7 @@ export default function App() {
   function logout() {
     localStorage.removeItem(tokenKey); setToken(null); setUser(null); setSelectedAccountId(null);
     setRecentAccountState({ personId: null, ids: [] });
-    setImportJobs([]); setSelected(null); setTaggedGroup(null); setWorkspaceView("chart");
+    setImportJobs([]); setSelected(null); setTaggedGroup(null); setTaggedAccounts(null); setWorkspaceView("chart");
     setShowAppMenu(false); setShowAgentAccess(false); setShowAccountData(false); setDeletionRequest(null);
     setOpenRegisterTransaction(null);
     setPendingInvoicePayment(null); setPaymentReturn(null); setInvoiceLinkChoices([]);
@@ -4734,6 +4754,9 @@ export default function App() {
   if (!token || !user) return <AuthScreen onAuthenticated={authenticated} />;
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null;
   const groupAccount = workspaceView === "account" ? selectedAccount ?? undefined : undefined;
+  function updateAccountTags(accountId: number, tags: LedgerTag[]) {
+    setAccounts((current) => current.map((account) => account.id === accountId ? { ...account, tags } : account));
+  }
   const recentAccounts = (recentAccountState.personId === user.personId ? recentAccountState.ids : [])
     .map((id) => accounts.find((account) => account.id === id)).filter((account): account is Account => account != null);
   const currentAccount = selectedAccount ?? recentAccounts[0] ?? null;
@@ -4772,7 +4795,8 @@ export default function App() {
       <div id="import-misfits" className="main-column" ref={mainContentRef} tabIndex={-1}>
         {workspaceView === "chart"
           ? <ChartOfAccounts accounts={accounts} currencies={currencies} selectedAccountId={selectedAccountId}
-              token={token} onSelectAccount={selectAccount} onChanged={refresh} />
+              token={token} onSelectAccount={selectAccount} onChanged={refresh}
+              onBrowseAccountTag={setTaggedAccounts} onAccountTagsChanged={updateAccountTags} />
           : workspaceView === "invoices"
           ? <InvoiceWorkspace token={token} accounts={accounts} onPostingChanged={refreshAfterTransaction}
             paymentReturn={paymentReturn} onPaymentReturnHandled={setPaymentReturn} onFindPayment={beginPaymentBrowse} onOpenPosting={async (id) => {
@@ -4798,6 +4822,7 @@ export default function App() {
               loading={accountLedgerLoading} error={accountLedgerError} token={token} paymentPicker={paymentPicker}
               onOpenInvoiceLinks={openLedgerInvoiceLinks}
               onBrowseTag={setTaggedGroup}
+              onBrowseAccountTag={setTaggedAccounts} onAccountTagsChanged={updateAccountTags}
               onRecurrence={setRecurrenceReview} recurrenceRevision={recurrenceRevision}
               onLookAhead={() => setLookAhead({ accountId: selectedAccount.id })}
               openTransaction={openRegisterTransaction}
@@ -4814,6 +4839,11 @@ export default function App() {
               onDelete={(id) => setDeletionRequest({ scope: "selected", transactionIds: [id],
                 deleteAccounts: false, deleteImportHistory: false })}
               onVerify={() => void verify()} verification={verification} />}</div></main>
+    {taggedAccounts && <TransactionEditorModal eyebrow="Tagged accounts" title={tagName(taggedAccounts)}
+      onClose={() => setTaggedAccounts(null)}>
+      <TaggedAccounts accounts={accounts} tagId={taggedAccounts.id}
+        onSelect={(account) => { setTaggedAccounts(null); selectAccount(account); }} />
+    </TransactionEditorModal>}
     {taggedGroup && <div hidden={recurrenceReview != null || deletionRequest != null}><TransactionEditorModal
       eyebrow="Tagged transactions" title={tagName(taggedGroup)} onClose={() => setTaggedGroup(null)}>
       <TaggedTransactionGroup key={`${taggedGroup.id}:${recurrenceRevision}`} tagId={taggedGroup.id} token={token}

@@ -239,6 +239,21 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const account = accounts.find((entry) => entry.id === accountId);
+  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
+  const [dismissing, setDismissing] = useState<string | null>(null);
+  const [dismissError, setDismissError] = useState("");
+
+  async function dismiss(entry: Forecast["projected"][number]) {
+    const key = `${entry.tagId}:${entry.date}`;
+    setDismissing(key); setDismissError("");
+    try {
+      await api(`/transaction-recurrences/${entry.tagId}/dismissals`, {
+        method: "POST", body: JSON.stringify({ date: entry.date, asOf }),
+      }, token);
+      setDismissed((current) => new Set(current).add(key));
+    } catch (error) { setDismissError(errorText(error)); }
+    finally { setDismissing(null); }
+  }
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError("");
@@ -253,13 +268,14 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
     let balance = BigInt(account?.balanceUnits ?? 0);
     const sign = account && !debitIncreasesAccount(account.type) ? -1n : 1n;
     return (forecast?.projected ?? []).flatMap((entry) => {
+      if (dismissed.has(`${entry.tagId}:${entry.date}`)) return [];
       const lines = entry.transaction.lineItems.filter((line) => line.accountId === account?.id);
       if (account && !lines.length) return [];
       const movement = lines.reduce((total, line) => total + BigInt(line.amountUnits), 0n) * sign;
       balance += movement;
       return [{ ...entry, movement: movement.toString(), balance: balance.toString() }];
     });
-  }, [account, forecast]);
+  }, [account, forecast, dismissed]);
   const displayedRows = sortDirection === "asc" ? rows : [...rows].reverse();
   const pastCount = rows.filter((entry) => entry.date < asOf).length;
   const todayIndex = sortDirection === "asc" ? pastCount : rows.length - pastCount;
@@ -275,6 +291,7 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       </select></label>
       {account && <p>Current ledger balance <strong>{unitsToDecimal(account.balanceUnits, account.scale)} {account.currencyCode}</strong></p>}
     </div>
+    {dismissError && <p className="error" role="alert">{dismissError}</p>}
     <TransactionGroupView transactions={loading ? [] : displayedRows} transactionKey={(entry) => `${entry.tagId}:${entry.date}`}
       showAccountAmount={Boolean(account)}
       dateSort={{ direction: sortDirection, onToggle: () => setSortDirection((direction) => direction === "asc" ? "desc" : "asc") }}
@@ -282,10 +299,15 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
       loadingMessage={loading ? "Loading projections…" : undefined} error={error}
       emptyMessage="No projected transactions in this view."
       renderTransaction={(entry) => <GroupedLedgerTransaction transaction={{ ...entry.transaction, date: entry.date }} projected
-        overdue={entry.overdue} account={account} accounts={accounts} descriptionDetails={account && <div className="projection-balances">
-          <span>Account change <strong>{unitsToDecimal(entry.movement, account.scale)} {account.currencyCode}</strong></span>
-          <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
-        </div>} />} />
+        overdue={entry.overdue} account={account} accounts={accounts} descriptionDetails={<>
+          {account && <div className="projection-balances">
+            <span>Account change <strong>{unitsToDecimal(entry.movement, account.scale)} {account.currencyCode}</strong></span>
+            <span>Projected balance <strong>{unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}</strong></span>
+          </div>}
+          {entry.overdue && <button type="button" className="link-button" disabled={dismissing != null}
+            aria-label={`Dismiss projected ${entry.transaction.description || "transaction"} for ${formatRegisterDate(entry.date)}`}
+            onClick={() => void dismiss(entry)}>{dismissing === `${entry.tagId}:${entry.date}` ? "Dismissing…" : "Dismiss"}</button>}
+        </>} />} />
     {Boolean(forecast?.series.length) && <details className="recurrence-manage">
       <summary>Manage recurring series</summary>
       {forecast?.series.map((series) => <div key={series.tagId}>

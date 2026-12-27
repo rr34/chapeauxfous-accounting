@@ -71,6 +71,7 @@ function saveFixture(transactions, matchingSeries = [], ordinaryTag = null) {
         return [[{ tag_id: 15, tag_key: "label", tag_value: "Internet" }]];
       }
       if (ordinaryTag && sql.includes("FROM lineitems_tags_join")) return [ordinaryTag.lines ?? []];
+      if (ordinaryTag && sql.includes("FROM accounts_tags_join")) return [ordinaryTag.accounts ?? []];
       if (ordinaryTag && sql.startsWith("SELECT tagged_transaction_id FROM transactions_tags_join")) {
         return [ordinaryTag.ids.map((tagged_transaction_id) => ({ tagged_transaction_id }))];
       }
@@ -148,7 +149,9 @@ test("a saved tag can only be converted after its assignments have been safely r
   await assert.rejects(saveRecurrence({ ...input, pool: changed.pool }), /assignments changed/);
   const split = saveFixture(pastTransactions, [], { ids: [1, 3], lines: [{ tag_id: 15 }] });
   await assert.rejects(saveRecurrence({ ...input, pool: split.pool }), /used on splits/);
-  for (const { calls } of [changed, split]) {
+  const account = saveFixture(pastTransactions, [], { ids: [1, 3], accounts: [{ tag_id: 15 }] });
+  await assert.rejects(saveRecurrence({ ...input, pool: account.pool }), /groups accounts/);
+  for (const { calls } of [changed, split, account]) {
     assert.ok(!calls.some((call) => call.sql?.startsWith("UPDATE tags")));
     assert.deepEqual(calls.slice(-2), ["rollback", "release"]);
   }

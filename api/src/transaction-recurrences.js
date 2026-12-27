@@ -68,6 +68,10 @@ async function requireConvertibleTag(pool, personId, tagId, lock = false) {
   if (splitTags.length) {
     throw recurrenceError("This tag is used on splits. Remove those assignments or use a new tag for the recurring series.", 409);
   }
+  const [accountTags] = await pool.query("SELECT tag_id FROM accounts_tags_join WHERE tag_id = ? LIMIT 1", [tagId]);
+  if (accountTags.length) {
+    throw recurrenceError("This tag groups accounts. Use a new tag for the recurring series.", 409);
+  }
   return tag;
 }
 
@@ -243,12 +247,49 @@ export async function setRecurrenceActive(pool, personId, rawTagId, active) {
   });
 }
 
+function expectedDates(rule, lastConfirmed, through) {
+  if (!rule.active || !lastConfirmed) return [];
+  const nextFromHistory = recurrenceDate(lastConfirmed, rule.cadence, 1);
+  // Older setup could advance the saved date by whole cycles past the first expected payment.
+  const savedDateIsLaterCycle = nextFromHistory < rule.anchorDate
+    && recurrenceDates(nextFromHistory, rule.cadence, rule.anchorDate, rule.anchorDate).length > 0;
+  const anchor = savedDateIsLaterCycle ? nextFromHistory : rule.anchorDate;
+  return recurrenceDates(anchor, rule.cadence, addDays(lastConfirmed, 1), through);
+}
+
+export async function dismissRecurrenceProjection(pool, personId, rawTagId, rawDate, rawAsOf) {
+  const tagId = tagIdentifier(rawTagId);
+  const date = requireDate(rawDate, "Expected date");
+  const asOf = requireDate(rawAsOf, "Forecast date");
+  if (date >= asOf) throw recurrenceError("Only overdue projections can be dismissed.");
+  return withPoolTransaction(pool, async (connection) => {
+    const rule = await requireSeries(connection, personId, tagId, true);
+    const history = await readOccurrences(connection, personId, tagId);
+    const lastConfirmed = history.find(({ state }) => state === "posted")?.date;
+    if (expectedDates(rule, lastConfirmed, date).includes(date)) {
+      await connection.query(
+        `INSERT INTO recurrence_projection_dismissals (tag_id, expected_date) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE expected_date = VALUES(expected_date)`, [tagId, date],
+      );
+    }
+    return { tagId, date };
+  });
+}
+
 export async function forecastRecurrences(pool, personId, start, range) {
   const asOf = requireDate(start, "Forecast date");
   const days = Number(range ?? 30);
   if (![30, 90, 365].includes(days)) throw recurrenceError("Choose a forecast of 30, 90, or 365 days.");
   const through = addDays(asOf, days - 1);
-  const [series, occurrences] = await Promise.all([readSeriesRows(pool, personId), readOccurrences(pool, personId)]);
+  const [series, occurrences, [dismissals]] = await Promise.all([
+    readSeriesRows(pool, personId),
+    readOccurrences(pool, personId),
+    pool.query(
+      `SELECT d.tag_id, d.expected_date FROM recurrence_projection_dismissals d
+         JOIN tags tag ON tag.tag_id = d.tag_id WHERE tag.owner_person_id = ?`, [personId],
+    ),
+  ]);
+  const dismissed = new Set(dismissals.map(({ tag_id, expected_date }) => `${tag_id}:${expected_date}`));
   const historyByTag = new Map();
   for (const occurrence of occurrences) {
     if (occurrence.state !== "posted") continue;
@@ -258,14 +299,8 @@ export async function forecastRecurrences(pool, personId, start, range) {
   const projected = await Promise.all(series.map(async (rule) => {
     const history = historyByTag.get(rule.tagId) ?? [];
     const template = history.find((occurrence) => occurrence.id === rule.templateTransactionId) ?? history[0];
-    if (!rule.active || !template) return [];
-    const lastConfirmed = history[0].date;
-    const nextFromHistory = recurrenceDate(lastConfirmed, rule.cadence, 1);
-    // Older setup could advance the saved date by whole cycles past the first expected payment.
-    const savedDateIsLaterCycle = nextFromHistory < rule.anchorDate
-      && recurrenceDates(nextFromHistory, rule.cadence, rule.anchorDate, rule.anchorDate).length > 0;
-    const anchor = savedDateIsLaterCycle ? nextFromHistory : rule.anchorDate;
-    const dates = recurrenceDates(anchor, rule.cadence, addDays(lastConfirmed, 1), through);
+    if (!template) return [];
+    const dates = expectedDates(rule, history[0].date, through).filter((date) => !dismissed.has(`${rule.tagId}:${date}`));
     if (dates.length === 0) return [];
     try {
       const { description, lineItems, state } = await getTransaction(pool, personId, template.id);
