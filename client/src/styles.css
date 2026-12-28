@@ -383,3 +383,12 @@ input:focus, select:focus { outline: 2px solid #9eb49f; border-color: #69876c; }
   .invoice-line-main-priced .invoice-line-unit-price { grid-column: 2 / 4; grid-row: 3; width: min(100%, 8rem); }
 }
 .invoice-balance-summary { justify-self: end; min-width: min(100%, 16rem); }
+
+.suspense-pair-toolbar, .suspense-group-review-heading > .suspense-pair-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.suspense-pair-toolbar button { width: auto; }
+.suspense-pair-preview { display: grid; gap: .55rem; }
+.suspense-pair-preview > div:first-child { display: grid; gap: .15rem; }
+.suspense-pair-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .55rem; }
+.suspense-pair-choices > div { display: flex; flex-direction: column; gap: .25rem; padding: .65rem; border-radius: 6px; background: #fff; overflow-wrap: anywhere; }
+.suspense-pair-choices > div > span { font-variant-numeric: tabular-nums; }
+.suspense-pair-choices button { align-self: start; width: auto; margin-top: auto; }

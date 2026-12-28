@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs } from "../src/suspense-transfer-pairs.ts";
+import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs,
+  reviewSelectedSuspenseTransfer } from "../src/suspense-transfer-pairs.ts";
 
 const candidate = (lineItemId: number, transactionId: number, date: string,
   amountUnits: string, counterpartAccountId: number) => ({
@@ -61,4 +62,13 @@ test("drops a selected pair if a line disappears or stops matching", () => {
     candidate(13, 103, "2026-09-24", "9700", 55),
   ];
   assert.deepEqual(findSelectedSuspenseTransferPairs(candidates, [[11, 99], [11, 12], [11, 13]]), []);
+});
+
+test("reviews an explicitly selected transfer with a difference while automatic matching stays exact", () => {
+  const wallet = candidate(11, 101, "2026-07-22", "-12059991", 31);
+  const coinbase = candidate(12, 102, "2026-07-20", "12060432", 44);
+  assert.deepEqual(reviewSelectedSuspenseTransfer(wallet, coinbase), { residualAmountUnits: "441" });
+  assert.deepEqual(findUnambiguousSuspenseTransferPairs([wallet, coinbase]), []);
+  assert.ok(reviewSelectedSuspenseTransfer(wallet, { ...coinbase, amountUnits: "-12060432" }).error);
+  assert.ok(reviewSelectedSuspenseTransfer(wallet, { ...coinbase, counterpartAccountIds: [31] }).error);
 });

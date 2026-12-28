@@ -22,6 +22,25 @@ function calendarDay(value: string) {
   return Math.floor(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 86400000);
 }
 
+export function reviewSelectedSuspenseTransfer(first: SuspenseTransferCandidate, second: SuspenseTransferCandidate) {
+  const firstDay = calendarDay(first.date);
+  const secondDay = calendarDay(second.date);
+  if (firstDay == null || secondDay == null || Math.abs(firstDay - secondDay) > SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS) {
+    return { error: `Choose transactions within ${SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS} calendar days of each other.` };
+  }
+  const firstAmount = BigInt(first.amountUnits);
+  const secondAmount = BigInt(second.amountUnits);
+  if (first.transactionId === second.transactionId
+    || firstAmount === 0n || secondAmount === 0n || (firstAmount < 0n) === (secondAmount < 0n)) {
+    return { error: "Choose two different transactions with opposite suspense amounts." };
+  }
+  if (!first.counterpartAccountIds.length || !second.counterpartAccountIds.length
+    || second.counterpartAccountIds.some((id) => first.counterpartAccountIds.includes(id))) {
+    return { error: "Choose transactions that post to different accounts outside suspense." };
+  }
+  return { residualAmountUnits: (firstAmount + secondAmount).toString() };
+}
+
 export function findUnambiguousSuspenseTransferPairs(
   candidates: SuspenseTransferCandidate[],
 ): SuspenseTransferPair[] {

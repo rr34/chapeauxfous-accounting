@@ -559,6 +559,7 @@ app.post("/api/accounting-questions/merge-transfer", requireAuth, async (req, re
       personId: req.auth.personId,
       lineItemIds: req.body?.lineItemIds,
       retainedTransactionId: req.body?.retainedTransactionId,
+      reviewedSuspenseLines: req.body?.reviewedSuspenseLines,
     }));
   } catch (error) { next(error); }
 });

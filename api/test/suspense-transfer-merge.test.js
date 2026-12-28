@@ -9,7 +9,8 @@ process.env.MYSQL_DATABASE = "accounting_test";
 
 const { mergeSuspenseTransferPair } = await import("../src/suspense-transfer-merge.js");
 
-function mergeFixture({ foreign = false, retainedId = 81, fractional = false, conflictingValue = false } = {}) {
+function mergeFixture({ foreign = false, retainedId = 81, fractional = false, conflictingValue = false,
+  bitcoinDifference = false, bitcoinUsd = false } = {}) {
   const selected = [
     { line_item_id: "901", transaction_id: "81", amount_units: "-9700", value_units: "-9700",
       account_id: "30", reconciliation_state: "unreconciled", account_currency_id: "1", is_suspense: 1,
@@ -57,19 +58,42 @@ function mergeFixture({ foreign = false, retainedId = 81, fractional = false, co
     }
   }
   if (conflictingValue) selected[1].value_units = originalLines[2].value_units = "9600";
+  if (bitcoinDifference) {
+    selected[0].amount_units = originalLines[0].amount_units = originalLines[0].value_units = "-12059991";
+    selected[1].amount_units = originalLines[2].amount_units = originalLines[2].value_units = "12060432";
+    originalLines[1].amount_units = originalLines[1].value_units = "12059991";
+    originalLines[3].amount_units = originalLines[3].value_units = "-12060432";
+    selected[0].TransactionDate = "2026-07-22";
+    selected[1].TransactionDate = "2026-07-20";
+    selected[0].valuation_currency_code = selected[1].valuation_currency_code = "BTC";
+    Object.assign(mergedLines[0], { amount_units: "12059991", value_units: "12059991" });
+    Object.assign(mergedLines[1], { amount_units: "-12060432", value_units: "-12060432" });
+    mergedLines.push({ line_item_id: retainedId === 81 ? "901" : "903", amount_units: "441", value_units: "441",
+      account_id: "30", account_owner_person_id: "7", account_currency_id: "1", is_placeholder: 0 });
+  }
+  if (bitcoinUsd) {
+    Object.assign(selected[1], { valuation_currency_id: "2", valuation_currency_code: "USD" });
+    originalLines[2].value_units = "781907";
+    originalLines[3].value_units = "-781907";
+    mergedLines[0].value_units = "781878";
+    mergedLines[1].value_units = "-781907";
+    mergedLines[2].value_units = "29";
+  }
   const writes = [];
   const queryCalls = [];
   const responses = [
     [selected], [[]], [originalLines], [rates], [[]],
     [{ insertId: 1 }], [{ affectedRows: 0 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
     [{ affectedRows: 2 }], [{ affectedRows: 1 }], [{ affectedRows: 1 }],
-    [[{ transaction_id: String(retainedId), owner_person_id: "7", valuation_currency_id: foreign ? "2" : "1", TransactionState: "posted" }]],
+    [[{ transaction_id: String(retainedId), owner_person_id: "7", valuation_currency_id: foreign || bitcoinUsd ? "2" : "1", TransactionState: "posted" }]],
     [mergedLines.map(storedPosting)], [rates],
   ];
   if (foreign) {
     // One extra posting on the CAD side, plus a value rewrite and rate move when retaining the USD header.
     responses.splice(10, 0, ...Array.from({ length: retainedId === 81 ? 3 : 0 }, () => [{ affectedRows: 1 }]));
   }
+  if (bitcoinDifference) responses.splice(10, 0, [{ affectedRows: 1 }]);
+  if (bitcoinUsd && retainedId === 81) responses.splice(9, 0, [{ affectedRows: 1 }]);
   const connection = {
     async beginTransaction() { writes.push("BEGIN"); },
     async commit() { writes.push("COMMIT"); },
@@ -110,6 +134,11 @@ function mergeFixture({ foreign = false, retainedId = 81, fractional = false, co
       amount_units: "-100", value_units: "-100", memo: "Transfer fee" });
     readResponses[3] = [rates];
   }
+  if (bitcoinDifference) {
+    readResponses[0][0][0].TransactionDate = retainedId === 81 ? "2026-07-22" : "2026-07-20";
+    if (bitcoinUsd) readResponses[0][0][0].valuation_currency_id = "2";
+    readResponses[1][0] = mergedLines.map((line) => ({ ...line, CurrencyAbbreviation: "BTC", scale: "8" }));
+  }
   const pool = {
     async getConnection() { return connection; },
     async query(sql) {
@@ -121,6 +150,57 @@ function mergeFixture({ foreign = false, retainedId = 81, fractional = false, co
   };
   return { pool, writes, queryCalls, responses, readResponses };
 }
+
+const reviewedBitcoinLines = [
+  { lineItemId: 901, amountUnits: "-12059991", date: "2026-07-22" },
+  { lineItemId: 903, amountUnits: "12060432", date: "2026-07-20" },
+];
+
+test("retains either selected header and its open suspense line with the exact 441-sat difference", async () => {
+  for (const retainedId of [81, 82]) {
+    const fixture = mergeFixture({ bitcoinDifference: true, retainedId });
+    const merged = await mergeSuspenseTransferPair({
+      pool: fixture.pool, personId: 7, lineItemIds: [901, 903], retainedTransactionId: retainedId,
+      reviewedSuspenseLines: reviewedBitcoinLines,
+    });
+    const residualLineId = retainedId === 81 ? 901 : 903;
+    assert.equal(merged.residualAmountUnits, "441");
+    assert.equal(merged.retainedDate, retainedId === 81 ? "2026-07-22" : "2026-07-20");
+    assert.deepEqual(merged.transaction.lineItems.map((line) => [line.id, line.amountUnits, line.valueUnits]),
+      [[902, "12059991", "12059991"], [904, "-12060432", "-12060432"], [residualLineId, "441", "441"]]);
+    assert.deepEqual(fixture.queryCalls.find((call) => call.sql.startsWith(
+      "UPDATE line_items SET side = ?, amount_magnitude_units = ?"))?.params, ["debit", "441", "441", residualLineId]);
+    assert.deepEqual(fixture.queryCalls.find((call) => call.sql === "DELETE FROM line_items WHERE line_item_id = ?")?.params,
+      [retainedId === 81 ? 903 : 901]);
+    assert.equal(fixture.responses.length, 0);
+    assert.ok(fixture.writes.includes("COMMIT"));
+  }
+});
+
+test("rejects an unequal pair unless both current lines were explicitly reviewed", async () => {
+  for (const reviewedSuspenseLines of [undefined, [
+    { ...reviewedBitcoinLines[0], amountUnits: "-12059990" }, reviewedBitcoinLines[1],
+  ]]) {
+    const fixture = mergeFixture({ bitcoinDifference: true });
+    await assert.rejects(mergeSuspenseTransferPair({
+      pool: fixture.pool, personId: 7, lineItemIds: [901, 903], retainedTransactionId: 81, reviewedSuspenseLines,
+    }), { code: reviewedSuspenseLines ? "SUSPENSE_TRANSFER_REVIEW_CHANGED" : "SUSPENSE_TRANSFER_AMOUNT_MISMATCH" });
+    assert.equal(fixture.queryCalls.length, 1);
+    assert.ok(fixture.writes.includes("ROLLBACK"));
+  }
+});
+
+test("carries the difference in an existing USD valuation without changing BTC quantities", async () => {
+  const fixture = mergeFixture({ bitcoinDifference: true, bitcoinUsd: true });
+  const merged = await mergeSuspenseTransferPair({
+    pool: fixture.pool, personId: 7, lineItemIds: [901, 903], retainedTransactionId: 81,
+    reviewedSuspenseLines: reviewedBitcoinLines,
+  });
+  assert.equal(merged.valuationCurrencyCode, "USD");
+  assert.deepEqual(merged.transaction.lineItems.map((line) => [line.amountUnits, line.valueUnits]),
+    [["12059991", "781878"], ["-12060432", "-781907"], ["441", "29"]]);
+  assert.ok(fixture.writes.includes("COMMIT"));
+});
 
 test("merges exact opposite suspense imports into the user-selected transaction", async () => {
   const fixture = mergeFixture();

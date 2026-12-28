@@ -3,6 +3,7 @@ import { withPoolTransaction } from "./db.js";
 import { findActivePurchaseEvidenceSelections } from "./purchase-evidence-jobs.js";
 import { getTransaction, validateTransaction } from "./accounting.js";
 import { accountingQuestionTagKeys } from "./accounting-questions.js";
+import { valueAtReferenceRate } from "./reference-valuation.js";
 
 export const SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS = 3;
 const LINE_MEMO_MAX_LENGTH = 16000;
@@ -50,7 +51,7 @@ function exactValue(numerator, denominator) {
   return value;
 }
 
-function planTransferValuation(sides, rates, suspenseCurrencyId) {
+function planTransferValuation(sides, rates, suspenseCurrencyId, keepResidual) {
   const [retained, absorbed] = sides;
   const valuationId = (side) => Number(side.selected.valuation_currency_id);
   const isNativeSuspenseSide = (side) => valuationId(side) === suspenseCurrencyId
@@ -117,21 +118,35 @@ function planTransferValuation(sides, rates, suspenseCurrencyId) {
       throw mergeError("The matching suspense line does not have a usable exchange value.",
         "SUSPENSE_TRANSFER_VALUE_MISMATCH", undefined, 409);
     }
+    if (keepResidual) {
+      const selectedLineId = Number(side.selected.line_item_id);
+      const selection = {
+        direct: true,
+        rate: { from_units: basisAmount < 0n ? -basisAmount : basisAmount, to_units: basisValue < 0n ? -basisValue : basisValue },
+      };
+      let counterpartTotal = 0n;
+      for (const line of side.lines) {
+        const lineId = Number(line.line_item_id);
+        if (lineId === selectedLineId) continue;
+        const value = BigInt(valueAtReferenceRate(values.get(lineId), selection));
+        values.set(lineId, value);
+        counterpartTotal += value;
+      }
+      // The suspense line also absorbs any rounding from valuing this side's native postings.
+      values.set(selectedLineId, -counterpartTotal);
+      continue;
+    }
     for (const line of side.lines) {
       const lineId = Number(line.line_item_id);
       values.set(lineId, exactValue(values.get(lineId) * basisValue, basisAmount));
     }
   }
 
-  if (values.get(Number(retained.selected.line_item_id)) !== -values.get(Number(absorbed.selected.line_item_id))) {
-    throw mergeError("The cancelling suspense lines must also balance in the merged transaction's valuation currency.",
-      "SUSPENSE_TRANSFER_VALUE_MISMATCH", undefined, 409);
-  }
   return { valuationCurrencyId, valuationCurrencyCode: basis.selected.valuation_currency_code.trim(), values, ratesToMove };
 }
 
 export async function mergeSuspenseTransferPair({
-  pool, personId, lineItemIds, retainedTransactionId,
+  pool, personId, lineItemIds, retainedTransactionId, reviewedSuspenseLines,
 }) {
   if (!Array.isArray(lineItemIds) || lineItemIds.length !== 2) throw mergeError(
     "Choose exactly two opposite suspense questions to merge.", "INVALID_SUSPENSE_TRANSFER_MERGE");
@@ -140,6 +155,14 @@ export async function mergeSuspenseTransferPair({
     "INVALID_SUSPENSE_TRANSFER_MERGE");
   const retainedId = positiveId(retainedTransactionId, "Retained transaction ID");
   const ownerId = positiveId(personId, "Owner ID");
+  const manuallyReviewed = reviewedSuspenseLines !== undefined;
+  if (manuallyReviewed && (!Array.isArray(reviewedSuspenseLines)
+    || reviewedSuspenseLines.length !== 2 || ids.some((id) =>
+      !reviewedSuspenseLines.some((line) => line?.lineItemId === id
+        && typeof line.amountUnits === "string" && /^-?\d+$/u.test(line.amountUnits)
+        && typeof line.date === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(line.date))))) {
+    throw mergeError("Review both selected suspense lines before merging.", "INVALID_SUSPENSE_TRANSFER_MERGE");
+  }
 
   const result = await withPoolTransaction(pool, async (connection) => {
     const placeholders = ids.map(() => "?").join(", ");
@@ -179,10 +202,22 @@ export async function mergeSuspenseTransferPair({
       throw mergeError("Both lines must use the same designated suspense account and currency.",
         "SUSPENSE_TRANSFER_SCOPE_MISMATCH");
     }
-    if (Number(selected[0].transaction_id) === Number(selected[1].transaction_id) || BigInt(selected[0].amount_units) === 0n
-      || BigInt(selected[0].amount_units) !== -BigInt(selected[1].amount_units)) {
-      throw mergeError("The two suspense lines must come from different transactions with exact opposite amounts.",
+    if (manuallyReviewed && selected.some((line) => {
+      const reviewed = reviewedSuspenseLines.find((item) => item.lineItemId === Number(line.line_item_id));
+      return reviewed.amountUnits !== String(line.amount_units) || reviewed.date !== String(line.TransactionDate).slice(0, 10);
+    })) throw mergeError("A selected line changed. Refresh the register and review the pair again.",
+      "SUSPENSE_TRANSFER_REVIEW_CHANGED", undefined, 409);
+    const [firstAmount, secondAmount] = selected.map((line) => BigInt(line.amount_units));
+    const residualAmount = firstAmount + secondAmount;
+    if (Number(selected[0].transaction_id) === Number(selected[1].transaction_id)
+      || firstAmount === 0n || secondAmount === 0n || (firstAmount < 0n) === (secondAmount < 0n)
+      || (!manuallyReviewed && residualAmount !== 0n)) {
+      throw mergeError(manuallyReviewed ? "Choose suspense lines from two different transactions with opposite signs."
+        : "The two suspense lines must come from different transactions with exact opposite amounts.",
         "SUSPENSE_TRANSFER_AMOUNT_MISMATCH");
+    }
+    if (manuallyReviewed && selected.some((line) => line.reconciliation_state === "reconciled")) {
+      throw mergeError("A reconciled suspense line cannot be merged.", "RECONCILED_LINE_IMMUTABLE", undefined, 409);
     }
     const gapDays = Math.abs(calendarDayNumber(selected[0].TransactionDate)
       - calendarDayNumber(selected[1].TransactionDate));
@@ -209,6 +244,7 @@ export async function mergeSuspenseTransferPair({
     const txPlaceholders = transactionIds.map(() => "?").join(", ");
     const [lines] = await connection.query(
       `SELECT li.line_item_id, li.transaction_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo,
+              li.reconciliation_state,
               a.account_currency_id, a.AccountName, a.is_suspense
          FROM line_items li
          JOIN accounts a ON a.account_id = li.account_id
@@ -252,7 +288,21 @@ export async function mergeSuspenseTransferPair({
     const { valuationCurrencyId, valuationCurrencyCode, values, ratesToMove } = planTransferValuation([
       { selected: retainedSelected, lines: byTransaction.get(retainedId) },
       { selected: absorbedSelected, lines: byTransaction.get(absorbedId) },
-    ], rates, Number(retainedSelected.account_currency_id));
+    ], rates, Number(retainedSelected.account_currency_id), residualAmount !== 0n);
+    const residualValue = values.get(Number(retainedSelected.line_item_id)) + values.get(Number(absorbedSelected.line_item_id));
+    if (residualAmount === 0n && residualValue !== 0n) throw mergeError(
+      "The cancelling suspense lines must also balance in the merged transaction's valuation currency.",
+      "SUSPENSE_TRANSFER_VALUE_MISMATCH", undefined, 409);
+    if (manuallyReviewed && [
+      { selectedLine: retainedSelected, postings: retainedLines },
+      { selectedLine: absorbedSelected, postings: absorbedLines },
+    ].some(({ selectedLine, postings }) => postings.some((line) => line.reconciliation_state === "reconciled")
+      && (String(selectedLine.TransactionDate) !== String(retainedSelected.TransactionDate)
+        || Number(selectedLine.valuation_currency_id) !== valuationCurrencyId))) {
+      throw mergeError("The chosen header would change the date or valuation currency of a reconciled posting.",
+        "RECONCILED_LINE_IMMUTABLE", undefined, 409);
+    }
+    const residualPosting = residualAmount === 0n ? null : postingStorageUnits(residualAmount, residualValue);
 
     await connection.query(
       `INSERT INTO accounting_transaction_merges
@@ -302,7 +352,16 @@ export async function mergeSuspenseTransferPair({
       await connection.query("UPDATE xrates SET transaction_id = ? WHERE owner_person_id = ? AND xrate_id IN (?)",
         [retainedId, ownerId, ratesToMove]);
     }
-    await connection.query(`DELETE FROM line_items WHERE line_item_id IN (${placeholders})`, ids);
+    if (residualPosting) {
+      // Keep this line's open question and its identity so the difference can be classified later.
+      await connection.query(
+        "UPDATE line_items SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ? WHERE line_item_id = ?",
+        [...residualPosting, Number(retainedSelected.line_item_id)],
+      );
+      await connection.query("DELETE FROM line_items WHERE line_item_id = ?", [Number(absorbedSelected.line_item_id)]);
+    } else {
+      await connection.query(`DELETE FROM line_items WHERE line_item_id IN (${placeholders})`, ids);
+    }
     await connection.query("DELETE FROM transactions WHERE transaction_id = ? AND owner_person_id = ?",
       [absorbedId, ownerId]);
     await connection.query(
@@ -324,6 +383,7 @@ export async function mergeSuspenseTransferPair({
       retainedAccountName: String(retainedOther.AccountName),
       absorbedAccountId: Number(absorbedOther.account_id),
       absorbedAccountName: String(absorbedOther.AccountName),
+      ...(manuallyReviewed ? { residualAmountUnits: residualAmount.toString() } : {}),
     };
   });
   return { ...result, transaction: await getTransaction(pool, ownerId, result.retainedTransactionId) };

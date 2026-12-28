@@ -3,7 +3,7 @@ import { FormEvent, Fragment, type ReactNode, useEffect, useId, useMemo, useRef,
 import { api, ApiError, downloadEvidenceFile, mcpEndpointUrl } from "./api";
 import { debitIncreasesAccount, decimalToUnits, normalizeDecimalInput, unitsToDecimal, unitsToGroupedDecimal } from "./money";
 import { descriptionFamily } from "./description-family";
-import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs,
+import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs, reviewSelectedSuspenseTransfer,
   SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS, type SuspenseTransferSelection } from "./suspense-transfer-pairs";
 import { knownBalanceOrderForSameDate, sameDateChronologicalOrder } from "./register-row-order";
 import StatementWorkspace from "./StatementWorkspace";
@@ -2729,6 +2729,11 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   const [importReviewError, setImportReviewError] = useState("");
   const [importReviewBusy, setImportReviewBusy] = useState("");
   const [suspenseReviewOpen, setSuspenseReviewOpen] = useState(false);
+  const [suspensePairingOpen, setSuspensePairingOpen] = useState(false);
+  const [suspensePairPreview, setSuspensePairPreview] = useState<{
+    rows: Extract<AccountRegisterRow, { kind: "entry" }>[];
+    residualAmountUnits: string;
+  } | null>(null);
   const [pastSplitLineId, setPastSplitLineId] = useState<number | null>(null);
   const [openSuspenseQuestions, setOpenSuspenseQuestions] = useState<RegisterAccountingQuestion[]>([]);
   const [selectedSuspenseLineIds, setSelectedSuspenseLineIds] = useState<Set<number>>(() => new Set());
@@ -2839,6 +2844,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
         .filter((split) => split.accountId !== account.id && !accountById.get(split.accountId)?.suspense)
         .map((split) => split.accountId) }];
   }), [account.id, accountById, openSuspenseQuestionIds, suspenseReviewRows]);
+  const suspensePairCandidateIds = useMemo(() =>
+    new Set(suspenseTransferCandidates.map((candidate) => candidate.lineItemId)), [suspenseTransferCandidates]);
   const suspenseReviewGroups = useMemo<SuspenseReviewGroup[]>(() => {
     if (!suspenseReviewOpen) return [];
     const openRows = suspenseReviewRows.filter((row) => openSuspenseQuestionIds.has(row.entry.lineItemId));
@@ -2949,6 +2956,11 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   [suspenseReviewGroups]);
 
   const newRowsAtTop = registerSort.key === "date" && registerSort.direction === "desc";
+  const transactionEditorOpen = Boolean(selectedTransaction) || selectingTransactionId != null || showNewTransaction;
+  const reviewedDifference = suspensePairPreview?.residualAmountUnits;
+  const reviewedDifferenceLabel = reviewedDifference && signedAccountMovement(reviewedDifference, account);
+  const reviewedSats = reviewedDifference && account.currencyCode === "BTC" && account.scale === 8
+    ? ` (${BigInt(reviewedDifference).toLocaleString()} sats)` : "";
 
   function changeRegisterSort(key: RegisterSortKey) {
     if (suspenseReviewOpen && key !== "splitAccounts") {
@@ -2960,18 +2972,58 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
       : { key, direction: "asc" });
   }
 
-  async function loadOpenSuspenseQuestions() {
+  async function loadOpenSuspenseQuestions(accountId?: number) {
     const questions: RegisterAccountingQuestion[] = [];
     let cursor: string | null = null;
     do {
       const result: { questions: RegisterAccountingQuestion[]; nextCursor: string | null } = await api(
-        `/accounting-questions?status=open&limit=500${cursor
+        `/accounting-questions?status=open&limit=500${accountId ? `&accountId=${accountId}` : ""}${cursor
           ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, {}, token,
       );
       questions.push(...result.questions);
       cursor = result.nextCursor;
     } while (cursor);
     return questions;
+  }
+
+  async function toggleSuspensePairing() {
+    setSelectedSuspenseLineIds(new Set());
+    setSuspensePairPreview(null);
+    setSuspenseReviewError("");
+    setSuspenseReviewNotice("");
+    if (suspensePairingOpen) {
+      setSuspensePairingOpen(false);
+      return;
+    }
+    setSuspenseReviewBusy("pair-load");
+    try {
+      setOpenSuspenseQuestions(await loadOpenSuspenseQuestions(account.id));
+      setSuspensePairingOpen(true);
+    } catch (nextError) {
+      setSuspenseReviewError(errorMessage(nextError));
+    } finally {
+      setSuspenseReviewBusy("");
+    }
+  }
+
+  function reviewSuspensePair() {
+    const rows = registerRows.filter((row): row is Extract<AccountRegisterRow, { kind: "entry" }> =>
+      row.kind === "entry" && row.currentAccountLineCount === 1 && selectedSuspenseLineIds.has(row.entry.lineItemId));
+    const candidates = rows.map((row) => suspenseTransferCandidates.find((candidate) =>
+      candidate.lineItemId === row.entry.lineItemId));
+    const [first, second] = candidates;
+    if (rows.length !== 2 || !first || !second || rows.some((row) => row.reconciledLineCount > 0)) {
+      setSuspenseReviewError("Choose two open, unreconciled suspense lines to review.");
+      return;
+    }
+    const review = reviewSelectedSuspenseTransfer(first, second);
+    if (review.residualAmountUnits === undefined) {
+      setSuspenseReviewError(review.error);
+      return;
+    }
+    setSuspenseReviewError("");
+    setSuspenseReviewNotice("");
+    setSuspensePairPreview({ rows, residualAmountUnits: review.residualAmountUnits });
   }
 
   async function toggleSuspenseReview() {
@@ -3031,19 +3083,24 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     setSuspenseReviewNotice("");
   }
 
-  async function mergeSuspenseTransfer(group: SuspenseTransferReviewGroup, retainedTransactionId: number) {
+  async function mergeSuspenseTransfer(rows: SuspenseTransferReviewGroup["rows"], retainedTransactionId: number,
+    manuallyReviewed = false) {
     setSuspenseReviewBusy(`transfer:${retainedTransactionId}`);
     setSuspenseReviewError("");
     setSuspenseReviewNotice("");
     try {
       const result = await api<{ retainedTransactionId: number; absorbedTransactionId: number;
-        retainedDate: string; absorbedDate: string }>("/accounting-questions/merge-transfer", {
+        retainedDate: string; absorbedDate: string; residualAmountUnits?: string }>("/accounting-questions/merge-transfer", {
         method: "POST",
         body: JSON.stringify({
-          lineItemIds: group.rows.map((row) => row.entry.lineItemId), retainedTransactionId,
+          lineItemIds: rows.map((row) => row.entry.lineItemId), retainedTransactionId,
+          ...(manuallyReviewed ? { reviewedSuspenseLines: rows.map((row) => ({
+            lineItemId: row.entry.lineItemId, amountUnits: row.totalAmountUnits, date: row.date,
+          })) } : {}),
         }),
       }, token);
-      const mergedLineIds = new Set(group.rows.map((row) => row.entry.lineItemId));
+      const mergedLineIds = new Set(rows.map((row) => row.entry.lineItemId));
+      setSuspensePairPreview(null);
       setIdentifiedSuspenseTransfers((current) => current.filter((pair) => !pair.some((id) => mergedLineIds.has(id))));
       setOpenSuspenseQuestions((current) => current.filter((question) => !mergedLineIds.has(question.lineItemId)));
       setSelectedSuspenseLineIds((current) => {
@@ -3051,9 +3108,13 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
         for (const lineItemId of mergedLineIds) next.delete(lineItemId);
         return next;
       });
-      const [questions] = await Promise.all([loadOpenSuspenseQuestions(), onTransactionCreated()]);
+      const residual = result.residualAmountUnits;
+      const remaining = residual && residual !== "0" ? ` ${signedAccountMovement(residual, account)} remains in ${account.name}.` : "";
+      setSuspenseReviewNotice(`Merged into transaction ${result.retainedTransactionId}. Kept ${formatRegisterDate(result.retainedDate)} and preserved the ${formatRegisterDate(result.absorbedDate)} source as merge evidence.${remaining}`);
+      const [questions] = await Promise.all([
+        loadOpenSuspenseQuestions(manuallyReviewed ? account.id : undefined), onTransactionCreated(),
+      ]);
       setOpenSuspenseQuestions(questions);
-      setSuspenseReviewNotice(`Merged the matching transfer into transaction ${result.retainedTransactionId}. Kept its ${formatRegisterDate(result.retainedDate)} date; preserved the absorbed ${formatRegisterDate(result.absorbedDate)} source identity as merge evidence.`);
     } catch (nextError) {
       setSuspenseReviewError(errorMessage(nextError));
     } finally {
@@ -3062,10 +3123,14 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   }
 
   function toggleSuspenseLine(lineItemId: number) {
+    if (suspensePairingOpen) {
+      setSuspensePairPreview(null);
+      setSuspenseReviewError("");
+    }
     setSelectedSuspenseLineIds((current) => {
       const next = new Set(current);
       if (next.has(lineItemId)) next.delete(lineItemId);
-      else next.add(lineItemId);
+      else if (!suspensePairingOpen || next.size < 2) next.add(lineItemId);
       return next;
     });
   }
@@ -3186,6 +3251,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     setShowAccountEditor(false);
     setImportReviews([]); setImportReviewError(""); setImportReviewBusy("");
     setSuspenseReviewOpen(false); setOpenSuspenseQuestions([]); setSelectedSuspenseLineIds(new Set());
+    setSuspensePairingOpen(false); setSuspensePairPreview(null);
     setIdentifiedSuspenseTransfers([]); suspenseTransferScrollTarget.current = null;
     setSuspenseTargetAccountId(""); setSuspenseReviewBusy(""); setSuspenseReviewError("");
     setSuspenseReviewNotice(""); setPurchaseEvidenceJobs([]); setPurchaseEvidenceCopiedJobId(null);
@@ -3267,7 +3333,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     }} />;
 
   async function activateTransaction(entry: AccountLedgerEntry, openDateEditor = false, clickedLineId?: number) {
-    if (bulkEditing) return;
+    if (bulkEditing || suspenseReviewBusy.startsWith("transfer:")) return;
     function openInvoiceForLine(transaction: TransactionDetail) {
       if (paymentPicker) return false;
       const lineIds = clickedLineId == null
@@ -3361,10 +3427,15 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     const movedOutOfSuspense = savedRegisterLine != null && savedRegisterLine.accountId !== account.id;
     const remainingPairRow = group?.kind === "transfer" ? group.rows.find((candidate) =>
       candidate.entry.transactionId !== saved.transactionId) : null;
-    const [questions] = suspenseReviewOpen
-      ? await Promise.all([loadOpenSuspenseQuestions(), onTransactionCreated()])
+    const [questions] = suspenseReviewOpen || suspensePairingOpen
+      ? await Promise.all([loadOpenSuspenseQuestions(suspensePairingOpen ? account.id : undefined), onTransactionCreated()])
       : [null, await onTransactionCreated()];
     if (questions) setOpenSuspenseQuestions(questions);
+    if (suspensePairingOpen) {
+      setSuspensePairPreview(null);
+      if (movedOutOfSuspense) setSelectedSuspenseLineIds((current) =>
+        new Set([...current].filter((id) => id !== currentEntry.lineItemId)));
+    }
 
     if (movedOutOfSuspense && remainingPairRow) {
       const destinationAccount = accountById.get(savedRegisterLine.accountId);
@@ -3521,9 +3592,9 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
         </div></div></div>
       <div className="register-heading-actions">
         <button type="button" className="secondary" onClick={onLookAhead}>Look ahead</button>
-        {!paymentPicker && !suspenseReviewOpen && entries.length > 0 && !bulkEditing &&
+        {!paymentPicker && !suspenseReviewOpen && !suspensePairingOpen && entries.length > 0 && !bulkEditing &&
           <button type="button" className="secondary" disabled={bulkBusy || loading || Boolean(error)
-            || Boolean(selectedTransaction) || selectingTransactionId != null || showNewTransaction} onClick={() => {
+            || Boolean(suspenseReviewBusy) || transactionEditorOpen} onClick={() => {
             setBulkNotice(""); resetBulkReview();
             setBulkSource(""); setBulkTarget(""); setBulkEditing(true);
           }}>Bulk edit</button>}
@@ -3622,12 +3693,47 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           {importReviewBusy === review.importPlanId ? "Accepting…" : "Accept import settings"}</button>
       </div>
     </div>)}
-    {account.suspense && <section className={`suspense-group-review ${suspenseReviewOpen ? "open" : ""}`}>
-      {!suspenseReviewOpen ? <><div><strong>Classify unresolved suspense lines in groups</strong>
+    {account.suspense && <section className={`suspense-group-review ${suspenseReviewOpen || suspensePairingOpen ? "open" : ""}`}>
+      {suspensePairingOpen ? <>
+        <div className="suspense-group-review-heading"><div><strong>Pair transactions</strong>
+          <small>{suspensePairCandidateIds.size === 0 ? "There are no open suspense lines to pair."
+            : `Select two open suspense rows in the register. ${selectedSuspenseLineIds.size} of 2 selected.`}</small></div>
+          <div className="suspense-pair-toolbar">
+            {!suspensePairPreview && <button type="button" className="secondary"
+              disabled={selectedSuspenseLineIds.size !== 2 || Boolean(suspenseReviewBusy) || transactionEditorOpen}
+              onClick={reviewSuspensePair}>Review pair</button>}
+            <button type="button" className="link-button" disabled={Boolean(suspenseReviewBusy)}
+              onClick={() => void toggleSuspensePairing()}>Done</button>
+          </div>
+        </div>
+        {suspensePairPreview && <div className="suspense-pair-preview">
+          <div><strong>Choose which transaction to keep</strong>
+            <small>{reviewedDifference === "0" ? "Both suspense lines will clear."
+              : `${reviewedDifferenceLabel}${reviewedSats} will remain in ${account.name}.`}</small></div>
+          <div className="suspense-pair-choices">
+            {suspensePairPreview.rows.map((candidate) => <div key={candidate.entry.lineItemId}>
+              <strong>{candidate.entry.description || candidate.entry.memo || "Untitled transaction"}</strong>
+              <small>{(registerRowSplitAccounts(candidate, account.id, fullAccountNames) ?? "").split("\u0000").join(" + ")}</small>
+              <span>{signedAccountMovement(candidate.totalAmountUnits, account)} in {account.name}</span>
+              <button type="button" className="secondary" disabled={Boolean(suspenseReviewBusy) || transactionEditorOpen}
+                onClick={() => void mergeSuspenseTransfer(suspensePairPreview.rows, candidate.entry.transactionId, true)}>
+                {suspenseReviewBusy === `transfer:${candidate.entry.transactionId}` ? "Merging…"
+                  : `Keep ${formatRegisterDate(candidate.date)} and merge`}
+              </button>
+            </div>)}
+          </div>
+        </div>}
+      </> : !suspenseReviewOpen ? <><div><strong>Classify unresolved suspense lines in groups</strong>
         <small>Group this register by split account, then description. Select a group and remove any exceptions before assigning it.</small></div>
-        <button type="button" className="secondary" disabled={Boolean(suspenseReviewBusy) || bulkEditing}
-          onClick={() => void toggleSuspenseReview()}>
-          {suspenseReviewBusy === "load" ? "Loading questions…" : "Review groups"}</button></>
+        <div className="suspense-pair-toolbar">
+          {!paymentPicker && <button type="button" className="secondary" disabled={Boolean(suspenseReviewBusy)
+            || bulkEditing || loading || Boolean(error) || transactionEditorOpen || entries.length === 0}
+            onClick={() => void toggleSuspensePairing()}>
+            {suspenseReviewBusy === "pair-load" ? "Loading questions…" : "Pair transactions"}</button>}
+          <button type="button" className="secondary" disabled={Boolean(suspenseReviewBusy) || bulkEditing}
+            onClick={() => void toggleSuspenseReview()}>
+            {suspenseReviewBusy === "load" ? "Loading questions…" : "Review groups"}</button>
+        </div></>
       : <><div className="suspense-group-review-heading"><div><strong>Likely transfers first, then split account → similar description prefix</strong>
         <small>{openSuspenseQuestionIds.size} unresolved line{openSuspenseQuestionIds.size === 1 ? "" : "s"} in {suspenseReviewGroups.length} group{suspenseReviewGroups.length === 1 ? "" : "s"}. Unique exact opposite suspense amounts within three days are shown as transfer pairs, including when counterpart postings use other currencies. Remaining lines are grouped by split account and description.</small></div>
         <button type="button" className="link-button" disabled={Boolean(suspenseReviewBusy)}
@@ -3871,7 +3977,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
               {suspenseGroup.kind === "transfer" ? <div className="suspense-transfer-actions">
                 {suspenseGroup.rows.map((candidate) => <button type="button" className="secondary"
                   key={candidate.entry.transactionId} disabled={Boolean(suspenseReviewBusy)}
-                  onClick={() => void mergeSuspenseTransfer(suspenseGroup, candidate.entry.transactionId)}>
+                  onClick={() => void mergeSuspenseTransfer(suspenseGroup.rows, candidate.entry.transactionId)}>
                   {suspenseReviewBusy === `transfer:${candidate.entry.transactionId}` ? "Merging…"
                     : `Keep ${formatRegisterDate(candidate.date)} · ${(registerRowSplitAccounts(candidate, account.id, fullAccountNames) ?? "transaction").split("\u0000").join(" + ")}`}
                 </button>)}
@@ -3948,9 +4054,11 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   checked={bulkSelected.has(entry.transactionId)} disabled={bulkBusy}
                   onClick={(event) => event.stopPropagation()}
                   onChange={() => toggleBulkTransaction(entry.transactionId)} />}
-                {suspenseReviewOpen && <input type="checkbox"
+                {(suspenseReviewOpen || (suspensePairingOpen && row.currentAccountLineCount === 1
+                  && row.reconciledLineCount === 0 && suspensePairCandidateIds.has(entry.lineItemId))) && <input type="checkbox"
                   aria-label={`Select suspense line ${entry.lineItemId}: ${entry.memo || entry.description || "Untitled transaction"}`}
-                  checked={selectedSuspenseLineIds.has(entry.lineItemId)} disabled={Boolean(suspenseReviewBusy)}
+                  checked={selectedSuspenseLineIds.has(entry.lineItemId)} disabled={Boolean(suspenseReviewBusy)
+                    || (suspensePairingOpen && selectedSuspenseLineIds.size === 2 && !selectedSuspenseLineIds.has(entry.lineItemId))}
                   onClick={(event) => event.stopPropagation()}
                   onChange={() => toggleSuspenseLine(entry.lineItemId)} />}</>}
               descriptionDetails={<>{suspenseReviewOpen && entry.memo && entry.description && <small>Original charge: {entry.description}</small>}
