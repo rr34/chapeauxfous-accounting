@@ -172,7 +172,7 @@ function TagPicker({ tags, busy, scope, token, onBrowse, onChange, matchedTagId,
       <button type="button" className="secondary" disabled={busy || !label.trim()}
         onClick={() => void change({ action: "add", label })}>Add</button>
       {recurrenceEnabled && !hasSeries && transaction && <button type="button" className="secondary"
-        disabled={busy || !label.trim()}
+        disabled={busy}
         onClick={() => startRecurrence({ transaction, label: label.trim() })}>Set up recurrence</button>}
       <button type="button" className="link-button" onClick={() => { setOpen(false); setError(""); }}>Cancel</button>
     </> : <button type="button" className="link-button" aria-label={`Add tag to this ${scope}`}
