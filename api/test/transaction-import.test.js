@@ -95,7 +95,7 @@ function memoryPool() {
           if (sql.includes("SELECT account_id, evidence_file_id, job_status, import_plan_id, anchored_import_json")) {
             return [state.statementJobs.filter((job) => job.owner_person_id === params[0] && job.statement_import_job_id === params[1])];
           }
-          if (sql.includes("SELECT account_id, AccountType, is_suspense FROM accounts")) {
+          if (sql.includes("SELECT account_id, is_suspense FROM accounts")) {
             return [state.accounts.filter((account) => params[1].includes(account.account_id))];
           }
           if (sql.includes("SELECT xrate_source_id FROM xrate_sources")) return [[{ xrate_source_id: params[1] }]];
@@ -1211,6 +1211,14 @@ test("a related-accounts preview replaces checking suspense without changing its
   await assert.rejects(previewTransactionImport({ ...options,
     transactions: [{ ...trade, replaceSuspenseLineId: null }] }), { code: "INVALID_ANCHORED_IMPORT" });
 
+  const originalSettings = pool.state.statementJobs[0].anchored_import_json;
+  const addOnlySuspense = JSON.parse(originalSettings);
+  addOnlySuspense.accounts[1].role = "add_only";
+  pool.state.statementJobs[0].anchored_import_json = JSON.stringify(addOnlySuspense);
+  await assert.rejects(previewTransactionImport({ ...options, transactions: [trade] }),
+    /requires the Add, match, and clear rule/);
+  pool.state.statementJobs[0].anchored_import_json = originalSettings;
+
   const preview = await previewTransactionImport({ ...options, transactions: [trade] });
   assert.equal(preview.wouldCreateTransactionCount, 0);
   assert.equal(preview.wouldReuseTransactionCount, 1);
@@ -1228,4 +1236,30 @@ test("a related-accounts preview replaces checking suspense without changing its
   assert.equal(pool.state.lineItems.find((line) => line.account_id === 31).memo, "Spread");
   assert.equal(pool.state.statementJobs[0].job_status, "committed");
   assert.equal((await commitTransactionImportPlan({ pool, personId: 7, importPlanId: preview.importPlanId })).alreadyCommitted, true);
+});
+
+test("an add-only related asset can receive new postings", async () => {
+  const pool = memoryPool();
+  const jobId = "a2c29541-fd35-4a63-9198-84c72cd8c616";
+  pool.state.accounts.push({
+    account_id: 30, AccountName: "Brokerage Cash", parent_account_id: 10, AccountType: "asset",
+    account_currency_id: 1, is_placeholder: 0, archived_at: null,
+  });
+  pool.state.statementJobs.push({
+    owner_person_id: 7, statement_import_job_id: jobId, account_id: 30, evidence_file_id: 99,
+    job_status: "processing", import_plan_id: null,
+    anchored_import_json: JSON.stringify({ accounts: [{ accountId: 11, role: "add_only" }] }),
+  });
+  const preview = await previewTransactionImport({ pool, personId: 7, anchoredJobId: jobId, sourceSystem: "brokerage",
+    transactions: [{ externalId: "cash-transfer", transactionDate: "2026-12-26", valuationCurrencyCode: "USD",
+      lineItems: [
+        { accountFullName: "Assets:Checking", amountDecimal: "-25.00" },
+        { accountFullName: "Assets:Brokerage Cash", externalId: "cash-row", amountDecimal: "25.00" },
+      ],
+    }],
+  });
+  assert.equal(preview.wouldCreateTransactionCount, 1);
+  const result = await commitTransactionImportPlan({ pool, personId: 7, importPlanId: preview.importPlanId });
+  assert.equal(result.createdTransactionCount, 1);
+  assert.equal(pool.state.lineItems.find((line) => line.account_id === 11).amount_units, "-2500");
 });

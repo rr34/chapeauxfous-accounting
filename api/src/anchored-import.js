@@ -7,13 +7,20 @@ export const anchoredImportSettingsSchema = z.object({
   anchorInstructions: z.string().trim().max(16000).default(""),
   accounts: z.array(z.object({
     accountId: z.number().int().positive(),
-    role: z.enum(["preserve", "suspense", "expense"]).describe(
-      "Preserve reuses an existing posting without changing it. Suspense permits clearing open questions or holding unresolved amounts. Expense permits fee and spread postings."),
+    role: z.enum(["preserve", "match_and_clear", "add_only"]).describe(
+      "preserve keeps existing postings intact and permits changes to their counterpart splits under the other account rules. match_and_clear permits adding, matching, and clearing open suspense postings. add_only permits new postings and leaves all existing postings in the account intact."),
     instructions: z.string().trim().max(16000).default(""),
   })).min(1).max(25),
   referenceRateSourceId: z.number().int().positive().nullable().default(null),
   maximumQuoteAgeMinutes: z.number().int().positive().default(60),
 }).strict();
+
+export function readAnchoredImportSettings(settings) {
+  return anchoredImportSettingsSchema.parse({ ...settings, accounts: settings.accounts.map((account) => ({
+    ...account,
+    role: account.role === "suspense" ? "match_and_clear" : account.role === "expense" ? "add_only" : account.role,
+  })) });
+}
 
 function invalid(message, code = "INVALID_ANCHORED_IMPORT") {
   return Object.assign(new Error(message), { status: 409, code });
@@ -34,7 +41,7 @@ export async function loadAnchoredImport(connection, personId, jobId, lock = fal
     evidenceFileId: String(row.evidence_file_id),
     status: row.job_status,
     planId: row.import_plan_id,
-    settings: anchoredImportSettingsSchema.parse(JSON.parse(row.anchored_import_json)),
+    settings: readAnchoredImportSettings(JSON.parse(row.anchored_import_json)),
   };
 }
 
@@ -42,19 +49,16 @@ async function validateAccounts(connection, personId, anchorAccountId, settings)
   const ids = [anchorAccountId, ...settings.accounts.map((account) => account.accountId)];
   if (new Set(ids).size !== ids.length) throw invalid("Each account can have one role in this import.");
   const [rows] = await connection.query(
-    `SELECT account_id, AccountType, is_suspense FROM accounts
+    `SELECT account_id, is_suspense FROM accounts
       WHERE owner_person_id = ? AND account_id IN (?) AND archived_at IS NULL AND is_placeholder = 0`,
     [personId, ids],
   );
   if (rows.length !== ids.length) throw invalid("Every selected account must be active and postable.");
-  for (const account of settings.accounts) {
-    const row = rows.find((candidate) => Number(candidate.account_id) === account.accountId);
-    if ((account.role === "suspense") !== Boolean(row.is_suspense)
-      || (account.role === "expense" && row.AccountType !== "expense")) {
-      throw invalid("Choose designated suspense accounts and postable expense accounts for those roles.");
-    }
+  const suspenseAccounts = new Set(rows.filter((row) => row.is_suspense).map((row) => Number(row.account_id)));
+  if (settings.accounts.some((account) => account.role === "match_and_clear" && !suspenseAccounts.has(account.accountId))) {
+    throw invalid("Add, match, and clear requires a designated suspense account.");
   }
-  if (rows.some((row) => Number(row.account_id) === anchorAccountId && row.is_suspense)) {
+  if (suspenseAccounts.has(anchorAccountId)) {
     throw invalid("Choose an anchor account outside suspense.");
   }
   if (settings.referenceRateSourceId != null) {
@@ -64,6 +68,7 @@ async function validateAccounts(connection, personId, anchorAccountId, settings)
     );
     if (!sources.length) throw invalid("The selected reference-rate source is unavailable.");
   }
+  return suspenseAccounts;
 }
 
 export async function configureAnchoredImport({ pool, personId, jobId, settings: input }) {
@@ -87,7 +92,7 @@ export async function configureAnchoredImport({ pool, personId, jobId, settings:
 }
 
 export async function validateAnchoredEntries(connection, personId, config, entries, lock) {
-  await validateAccounts(connection, personId, config.anchorAccountId, config.settings);
+  const suspenseAccounts = await validateAccounts(connection, personId, config.anchorAccountId, config.settings);
   const roles = new Map(config.settings.accounts.map(({ accountId, role }) => [accountId, role]));
   const selected = new Set();
   const selectedTransactions = new Set();
@@ -105,7 +110,8 @@ export async function validateAnchoredEntries(connection, personId, config, entr
       usedAnchorRecords.add(line.externalId);
     }
     const protectedLines = resolved.lineItems.filter((line) => roles.get(line.accountId) === "preserve");
-    if (resolved.lineItems.some((line) => roles.get(line.accountId) === "suspense" && line.question == null)) {
+    if (resolved.lineItems.some((line) => suspenseAccounts.has(line.accountId)
+      && roles.get(line.accountId) !== "preserve" && line.question == null)) {
       throw invalid("Every new suspense posting needs an open accounting question.");
     }
     const suspenseId = resolved.replaceSuspenseLineId;
@@ -139,7 +145,10 @@ export async function validateAnchoredEntries(connection, personId, config, entr
     const [preserved] = candidates;
     const replacements = resolved.lineItems.filter((line) => line !== proposed);
     const replacementValue = replacements.reduce((total, line) => total + BigInt(line.valueUnits), 0n);
-    if (!suspense || candidates.length !== 1 || roles.get(Number(suspense.account_id)) !== "suspense"
+    if (suspense && roles.get(Number(suspense.account_id)) !== "match_and_clear") {
+      throw invalid("The existing suspense split requires the Add, match, and clear rule.");
+    }
+    if (!suspense || candidates.length !== 1
       || !Number(suspense.open_question) || Number(suspense.has_evidence)
       || suspense.reconciliation_state === "reconciled" || suspense.TransactionState !== "posted"
       || suspense.reversal_of_transaction_id != null || Number(suspense.has_reversal)

@@ -1,4 +1,4 @@
-import { linkAnchoredEvidence, loadAnchoredImport, validateAnchoredEntries } from "./anchored-import.js";
+import { linkAnchoredEvidence, loadAnchoredImport, readAnchoredImportSettings, validateAnchoredEntries } from "./anchored-import.js";
 import { postingStorageUnits } from "./posting-units.js";
 import { createHash, randomUUID } from "node:crypto";
 import { withPoolTransaction } from "./db.js";
@@ -483,6 +483,7 @@ function buildAccountPaths(rows) {
       scale: Number(row.scale),
       placeholder: Boolean(row.is_placeholder),
       archived: row.archived_at != null,
+      suspense: Boolean(row.is_suspense),
     };
     if (!candidatesByPath.has(path)) candidatesByPath.set(path, []);
     candidatesByPath.get(path).push(candidate);
@@ -669,7 +670,7 @@ function resolveTransaction(input, context, conflictingExternalIds) {
         }
       }
       resolvedLines.push({ ...line, accountId: account.id, accountCurrencyId: account.currencyId,
-        accountCurrencyCode: account.currencyCode, accountType: account.type,
+        accountCurrencyCode: account.currencyCode, accountType: account.type, suspense: account.suspense,
         amountUnits, valueUnits, referenceRate });
     } catch (error) {
       if (error.code === "INVALID_DECIMAL_AMOUNT" || error.code === "CONFLICTING_REFERENCE_RATES") {
@@ -685,22 +686,24 @@ function resolveTransaction(input, context, conflictingExternalIds) {
     const hasRatedForeignLine = ratedForeignLines.length > 0;
     const hasNativeCashLine = resolvedLines.some((line) => line.accountCurrencyId === valuationCurrency.id
       && (line.accountType === "asset" || line.accountType === "liability"
-        || context.anchoredImport?.settings.accounts.some((account) => account.accountId === line.accountId
-          && account.role === "suspense")));
+        || (context.anchoredImport && line.suspense)));
     if (errors.length === 0 && resolvedLines.length >= 2 && hasRatedForeignLine
         && hasNativeCashLine && (valueTotal !== 0n || (context.anchoredImport && input.feeAccountFullName))) {
       const eligibleExpensePaths = context.anchoredImport == null ? []
         : [...context.accountsByPath].filter(([, accounts]) => accounts.length === 1
           && accounts[0].currencyId === valuationCurrency.id
+          && accounts[0].type === "expense" && !accounts[0].suspense && !accounts[0].placeholder && !accounts[0].archived
           && context.anchoredImport.settings.accounts.some((account) =>
-            account.accountId === accounts[0].id && account.role === "expense")).map(([path]) => path);
+            account.accountId === accounts[0].id && account.role === "add_only")).map(([path]) => path);
       const feePath = input.feeAccountFullName ?? (eligibleExpensePaths.length === 1 ? eligibleExpensePaths[0] : null);
       const candidates = feePath == null ? [] : context.accountsByPath.get(feePath) ?? [];
       const feeAccount = candidates.length === 1 ? candidates[0] : null;
       if (feeAccount == null || feeAccount.type !== "expense" || feeAccount.currencyId !== valuationCurrency.id
-          || feeAccount.placeholder || feeAccount.archived) {
+          || feeAccount.placeholder || feeAccount.archived
+          || (context.anchoredImport && !eligibleExpensePaths.includes(feePath))) {
         errors.push(issue("FEE_ACCOUNT_REQUIRED",
-          "The reference-rate valuation and exact cash amount differ; supply one postable expense account in the valuation currency for the residual fee.", {
+          context.anchoredImport ? "Select an add-only expense account in the valuation currency for the spread."
+            : "The reference-rate valuation and exact cash amount differ; supply one postable expense account in the valuation currency for the residual fee.", {
             feeAccountFullName: feePath, feeValueUnits: (-valueTotal).toString(),
           }));
       } else {
@@ -920,7 +923,7 @@ async function loadContext(connection, personId, lock) {
   const suffix = lock ? " FOR UPDATE" : "";
   const [accountRows] = await connection.query(
     `SELECT a.account_id, a.AccountName, a.parent_account_id, a.AccountType, a.account_currency_id,
-            a.is_placeholder, a.archived_at, c.CurrencyAbbreviation, c.scale
+            a.is_placeholder, a.archived_at, c.CurrencyAbbreviation, c.scale, a.is_suspense
        FROM accounts a
        JOIN currencies c ON c.currency_id = a.account_currency_id
       WHERE a.owner_person_id = ?
@@ -1568,6 +1571,7 @@ export async function commitTransactionImportPlan({ pool, personId, importPlanId
     }
     const anchor = normalized.anchoredImport;
     if (anchor) {
+      anchor.settings = readAnchoredImportSettings(anchor.settings);
       const current = await loadAnchoredImport(connection, personId, anchor.jobId, true);
       if (current.status !== "preview_ready" || current.planId !== resolvedPlanId
         || current.anchorAccountId !== anchor.anchorAccountId || current.evidenceFileId !== anchor.evidenceFileId

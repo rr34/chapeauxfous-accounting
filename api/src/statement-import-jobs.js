@@ -4,6 +4,7 @@ import { access, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/pr
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withPoolTransaction } from "./db.js";
+import { readAnchoredImportSettings } from "./anchored-import.js";
 
 export const STATEMENT_EVIDENCE_MAX_BYTES = 64 * 1024 * 1024;
 export const STATEMENT_EVIDENCE_MEDIA_TYPE = "application/pdf";
@@ -250,7 +251,7 @@ function statementJobValue(row) {
     copiedPrompt: copiedPrompt(id, evidence.mediaType),
     transactionListCopiedPrompt: transactionListCopiedPrompt(id),
     ...(row.anchored_import_json == null ? {} : {
-      anchoredImport: JSON.parse(row.anchored_import_json),
+      anchoredImport: readAnchoredImportSettings(JSON.parse(row.anchored_import_json)),
       anchoredCopiedPrompt: `Process my related-accounts Accounting import at accounting://statement-import-jobs/${id}. Call start_anchored_import_job. Apply the saved account rules and instructions, and prepare one preview for review.`,
     }),
   };

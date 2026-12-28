@@ -70,7 +70,7 @@ export type EvidenceFile = {
 export type AnchoredImportSettings = {
   instructions: string;
   anchorInstructions: string;
-  accounts: Array<{ accountId: number; role: "preserve" | "suspense" | "expense"; instructions: string }>;
+  accounts: Array<{ accountId: number; role: "preserve" | "match_and_clear" | "add_only"; instructions: string }>;
   referenceRateSourceId: number | null;
   maximumQuoteAgeMinutes: number;
 };

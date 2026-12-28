@@ -135,7 +135,11 @@ test("the MCP exposes scoped tool and object contracts", async () => {
       checkStatementConflict(statementImportJobId);
       if (anchored) return { job: {
         ...textJobFixture("processing"),
-        anchoredImport: { accounts: [{ accountId: 20, role: "preserve", instructions: "Reuse existing credits" }],
+        anchoredImport: { accounts: [
+          { accountId: 20, role: "preserve", instructions: "Reuse existing credits" },
+          { accountId: 21, role: "match_and_clear", instructions: "" },
+          { accountId: 22, role: "add_only", instructions: "" },
+        ],
           instructions: "", anchorInstructions: "", referenceRateSourceId: 12, maximumQuoteAgeMinutes: 60 },
       }, transitioned: true };
       return { job: statementJobFixture("processing"), transitioned: true };
@@ -1295,7 +1299,8 @@ test("the MCP exposes scoped tool and object contracts", async () => {
     name: "start_anchored_import_job",
     arguments: { statement_import_job_id: "728c67d8-37b6-4ef0-9c5a-16150fb1f1b3" },
   });
-  assert.equal(startedAnchoredJob.structuredContent.job.anchoredImport.accounts[0].role, "preserve");
+  assert.deepEqual(startedAnchoredJob.structuredContent.job.anchoredImport.accounts.map(({ role }) => role),
+    ["preserve", "match_and_clear", "add_only"]);
   assert.equal(startedAnchoredJob.structuredContent.nextTool, "import_transactions");
   assert.equal(startedAnchoredJob.structuredContent.artifactUpload.transportId, "anchored_transaction_import");
   assert.equal(startedAnchoredJob.structuredContent.canonicalArtifactSchema.properties.replace_suspense_line_id.minimum, 1);

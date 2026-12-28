@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import AccountCombobox from "./AccountCombobox";
 import { api } from "./api";
 import { unitsToDecimal } from "./money";
 import type { Account, AnchoredImportSettings, StatementImportJob } from "./types";
@@ -22,8 +23,13 @@ type Preview = {
 
 const roleLabels = {
   preserve: "Preserve existing postings",
-  suspense: "Clear or hold in suspense",
-  expense: "Post fees or spread",
+  match_and_clear: "Add, match, and clear",
+  add_only: "Add only",
+};
+const roleDetails = {
+  preserve: "Reuse existing postings and edit their counterpart splits only.",
+  match_and_clear: "Add postings, match existing ones, and clear open suspense splits.",
+  add_only: "Add new postings and leave existing postings intact.",
 };
 
 export default function RelatedAccountsImport({ job, accounts, paths, token, onSaved, onCommitted }: {
@@ -42,11 +48,20 @@ export default function RelatedAccountsImport({ job, accounts, paths, token, onS
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const relatedAccountInputId = useId();
   const endpoint = `/statement-import-jobs/${job.id}/related-accounts`;
   const editable = job.status === "ready";
   const saved = JSON.stringify(job.anchoredImport) === JSON.stringify(settings);
   const review = preview?.summary.anchoredReview;
   const eligible = accounts.filter((account) => account.id !== job.account.id && !account.placeholder && !account.archivedAt);
+  const availableAccounts = eligible.filter((account) => !settings.accounts.some((selection) => selection.accountId === account.id));
+
+  function addRelatedAccount(value: string) {
+    const account = availableAccounts.find((candidate) => candidate.id === Number(value));
+    if (!account) return;
+    const role = account.suspense ? "match_and_clear" : account.type === "expense" ? "add_only" : "preserve";
+    setSettings((current) => ({ ...current, accounts: [...current.accounts, { accountId: account.id, role, instructions: "" }] }));
+  }
 
   function report(failure: unknown) {
     setError(failure instanceof Error ? failure.message : "The operation failed.");
@@ -101,6 +116,7 @@ export default function RelatedAccountsImport({ job, accounts, paths, token, onS
     <h3>Related accounts</h3>
     <p className="muted">Every proposed transaction adds or completes activity in the anchor account.</p>
     <fieldset disabled={!editable || busy}>
+      <p className="muted">Anchor account rule · Add only</p>
       <label>Instructions for the anchor account<textarea rows={2} value={settings.anchorInstructions}
         onChange={(event) => setSettings({ ...settings, anchorInstructions: event.target.value })} /></label>
       {settings.accounts.map((selection) => <div key={selection.accountId} className="statement-file">
@@ -112,26 +128,23 @@ export default function RelatedAccountsImport({ job, accounts, paths, token, onS
         }}>
           {Object.entries(roleLabels).filter(([role]) => {
             const account = eligible.find((candidate) => candidate.id === selection.accountId);
-            return role === selection.role || (account?.suspense ? role === "suspense"
-              : role === "preserve" || (role === "expense" && account?.type === "expense"));
+            return role === selection.role || role !== "match_and_clear" || account?.suspense;
           }).map(([role, label]) => <option key={role} value={role}>{label}</option>)}
         </select></label>
+        <small>{roleDetails[selection.role]}</small>
         <label>Instructions for {paths.get(selection.accountId)}<textarea rows={2} value={selection.instructions}
           onChange={(event) => setSettings({ ...settings, accounts: settings.accounts.map((row) =>
             row.accountId === selection.accountId ? { ...row, instructions: event.target.value } : row) })} /></label>
         {editable && <button type="button" className="link-button" onClick={() =>
           setSettings({ ...settings, accounts: settings.accounts.filter((row) => row.accountId !== selection.accountId) })}>Remove account</button>}
       </div>)}
-      {editable && <label>Add related account<select value="" onChange={(event) => {
-        const account = eligible.find((candidate) => candidate.id === Number(event.target.value));
-        if (account) setSettings({ ...settings, accounts: [...settings.accounts, {
-          accountId: account.id, role: account.suspense ? "suspense" : account.type === "expense" ? "expense" : "preserve", instructions: "",
-        }] });
-      }}>
-        <option value="">Choose account</option>
-        {eligible.filter((account) => !settings.accounts.some((selection) => selection.accountId === account.id))
-          .map((account) => <option value={account.id} key={account.id}>{paths.get(account.id)} · {account.currencyCode}</option>)}
-      </select></label>}
+      {editable && <div>
+        <label htmlFor={relatedAccountInputId}>Add related account</label>
+        <AccountCombobox id={relatedAccountInputId} label="Add related account" value="" disabled={busy}
+          clearOnType={false} onChange={addRelatedAccount} choices={availableAccounts.map((account) => ({
+            value: String(account.id), label: paths.get(account.id) ?? account.name, currencyCode: account.currencyCode,
+          }))} />
+      </div>}
       <label>Instructions for the whole import<textarea rows={3} value={settings.instructions}
         onChange={(event) => setSettings({ ...settings, instructions: event.target.value })} /></label>
       <label>Independent reference-rate source<select value={settings.referenceRateSourceId ?? ""}
