@@ -1,7 +1,8 @@
 import { valueExchangePostings } from "../../shared/exchange-postings.mjs";
 import { FormEvent, Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, ApiError, downloadEvidenceFile, mcpEndpointUrl } from "./api";
-import { debitIncreasesAccount, decimalToUnits, normalizeDecimalInput, unitsToDecimal, unitsToGroupedDecimal } from "./money";
+import { debitIncreasesAccount, decimalToUnits, formatExchangeRate, normalizeDecimalInput, referenceAmount,
+  roundedQuotient, signedRoundedQuotient, unitsToDecimal, unitsToGroupedDecimal } from "./money";
 import { descriptionFamily } from "./description-family";
 import { findSelectedSuspenseTransferPairs, findUnambiguousSuspenseTransferPairs, reviewSelectedSuspenseTransfer,
   SUSPENSE_TRANSFER_MAX_DATE_GAP_DAYS, type SuspenseTransferSelection } from "./suspense-transfer-pairs";
@@ -590,7 +591,8 @@ type TransactionRate = Omit<TransactionDetail["rates"][number], "id"> & {
 const spreadMemo = /^Spread(?: · |$)/;
 type EditableLine = { id: number | null; accountId: string; amount: string; value: string; memo: string;
   rateDecimal: string; rateDirection: RateDirection; rateChanges: "amount" | "value"; autoBalance: boolean;
-  movementInput?: string; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole };
+  movementInput?: string; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole;
+  suspenseFee?: { amountSource: "reference" | "stored" | "manual"; bitcoinAmount: string } };
 type EditableImportRecord = Omit<CanonicalImportRecord, "value_decimal"> & {
   value_decimal: string | null;
   editorKey: string;
@@ -659,19 +661,6 @@ function sameDecimalInput(left: string, right: string) {
 
 function powerOfTen(exponent: number) {
   return 10n ** BigInt(exponent);
-}
-
-function roundedQuotient(numerator: bigint, denominator: bigint) {
-  const quotient = numerator / denominator;
-  const remainder = numerator % denominator;
-  return remainder * 2n >= denominator ? quotient + 1n : quotient;
-}
-
-function signedRoundedQuotient(numerator: bigint, denominator: bigint) {
-  const negative = numerator < 0n !== denominator < 0n;
-  const magnitude = roundedQuotient(numerator < 0n ? -numerator : numerator,
-    denominator < 0n ? -denominator : denominator);
-  return negative ? -magnitude : magnitude;
 }
 
 function formattedDecimal(units: bigint, scale: number) {
@@ -941,19 +930,39 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const fromId = givenAccount?.currencyId;
   const toId = receivedAccount?.currencyId;
   const selectedRate = exchangeRate?.fromCurrencyId === fromId && exchangeRate?.toCurrencyId === toId ? exchangeRate : null;
+  const feeReferenceLine = !isExchange && valuationCurrency?.code === "BTC"
+    ? lines.find((line) => line.suspenseFee?.amountSource === "reference") : undefined;
+  const feeAccount = accountMap.get(Number(feeReferenceLine?.accountId));
+  const feeLookupAt = transactionAt.trim() || (date ? `${date}T00:00:00Z` : "");
+  const feeSuggestionKey = feeAccount && feeLookupAt
+    ? new URLSearchParams({ fromCurrencyId: String(resolvedValuationCurrencyId),
+      toCurrencyId: String(feeAccount.currencyId), at: feeLookupAt }).toString() : "";
   const suggestionKey = isExchange && showValuationDetails && fromId && toId && transactionAt.trim()
     ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: transactionAt.trim() }).toString() : "";
 
   useEffect(() => {
-    if (!suggestionKey) return;
+    const key = feeSuggestionKey || suggestionKey;
+    if (!key) return;
     const controller = new AbortController();
-    api<{ rate: TransactionRate | null }>(`/exchange-rates/suggestion?${suggestionKey}`, { signal: controller.signal }, token)
-      .then(({ rate }) => { if (!controller.signal.aborted) setRateSuggestion({ key: suggestionKey, rate }); })
-      .catch((failure) => { if (!controller.signal.aborted) setRateSuggestion({ key: suggestionKey, error: errorMessage(failure) }); });
+    api<{ rate: TransactionRate | null }>(`/exchange-rates/suggestion?${key}`, { signal: controller.signal }, token)
+      .then(({ rate }) => { if (!controller.signal.aborted) setRateSuggestion({ key, rate }); })
+      .catch((failure) => { if (!controller.signal.aborted) setRateSuggestion({ key, error: errorMessage(failure) }); });
     return () => controller.abort();
-  }, [suggestionKey, token]);
+  }, [feeSuggestionKey, suggestionKey, token]);
 
   const suggestedRate = rateSuggestion?.key === suggestionKey ? rateSuggestion.rate : null;
+  const feeSuggestion = rateSuggestion?.key === feeSuggestionKey ? rateSuggestion : null;
+  const feeQuote = feeSuggestion?.rate;
+  const feeQuoteAmount = feeQuote && feeReferenceLine && feeAccount && valuationCurrency
+    ? referenceAmount(feeReferenceLine.value, valuationCurrency.scale, feeAccount.scale, feeQuote) : "";
+  const feeQuotePrice = feeQuote && feeAccount && valuationCurrency
+    ? formatExchangeRate(feeQuote.fromUnits, valuationCurrency.scale, feeQuote.toUnits, feeAccount.scale) : null;
+  const feeQuoteNotice = !feeSuggestionKey ? "Enter the USD amount, or choose a ledger date to look up a quote."
+    : !feeSuggestion ? "Looking up the BTC/USD reference rate…"
+    : feeSuggestion.error ? "Couldn’t look up a BTC/USD quote. Enter the USD amount."
+    : !feeQuote ? "No saved BTC/USD quote found. Enter the USD amount."
+    : !feeQuoteAmount || !feeQuotePrice ? "The quote rounds this split to zero USD. Enter an amount manually to use this account."
+    : `${feeQuotePrice.relation === "=" ? "" : `${feeQuotePrice.relation} `}${feeQuotePrice.amount} USD per BTC · ${feeQuote.referenceAt} · ${feeQuote.referenceSource ?? "Source unknown"}`;
   const spreadChoices = accountChoices.filter((choice) => {
     const account = accountMap.get(Number(choice.value));
     return account?.type === "expense" && account.currencyId === toId;
@@ -1103,6 +1112,12 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       rateSource: "implied" as const };
   }
 
+  function withFeeQuote(line: EditableLine) {
+    return line.suspenseFee?.amountSource === "reference"
+      ? synchronizeLine({ ...line, amount: feeQuoteAmount, movementInput: undefined })
+      : line;
+  }
+
   function rebalanceLines(current: EditableLine[], nextValuationCurrencyId = resolvedValuationCurrencyId) {
     if (useExchangeFormat && (initialTransaction || fitsNewExchange(exchangeShape(current)))) return current;
     const balanceIndex = current.findIndex((line) => line.autoBalance);
@@ -1133,7 +1148,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const enteringMovement = Object.hasOwn(patch, "movementInput");
     const manualValue = enteringMovement || Object.hasOwn(patch, "amount") || Object.hasOwn(patch, "value");
     setLines((current) => {
-      const line = current[index];
+      const line = withFeeQuote(current[index]);
       const consumeBlank = isRegisterEdit && line.autoBalance
         && (Boolean(patch.accountId) || Object.hasOwn(patch, "memo") || manualValue);
       const chosenAccount = Object.hasOwn(patch, "accountId") ? accountMap.get(Number(patch.accountId)) : null;
@@ -1158,6 +1173,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         amount = account ? postingAmountFromMovement(movement, account.type) : "";
       }
       const edited = synchronizeLine({ ...line, ...patch, amount, value, movementInput,
+        suspenseFee: chosenAccount && (chosenAccount.type !== "expense" || chosenAccount.currencyCode !== "USD")
+          ? undefined : manualValue && line.suspenseFee ? { ...line.suspenseFee, amountSource: "manual" } : line.suspenseFee,
         rateSource: Object.hasOwn(patch, "accountId") && patch.accountId !== line.accountId
           ? "implied" : line.rateSource,
         autoBalance: consumeBlank || manualValue ? false : line.autoBalance });
@@ -1168,6 +1185,34 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       }
       return rebalanceLines(updated);
     });
+  }
+
+  function changeRegisterLineAccount(index: number, accountId: string) {
+    const line = lines[index];
+    const destination = accountMap.get(Number(accountId));
+    const selectedBitcoinSuspense = !isExchange && initialAccount?.suspense && initialAccount.currencyCode === "BTC"
+      && line.id != null && line.id === initialLineItemId;
+    const valuingInBitcoin = valuationCurrency?.code === "BTC";
+    const assigningFee = selectedBitcoinSuspense && line.accountId === String(initialAccountId)
+      && destination?.type === "expense" && destination.currencyCode === "USD"
+      && (valuingInBitcoin || valuationCurrency?.id === destination.currencyId)
+      && Boolean(decimalParts(line.value)?.units);
+    const returningToSuspense = selectedBitcoinSuspense && accountId === String(initialAccountId)
+      ? line.suspenseFee : undefined;
+    if (!assigningFee && !returningToSuspense) {
+      updateLine(index, { accountId });
+      return;
+    }
+    setLines((current) => rebalanceLines(current.map((candidate, position) => {
+      if (position !== index) return candidate;
+      if (returningToSuspense) {
+        return synchronizeLine({ ...candidate, accountId, movementInput: undefined, rateSource: "implied",
+          amount: valuingInBitcoin ? candidate.value : returningToSuspense.bitcoinAmount, suspenseFee: undefined });
+      }
+      return synchronizeLine({ ...candidate, accountId, movementInput: undefined, rateSource: "implied",
+        amount: valuingInBitcoin ? "" : candidate.value,
+        suspenseFee: { amountSource: valuingInBitcoin ? "reference" : "stored", bitcoinAmount: candidate.amount } });
+    })));
   }
 
   function updateLineAmount(index: number, side: "debit" | "credit", value: string) {
@@ -1186,8 +1231,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function updateLineRate(index: number, rateDecimal: string) {
-    setLines((current) => rebalanceLines(current.map((line, lineIndex) => {
-      if (lineIndex !== index) return line;
+    setLines((current) => rebalanceLines(current.map((candidate, lineIndex) => {
+      if (lineIndex !== index) return candidate;
+      const line = withFeeQuote(candidate);
+      const suspenseFee = line.suspenseFee && { ...line.suspenseFee, amountSource: "manual" as const };
       const account = accountMap.get(Number(line.accountId));
       if (line.rateChanges === "amount") {
         const amount = line.rateDirection === "value-per-amount"
@@ -1195,12 +1242,12 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           : decimalProductToScale(line.value, rateDecimal, account?.scale ?? 2);
         return { ...line, rateDecimal, amount: amount ?? line.amount,
           movementInput: amount != null && !sameDecimalInput(amount, line.amount) ? undefined : line.movementInput,
-          rateSource: "edited" };
+          rateSource: "edited", suspenseFee };
       }
       const value = line.rateDirection === "value-per-amount"
         ? decimalProductToScale(line.amount, rateDecimal, valuationCurrency?.scale ?? 2)
         : decimalQuotientToScale(line.amount, rateDecimal, valuationCurrency?.scale ?? 2);
-      return { ...line, rateDecimal, value: value ?? line.value, rateSource: "edited" };
+      return { ...line, rateDecimal, value: value ?? line.value, rateSource: "edited", suspenseFee };
     })));
   }
 
@@ -1221,9 +1268,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     ? lines.map((line, index) => ({ line, index })).filter(({ index }) =>
       [...shape.movements, ...shape.expenses, ...shape.extra].some((entry) => entry.index === index))
     : lines.map((line, index) => ({ line, index }));
-  const activeLines = isRegisterEdit && lines.at(-1)?.autoBalance
+  const enteredLines = isRegisterEdit && lines.at(-1)?.autoBalance
     && !lines.at(-1)?.accountId && !lines.at(-1)?.amount && !lines.at(-1)?.value && !lines.at(-1)?.memo
     ? lines.slice(0, -1) : lines;
+  const activeLines = feeReferenceLine ? enteredLines.map(withFeeQuote) : enteredLines;
   const [savedDraft, setSavedDraft] = useState(() => ({ description, date, transactionAt,
     valuationCurrencyId, lines: activeLines }));
   const dirty = isRegisterEdit && (description !== savedDraft.description || date !== savedDraft.date
@@ -1461,7 +1509,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <td><div className="split-account-field">
               <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId} clearOnType={false}
                 choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} placeholder={line.autoBalance ? "Unassigned — choose account" : undefined}
-                onChange={(accountId) => updateLine(index, { accountId })} />
+                onChange={(accountId) => changeRegisterLineAccount(index, accountId)} />
               {!line.autoBalance && (!isSelectedAccountLine || (isExchange && shape != null
                 && (shape.movements.length > 2 || shape.extra.some((entry) => entry.index === index))))
                 && <button type="button" className="quiet"
@@ -1469,6 +1517,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
                 onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>}
             </div>
               {exchangeSpreadChoice(index)}
+              {line.suspenseFee?.amountSource === "reference" && <small role="status">{feeQuoteNotice}</small>}
+              {line.suspenseFee?.amountSource === "stored" && <small>Filled from the split’s existing USD value.</small>}
               {isSelectedAccountLine && initialAccount && <small>Opened from {fullNames.get(initialAccount.id) ?? initialAccount.name}</small>}
               {line.autoBalance && line.value && <small>Automatic balancing posting to {line.accountId
                 ? fullNames.get(Number(line.accountId)) ?? "the designated suspense account"
@@ -1497,7 +1547,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
               const nextId = event.target.value ? Number(event.target.value) : "";
               setValuationCurrencyId(nextId);
               setLines((current) => rebalanceLines(current.map((candidate) =>
-                synchronizeLine({ ...candidate, rateSource: "implied" }, Number(nextId))), Number(nextId)));
+                synchronizeLine({ ...withFeeQuote(candidate), suspenseFee: undefined, rateSource: "implied" },
+                  Number(nextId))), Number(nextId)));
             }}><option value="">Choose currency…</option>
             <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}
           {onDelete && <button type="button" className="danger-button" disabled={busy} onClick={onDelete}>

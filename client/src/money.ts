@@ -44,6 +44,31 @@ export function unitsToGroupedDecimal(value: string, scale: number): string {
   return fractional === undefined ? groupedWhole : `${groupedWhole}.${fractional}`;
 }
 
+export function roundedQuotient(numerator: bigint, denominator: bigint) {
+  const quotient = numerator / denominator;
+  const remainder = numerator % denominator;
+  return remainder * 2n >= denominator ? quotient + 1n : quotient;
+}
+
+export function signedRoundedQuotient(numerator: bigint, denominator: bigint) {
+  const negative = numerator < 0n !== denominator < 0n;
+  const magnitude = roundedQuotient(numerator < 0n ? -numerator : numerator,
+    denominator < 0n ? -denominator : denominator);
+  return negative ? -magnitude : magnitude;
+}
+
+export function referenceAmount(amount: string, fromScale: number, toScale: number,
+  rate: { fromUnits: string; toUnits: string }) {
+  const from = BigInt(rate.fromUnits);
+  const to = BigInt(rate.toUnits);
+  if (from <= 0n || to <= 0n) return "";
+  let sourceUnits: bigint;
+  try { sourceUnits = BigInt(decimalToUnits(amount, fromScale)); } catch { return ""; }
+  const units = signedRoundedQuotient(sourceUnits * to, from);
+  // A zero native amount cannot carry a nonzero value on a foreign split.
+  return units === 0n ? "" : unitsToDecimal(String(units), toScale);
+}
+
 export function formatExchangeRate(fromUnits: string, fromScale: number, toUnits: string, toScale: number) {
   const quoteUnits = BigInt(toUnits) * 10n ** BigInt(fromScale);
   const baseUnits = BigInt(fromUnits);
