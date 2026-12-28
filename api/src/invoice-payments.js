@@ -175,22 +175,19 @@ async function depositPaymentOptions(db, row, ar, depositId, lock = false) {
   const [lines] = await db.execute(`SELECT li.line_item_id, li.transaction_id, li.account_id,
       ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.memo, li.reconciliation_state, a.AccountName,
       a.AccountType, a.account_currency_id, a.is_suspense, a.is_placeholder,
-      t.TransactionDate, t.description
+      t.TransactionDate, t.description, t.valuation_currency_id
     FROM line_items deposit
     JOIN transactions t ON t.transaction_id = deposit.transaction_id
     JOIN line_items li ON li.transaction_id = t.transaction_id
     JOIN accounts a ON a.account_id = li.account_id AND a.owner_person_id = t.owner_person_id
     WHERE deposit.line_item_id = ? AND t.owner_person_id = ? AND t.TransactionState = 'posted'
-      AND t.valuation_currency_id = ?
       AND NOT EXISTS (SELECT 1 FROM accounting_invoices i WHERE i.ledger_transaction_id = t.transaction_id)
-    ORDER BY li.line_item_id${lock ? " FOR UPDATE" : ""}`, [depositId, row.owner_person_id, ar.account_currency_id]);
+    ORDER BY li.line_item_id${lock ? " FOR UPDATE" : ""}`, [depositId, row.owner_person_id]);
   const isDeposit = (line) => line.AccountType === "asset" && !Number(line.is_suspense) && !Number(line.is_placeholder)
     && BigInt(line.amount_units) > 0n;
   const deposit = lines.find((line) => Number(line.line_item_id) === depositId);
-  if (!deposit || !isDeposit(deposit) || Number(deposit.account_id) === Number(ar.account_id)
-    || Number(deposit.account_currency_id) !== Number(ar.account_currency_id)
-    || (deposit.value_units != null && BigInt(deposit.value_units) !== BigInt(deposit.amount_units))) {
-    throw error("Choose a posted line where money came into a bank or cash account in the invoice’s currency.",
+  if (!deposit || !isDeposit(deposit) || Number(deposit.account_id) === Number(ar.account_id)) {
+    throw error("Choose a posted line where money came into a receiving asset account.",
       "INVOICE_DEPOSIT_LINE_UNAVAILABLE");
   }
   if (lines.filter(isDeposit).length !== 1) {
@@ -200,6 +197,33 @@ async function depositPaymentOptions(db, row, ar, depositId, lock = false) {
   const [allocations] = await db.execute(`SELECT p.line_item_id, p.amount_minor
     FROM accounting_invoice_payments p JOIN line_items li ON li.line_item_id = p.line_item_id
     WHERE li.transaction_id = ?${lock ? " FOR UPDATE" : ""}`, [deposit.transaction_id]);
+  const valuationCurrencyId = Number(deposit.valuation_currency_id);
+  if (Number(deposit.account_currency_id) !== Number(ar.account_currency_id)
+      || valuationCurrencyId !== Number(ar.account_currency_id)) {
+    const value = (line) => BigInt(line.value_units
+      ?? (Number(line.account_currency_id) === valuationCurrencyId ? line.amount_units : 0));
+    const allocatedIds = new Set(allocations.map((allocation) => Number(allocation.line_item_id)));
+    const availableValue = lines.filter((line) => allocatedIds.has(Number(line.line_item_id)))
+      .reduce((remaining, line) => remaining + value(line), value(deposit));
+    const options = lines.flatMap((line) => {
+      const move = Number(line.account_id) !== Number(ar.account_id);
+      if (Number(line.account_currency_id) !== Number(ar.account_currency_id) || Number(line.is_placeholder)
+        || BigInt(line.amount_units) >= 0n || value(line) >= 0n || -value(line) > availableValue
+        || allocatedIds.has(Number(line.line_item_id)) || (move && line.reconciliation_state === "reconciled")) return [];
+      const minor = availableMinor(-BigInt(line.amount_units), row.currency, ar.scale);
+      if (minor <= 0n || minor > BigInt(Number.MAX_SAFE_INTEGER)
+        || invoiceMinorToLedgerUnits(minor, row.currency, ar.scale) !== -BigInt(line.amount_units)) return [];
+      return [{ line, move, available: Number(minor), wholeOffset: true }];
+    });
+    if (!options.length) {
+      throw error("Allocate the deposit to an available credit split in the invoice currency first.",
+        "INVOICE_DEPOSIT_OFFSET_UNAVAILABLE");
+    }
+    return { deposit, options };
+  }
+  if (deposit.value_units != null && BigInt(deposit.value_units) !== BigInt(deposit.amount_units)) {
+    throw error("The receiving line’s amount and valuation differ.", "INVOICE_DEPOSIT_LINE_UNAVAILABLE");
+  }
   const used = new Map();
   let depositRemaining = BigInt(deposit.amount_units);
   for (const allocation of allocations) {
@@ -234,13 +258,15 @@ export async function previewInvoiceDeposit(db, row, ar, depositId) {
   const { deposit, options } = await depositPaymentOptions(db, row, ar, depositId);
   const existing = options.filter((option) => !option.move);
   const balance = Number(row.amount_remaining_minor ?? row.amount_minor);
-  const choices = existing.length === 1 && existing[0].available >= balance ? existing : options;
-  return choices.map(({ line, move, available }) => ({
+  const choices = existing.length === 1 && (existing[0].wholeOffset
+    ? existing[0].available === balance : existing[0].available >= balance) ? existing : options;
+  return choices.map(({ line, move, available, wholeOffset }) => ({
     lineItemId: Number(line.line_item_id), transactionId: Number(deposit.transaction_id),
     date: deposit.TransactionDate, description: deposit.memo?.trim() || deposit.description,
     accountName: deposit.AccountName, availableMinor: available,
     depositLineItemId: depositId, offsetAccountId: Number(line.account_id), offsetAccountName: line.AccountName,
     offsetMemo: line.memo, moveOffset: move, receivableAccountId: Number(ar.account_id),
+    ...(wholeOffset ? { wholeOffset: true } : {}),
   }));
 }
 
@@ -250,6 +276,10 @@ export async function linkInvoiceDeposit(db, row, ar, input, units) {
     && Number(line.account_id) === input.offset_account_id);
   if (!choice || input.amount_minor > choice.available) {
     throw error("This deposit changed. Select it again to review the available amount.", "INVOICE_DEPOSIT_CHANGED");
+  }
+  if (choice.wholeOffset && input.amount_minor !== choice.available) {
+    throw error("Apply the whole credit split or split the ledger credit to the amount you want to apply.",
+      "INVOICE_DEPOSIT_FULL_OFFSET_REQUIRED", 400);
   }
   return settlePaymentCredit(db, row, ar, choice.line, units, choice.move);
 }

@@ -7,6 +7,12 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0046: retain-reported-invoice-payments
+ALTER TABLE accounting_invoices
+  ADD COLUMN IF NOT EXISTS legacy_reported_paid_minor BIGINT UNSIGNED NULL DEFAULT NULL
+    COMMENT 'Paid amount reported by Agent, preserved as historical evidence when ledger payments replace the reported balance. Can be removed once all Agent-reported payments are resolved and the app no longer uses this field.';
+-- end migration 0046
+
 -- migration 0045: reuse-plans-and-evidence-for-receipt-splits
 -- Stop Accounting writers before applying. Refuse to drop any saved legacy jobs.
 SET @accounting_receipt_guard_sql = IF(

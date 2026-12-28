@@ -5,7 +5,7 @@ import type { Account } from "./types";
 
 export function isInvoiceDeposit(target: InvoicePaymentTarget, account: Account | undefined, amountUnits: string) {
   return account?.type === "asset" && account.id !== target.receivableAccountId && !account.suspense
-    && !account.placeholder && account.currencyCode === target.currency && BigInt(amountUnits) > 0n;
+    && !account.placeholder && BigInt(amountUnits) > 0n;
 }
 
 export default function LedgerInvoicePaymentPicker({ target, lineItemId, token, onChoose, label }: {

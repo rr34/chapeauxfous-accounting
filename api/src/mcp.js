@@ -750,6 +750,8 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     postingDate: z.iso.date().nullable().optional().describe("The ledger transaction date, planned for drafts and effective for posted invoices. Null when no ledger transaction exists."),
     hasReconciledLines: z.boolean().optional().describe("Whether any line of the invoice's ledger transaction has been reconciled."),
     payments: z.array(paymentOutput).optional(),
+    legacyReportedPaidMinor: z.number().int().positive().optional()
+      .describe("Historical amount marked paid in Agent, in invoice minor units. Use payments for the linked ledger receipts."),
     advanceDrawnMinor: z.number().int().positive().optional().describe("Total minor units used on posted invoices."),
     appliedAdvance: z.object({
       sourceInvoiceId: invoiceId, sourceInvoiceNumber: z.number().int().positive(), sourceInvoiceLineId: invoiceId,

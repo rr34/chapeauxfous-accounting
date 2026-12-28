@@ -160,6 +160,11 @@ async function getRow(db, owner, id, forUpdate = false) {
   return row;
 }
 
+function unmatchedReportedPayment(row, linkedMinor) {
+  return row.invoice_status === "paid" && !row.stripe_invoice_id && !row.advance_source_line_item_id
+    && !sendPending(row) && !row.send_review_required && BigInt(row.amount_paid_minor ?? 0) > linkedMinor;
+}
+
 async function invoiceObject(db, row, { refreshFailed = false, includeLines = true, includePdfDate = false } = {}) {
   const id = row.invoice_id;
   const status = row.invoice_status;
@@ -169,6 +174,9 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
   const canFundAdvance = posting && isPaidAdvanceSource(row) && hasAdvanceSourceLines(row, lines);
   const payments = includeLines && !row.stripe_invoice_id && Number(row.amount_paid_minor) > 0
     ? await readInvoicePayments(db, id) : [];
+  const linkedMinor = payments.reduce((sum, payment) => sum + BigInt(payment.amountMinor), 0n);
+  const reportedPaid = row.legacy_reported_paid_minor
+    ?? (unmatchedReportedPayment(row, linkedMinor) ? row.amount_paid_minor : null);
   const invoiceNumber = Number(row.invoice_number);
   const formatter = new Intl.NumberFormat("en", { style: "currency", currency: row.currency });
   const total = formatter.format(Number(row.amount_minor) / (10 ** formatter.resolvedOptions().maximumFractionDigits));
@@ -191,6 +199,7 @@ async function invoiceObject(db, row, { refreshFailed = false, includeLines = tr
       postingDate: transaction?.TransactionDate ?? null,
       postingTransactionId: posting ? Number(posting.transaction_id) : null,
       payments,
+      ...(reportedPaid != null ? { legacyReportedPaidMinor: Number(reportedPaid) } : {}),
       ...(row.advance_source_line_item_id ? { appliedAdvance: await readAppliedAdvance(db, row) } : {}),
       ...(Number(row.advance_drawn_minor) > 0 ? { advanceDrawnMinor: Number(row.advance_drawn_minor) } : {}),
       lines: lines.map((line) => invoiceLineObject(line, canFundAdvance)),
@@ -551,16 +560,30 @@ export function createInvoiceService(pool, {
 
   async function paymentDeposit(owner, id, lineItemId) {
     const row = await getRow(pool, owner, id);
+    const reported = row.invoice_status === "paid" && !row.stripe_invoice_id && await reportedPaymentMatch(pool, row);
     if (row.invoice_status === "draft" && !row.stripe_invoice_id && !row.send_started_at && !row.send_review_required
       && row.payer_name && Number(row.amount_minor) > 0) {
       const transaction = await invoiceTransaction(pool, row);
       if (transaction?.TransactionState !== "draft" || Number(transaction.has_reconciled_lines)) {
         throw fail("Choose a saved invoice draft to apply an existing deposit before posting.", "INVOICE_NOT_PAYABLE");
       }
-    } else {
+    } else if (!reported) {
       await requirePayableInvoice(pool, row);
     }
-    return previewInvoiceDeposit(pool, row, await paymentReceivable(pool, row), lineItemId);
+    const balanceRow = reported ? { ...row, amount_remaining_minor: reported.remaining } : row;
+    return previewInvoiceDeposit(pool, balanceRow, await paymentReceivable(pool, row), lineItemId);
+  }
+
+  async function reportedPaymentMatch(db, row, lock = false) {
+    const payments = await readInvoicePayments(db, row.invoice_id);
+    const paid = payments.reduce((sum, payment) => sum + BigInt(payment.amountMinor), 0n);
+    if (!unmatchedReportedPayment(row, paid)) return null;
+    const transaction = await invoiceTransaction(db, row, lock);
+    if (!transaction || (transaction.TransactionState === "draft" && Number(transaction.has_reconciled_lines))) {
+      throw fail("This invoice needs a valid ledger posting before its reported payment can be matched.",
+        "INVOICE_NOT_PAYABLE");
+    }
+    return { transaction, paid, remaining: BigInt(row.amount_minor) - paid };
   }
 
   const paymentRequestHash = (data) => createHash("sha256").update(JSON.stringify(data)).digest();
@@ -585,19 +608,31 @@ export function createInvoiceService(pool, {
     const replay = await paymentReplay(db, row, data, requestHash);
     if (replay) return replay;
     if (row.revision !== data.revision) throw fail("The invoice changed. Reopen it before applying a payment.", "INVOICE_REVISION_CONFLICT");
-    await requirePayableInvoice(db, row);
+    const reported = data.method === "deposit" && row.invoice_status === "paid" && !row.stripe_invoice_id
+      ? await reportedPaymentMatch(db, row, true) : null;
+    if (!reported) await requirePayableInvoice(db, row);
     const amount = BigInt(data.amount_minor);
-    const paid = BigInt(row.amount_paid_minor);
-    const remaining = BigInt(row.amount_remaining_minor ?? row.amount_minor);
+    const paid = reported?.paid ?? BigInt(row.amount_paid_minor);
+    const remaining = reported?.remaining ?? BigInt(row.amount_remaining_minor ?? row.amount_minor);
     if (amount > remaining) throw fail("The payment exceeds the invoice’s outstanding balance.", "INVOICE_PAYMENT_EXCEEDS_BALANCE", 400);
+    if (reported && amount < remaining && Number(row.advance_drawn_minor) > 0) {
+      throw fail("Match the full balance of an advance that has already been used.", "INVOICE_ADVANCE_PAYMENT_IN_USE");
+    }
     const ar = await paymentReceivable(db, row, true);
     const units = invoiceMinorToLedgerUnits(amount, row.currency, ar.scale);
+    if (reported?.transaction.TransactionState === "draft") {
+      await postInvoiceLedger(db, row, reported.transaction.TransactionDate);
+    }
     const { lineItemId } = data.method === "record"
       ? await recordInvoicePayment(db, row, ar, data, units, postTransaction)
       : data.method === "deposit" ? await linkInvoiceDeposit(db, row, ar, data, units)
         : await linkInvoicePayment(db, row, ar, data, units);
     await db.execute(`INSERT INTO accounting_invoice_payments (payment_id, invoice_id, line_item_id, amount_minor, request_sha256)
       VALUES (?, ?, ?, ?, ?)`, [data.request_id, id, lineItemId, data.amount_minor, requestHash]);
+    if (reported && row.legacy_reported_paid_minor == null) {
+      await db.execute(`UPDATE accounting_invoices SET legacy_reported_paid_minor = amount_paid_minor
+        WHERE owner_person_id = ? AND invoice_id = ?`, [owner, id]);
+    }
     await db.execute(`UPDATE accounting_invoices SET amount_paid_minor = ?, amount_remaining_minor = ?, invoice_status = ?, revision = ?
       WHERE owner_person_id = ? AND invoice_id = ?`, [String(paid + amount), String(remaining - amount),
       amount === remaining ? "paid" : "open", randomUUID(), owner, id]);

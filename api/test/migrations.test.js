@@ -17,8 +17,8 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 45 }, (_, index) => index + 1));
-  const receiptStorage = migrations.at(-1);
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 46 }, (_, index) => index + 1));
+  const receiptStorage = migrations.find(({ version }) => version === 45);
   assert.equal((receiptStorage.sql.match(/DROP TABLE IF EXISTS accounting_purchase_evidence_/g) ?? []).length, 6);
   assert.match(receiptStorage.sql, /Cannot retire purchase evidence tables with saved jobs/);
   assert.match(receiptStorage.sql, /ENUM\('source_statement','source_receipt','purchase_breakdown'\)/);

@@ -27,6 +27,9 @@ export function invoicePdfHtml(invoice, issuerName) {
   const formatter = new Intl.NumberFormat("en-US", { style: "currency", currency: invoice.currency });
   const divisor = 10 ** (formatter.resolvedOptions().maximumFractionDigits ?? 2);
   const money = (amount) => escapedHtml(formatter.format(amount / divisor));
+  const appliedPaid = invoice.legacyReportedPaidMinor == null ? invoice.amountPaidMinor
+    : (invoice.payments ?? []).reduce((sum, payment) => sum + payment.amountMinor, 0);
+  const unmatchedReportedPaid = Math.max(0, (invoice.legacyReportedPaidMinor ?? 0) - appliedPaid);
   const due = invoice.dueOn ? new Intl.DateTimeFormat("en-GB", {
     day: "numeric", month: "short", year: "numeric", timeZone: "UTC",
   }).format(new Date(`${invoice.dueOn}T00:00:00Z`)) : "Not set";
@@ -70,8 +73,9 @@ export function invoicePdfHtml(invoice, issuerName) {
     ${invoice.description ? `<div class="description">${escapedHtml(invoice.description)}</div>` : ""}
     <table><thead><tr><th class="line-number">Line</th><th>Description</th>${includesPricing ? "<th>Quantity</th><th>Unit price</th>" : ""}<th>Amount</th></tr></thead><tbody>${lineRows}</tbody></table>
     <div class="total"><strong>Total</strong><strong>${money(invoice.amountMinor)}</strong></div>
-    ${invoice.amountPaidMinor > 0 ? `<div class="total"><strong>Payments applied</strong><strong>${money(invoice.amountPaidMinor)}</strong></div>` : ""}
-    ${invoice.amountPaidMinor > 0 || invoice.appliedAdvance
+    ${appliedPaid > 0 ? `<div class="total"><strong>Payments applied</strong><strong>${money(appliedPaid)}</strong></div>` : ""}
+    ${unmatchedReportedPaid > 0 ? `<div class="total"><strong>Reported paid, awaiting ledger match</strong><strong>${money(unmatchedReportedPaid)}</strong></div>` : ""}
+    ${appliedPaid > 0 || invoice.appliedAdvance
       ? `<div class="total"><strong>Balance due</strong><strong>${money(invoice.amountRemainingMinor)}</strong></div>` : ""}
     <footer>${invoice.status === "draft" ? "Draft invoice preview." : "Accounting invoice preview."}</footer>
   </body></html>`;

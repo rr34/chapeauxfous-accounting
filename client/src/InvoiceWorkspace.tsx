@@ -27,6 +27,7 @@ type Invoice = {
   postingTransactionId?: number | null;
   hasReconciledLines?: boolean;
   payments?: InvoicePayment[];
+  legacyReportedPaidMinor?: number;
   appliedAdvance?: AppliedInvoiceAdvance;
   advanceDrawnMinor?: number;
 };
@@ -74,6 +75,18 @@ function invoiceDraft(invoice: Invoice | null = null): Draft {
 
 function canPostLocally(invoice: Invoice) {
   return invoice.status === "draft" && !invoice.stripeInvoiceId && !invoice.sendPending && !invoice.sendReviewRequired;
+}
+
+function linkedPaymentAmount(invoice: Invoice) {
+  return (invoice.payments ?? []).reduce((sum, payment) => sum + payment.amountMinor, 0);
+}
+
+function canMatchReportedPayment(invoice: Invoice) {
+  const linked = linkedPaymentAmount(invoice);
+  return invoice.status === "paid" && !invoice.stripeInvoiceId && !invoice.appliedAdvance
+    && !invoice.sendPending && !invoice.sendReviewRequired && Boolean(invoice.postingDate)
+    && (invoice.postingTransactionId != null || !invoice.hasReconciledLines)
+    && invoice.amountPaidMinor > linked && invoice.amountMinor > linked && invoice.legacyReportedPaidMinor != null;
 }
 
 function canReturnToDraft(invoice: Invoice) {
@@ -226,13 +239,13 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         const canApply = paymentReturn.postingDraft
           ? canPostLocally(invoice)
             && !invoice.hasReconciledLines && Boolean(invoice.payerName) && invoice.amountMinor > 0
-          : invoice.status === "open" && invoice.amountRemainingMinor > 0
-            && invoice.postingTransactionId != null && !invoice.stripeInvoiceId;
+          : canMatchReportedPayment(invoice) || (invoice.status === "open" && invoice.amountRemainingMinor > 0
+            && invoice.postingTransactionId != null && !invoice.stripeInvoiceId);
         if (paymentReturn.credit && canApply && paymentReturn.credit.receivableAccountId === invoice.receivableAccountId) {
           setPaymentCredit(paymentReturn.credit);
           setApplyingPayment(true);
         } else if (paymentReturn.credit) {
-          setError("The invoice changed while you were browsing. Select the deposit again if the invoice is still open.");
+          setError("The invoice changed while you were browsing. Reopen it and select the deposit again.");
         }
       })
       .catch((error) => { if (current) setError(errorMessage(error)); })
@@ -383,7 +396,8 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           objects: [receipt, ...current.objects.filter((entry) => entry.sourceRef !== receipt.sourceRef)] }));
         setLineReceipt(lineId, receipt.sourceRef);
       })}
-      paidMinor={selected?.amountPaidMinor} advanceMinor={selected?.appliedAdvance?.amountMinor}
+      paidMinor={selected?.legacyReportedPaidMinor != null ? linkedPaymentAmount(selected) : selected?.amountPaidMinor}
+      advanceMinor={selected?.appliedAdvance?.amountMinor}
       showOutstanding={selected?.postingTransactionId != null || Boolean(selected?.stripeInvoiceId)}
       savedOutstanding={!dirty && selected ? selected.amountRemainingMinor : undefined}
       paymentStatus={selected && statusLabel(selected.status) || undefined}
@@ -417,6 +431,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           && !selected.stripeInvoiceId && !applyingPayment &&
           <button className="primary" type="button" disabled={disabled || dirty}
             onClick={() => { setApplyingPayment(true); setError(""); }}>Payments</button>}
+        {canMatchReportedPayment(selected) && !applyingPayment &&
+          <button className="primary" type="button" disabled={disabled || dirty}
+            onClick={() => findPaymentInLedger(selected)}>Match existing payment</button>}
         {connection?.configured && connection.stripeAccountId && !selected.sentAt && !selected.adoptedAt
           && !selected.sendReviewRequired && (selected.status === "draft" || selected.sendPending)
           && !confirm && issueDate === null && !applyingAdvance && !applyingPayment &&
@@ -434,6 +451,9 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
         {selected.stripePdfUrl && <a href={selected.stripePdfUrl} target="_blank" rel="noreferrer">Stripe PDF</a>}
       </>}
       details={<>
+        {selected?.legacyReportedPaidMinor != null && selected.legacyReportedPaidMinor > linkedPaymentAmount(selected) &&
+          <p className="muted">Agent reported {money(selected.legacyReportedPaidMinor, selected.currency)} paid.
+            {" "}{money(selected.legacyReportedPaidMinor - linkedPaymentAmount(selected), selected.currency)} still needs a ledger match.</p>}
         {selected?.sendReviewRequired && <p className="error">Review the previous delivery attempt before sending this invoice.</p>}
         {selected?.refreshFailed && <p className="error">Stripe could not be refreshed. Showing the last saved status.</p>}
         {selected?.appliedAdvance && <div>
@@ -496,9 +516,11 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
           await Promise.all([reloadAfterChange(invoice, "Advance applied and invoice posted."), onPostingChanged()]);
         })}
       /> : applyingPayment && selected ? <InvoicePaymentForm key={paymentCredit?.lineItemId ?? "record"} currency={selected.currency}
-        scale={scale(selected.currency)} remaining={selected.status === "draft" ? selected.amountMinor : selected.amountRemainingMinor} revision={selected.revision}
+        scale={scale(selected.currency)} remaining={selected.status === "draft" ? selected.amountMinor
+          : canMatchReportedPayment(selected) ? selected.amountMinor - linkedPaymentAmount(selected) : selected.amountRemainingMinor} revision={selected.revision}
         receivableAccountId={selected.receivableAccountId} accounts={accounts} today={localDate()} busy={busy}
         postingDate={selected.status === "draft" ? selected.postingDate || localDate() : undefined}
+        historicalPostingDate={canMatchReportedPayment(selected) && postingTransactionId == null ? selected.postingDate ?? undefined : undefined}
         credit={paymentCredit}
         onFindPayment={() => findPaymentInLedger(selected)}
         onApply={(input, issueDate) => void run(async () => {
@@ -509,7 +531,8 @@ export default function InvoiceWorkspace({ token, accounts, onOpenPosting, onPos
             json(postingDraft ? { revision, issue_date: issueDate, deposit } : input), token);
           setApplyingPayment(false);
           setPaymentCredit(null);
-          await reloadAfterChange(invoice, postingDraft ? "Payment applied and invoice posted." : "Payment applied.");
+          await reloadAfterChange(invoice, postingDraft || (canMatchReportedPayment(selected) && postingTransactionId == null)
+            ? "Payment applied and invoice posted." : "Payment applied.");
           await onPostingChanged();
         })}
         onCancel={() => { setApplyingPayment(false); setPaymentCredit(null); setError(""); }}

@@ -16,7 +16,7 @@ test("a bank deposit can pay an invoice even if its available offset was booked 
   const ar = { account_id: 2, account_currency_id: 1, scale: 2 };
   const line = (line_item_id, account_id, amount_units, AccountName, AccountType) => ({
     line_item_id, account_id, amount_units, value_units: amount_units, AccountName, AccountType, transaction_id: 77,
-    account_currency_id: 1, account_owner_person_id: 7, is_placeholder: 0, is_suspense: 0,
+    account_currency_id: 1, valuation_currency_id: 1, account_owner_person_id: 7, is_placeholder: 0, is_suspense: 0,
     reconciliation_state: line_item_id === 10 ? "reconciled" : "unreconciled",
     TransactionDate: "2026-11-20", description: "Customer deposit", memo: null,
   });
@@ -25,7 +25,7 @@ test("a bank deposit can pay an invoice even if its available offset was booked 
   const db = {
     async execute(sql, args) {
       if (sql.includes("FROM line_items deposit")) {
-        assert.deepEqual(args, [10, 7, 1]);
+        assert.deepEqual(args, [10, 7]);
         return [lines];
       }
       if (sql.includes("FROM accounting_invoice_payments")) return [[{ line_item_id: 12, amount_minor: 1000 }]];
@@ -332,6 +332,7 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
     account_owner_person_id: owner, account_currency_id: 1, is_placeholder: 0, memo: "Deposit",
   });
   let state = {
+    postingState: "posted",
     invoice: { invoice_id: id, owner_person_id: owner, invoice_number: 46, revision: randomUUID(), currency: "USD",
       invoice_status: "open", receivable_account_id: 11, ledger_transaction_id: 40, amount_minor: "60000", amount_paid_minor: "0",
       amount_remaining_minor: "60000", payer_name: "Customer", stripe_invoice_id: null },
@@ -354,7 +355,10 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
     release() {},
     async query(sql, args) {
       assert.equal(inTransaction, true);
-      if (sql.includes("FROM transactions")) return [[{ valuation_currency_id: 1, TransactionState: "posted" }]];
+      if (sql.includes("FROM transactions")) {
+        return [[{ valuation_currency_id: args[0] === 80 ? 2 : 1,
+          TransactionState: args[0] === 40 ? state.postingState : "posted" }]];
+      }
       if (sql.includes("FROM line_items")) return [state.ledger.filter((line) => line.transaction_id === args[0]).map(storedPosting)];
       assert.match(sql, /FROM xrates/);
       return [[]];
@@ -364,8 +368,17 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
       if (sql.startsWith("SELECT * FROM accounting_invoices")) {
         return [args[0] === owner && args[1] === id ? [invoice] : []];
       }
-      if (sql.includes("FROM line_items li") && sql.includes("invoice_receipt_ref")) return [[]];
-      if (sql.includes("FROM transactions")) return [[{ transaction_id: 40, TransactionState: "posted" }]];
+      if (sql.includes("FROM line_items deposit\n    JOIN transactions")) {
+        const deposit = lines.find((line) => line.line_item_id === args[0]);
+        return [lines.filter((line) => line.transaction_id === deposit?.transaction_id)];
+      }
+      if (sql.includes("FROM line_items li") && sql.includes("invoice_receipt_ref")) {
+        return [lines.filter((line) => line.transaction_id === args[0] && line.account_id !== args[1])
+          .map((line) => ({ ...line, scale: 2 }))];
+      }
+      if (sql.includes("FROM transactions")) {
+        return [[{ transaction_id: 40, TransactionState: state.postingState, TransactionDate: date }]];
+      }
       if (sql.includes("FROM accounts a JOIN currencies")) return [[{ account_id: 11, account_currency_id: 1, scale: 2 }]];
       if (sql.includes("SELECT account_id FROM accounts")) {
         assert.deepEqual(args, [12, owner, 1, 11]);
@@ -385,6 +398,10 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
         assert.match(sql, /FOR UPDATE/);
         return [payments.filter((payment) => payment.line_item_id === args[0])];
       }
+      if (sql.includes("SELECT p.line_item_id, p.amount_minor")) {
+        return [payments.filter((payment) => lines.some((line) => line.line_item_id === payment.line_item_id
+          && line.transaction_id === args[0]))];
+      }
       if (sql.includes("SUM(p.amount_minor)")) {
         assert.equal(args[0], owner);
         const exact = sql.includes("AND t.transaction_id = ?");
@@ -396,6 +413,11 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
         }))];
       }
       if (sql.startsWith("UPDATE line_items")) {
+        if (sql.startsWith("UPDATE line_items SET account_id")) {
+          const [accountId, lineId] = args;
+          lines.find((line) => line.line_item_id === lineId).account_id = accountId;
+          return [[]];
+        }
         const [side, amount, value, lineId] = args;
         const line = lines.find((item) => item.line_item_id === lineId);
         [line.amount_units, line.value_units] = [signedFixtureUnits(side, amount), signedFixtureUnits(side, value)];
@@ -407,7 +429,13 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
           value_units: signedFixtureUnits(side, value), memo });
         return [{ insertId: 202 }];
       }
-      if (sql.startsWith("UPDATE transactions")) return [[]];
+      if (sql.startsWith("UPDATE transactions")) {
+        if (sql.includes("SET TransactionState = 'posted'")) {
+          assert.deepEqual(args, [date, 40, owner]);
+          state.postingState = "posted";
+        }
+        return [[]];
+      }
       if (sql.startsWith("INSERT INTO accounting_invoice_payments")) {
         assert.equal(inTransaction, true);
         const [payment_id, invoice_id, line_item_id, amount_minor, request_sha256] = args;
@@ -427,7 +455,8 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
       }
       if (sql.startsWith("UPDATE accounting_invoices")) {
         assert.equal(inTransaction, true);
-        [invoice.amount_paid_minor, invoice.amount_remaining_minor, invoice.invoice_status, invoice.revision] = args;
+        if (sql.includes("SET legacy_reported_paid_minor")) invoice.legacy_reported_paid_minor = invoice.amount_paid_minor;
+        else [invoice.amount_paid_minor, invoice.amount_remaining_minor, invoice.invoice_status, invoice.revision] = args;
         return [[]];
       }
       assert.match(sql, /SELECT p.payment_id/);
@@ -502,4 +531,38 @@ test("new and existing receipts settle a posted invoice in partial amounts", asy
   assert.equal(unpaid.amountRemainingMinor, 60000);
   assert.deepEqual(unpaid.payments, []);
   assert.deepEqual(state.ledger, ledgerBeforeUnapply);
+
+  state.postingState = "draft";
+  Object.assign(state.invoice, { invoice_status: "paid", amount_paid_minor: "60000", amount_remaining_minor: "0" });
+  const receipt = { ...ledger(400, 80, 14, "700000"), AccountType: "asset", account_currency_id: 2, valuation_currency_id: 2,
+    TransactionDate: date, AccountName: "Bitcoin wallet", reconciliation_state: "reconciled" };
+  const credit = { ...ledger(401, 80, 15, "-60000"), AccountType: "income", valuation_currency_id: 2,
+    value_units: "-700000", AccountName: "Sales", reconciliation_state: "unreconciled" };
+  state.ledger.push(ledger(410, 40, 11, "60000"), ledger(411, 40, 15, "-60000"), receipt, credit);
+  const reported = await invoices.readSavedInvoice(owner, id);
+  assert.equal(reported.legacyReportedPaidMinor, 60000);
+  assert.deepEqual(reported.payments, []);
+  assert.match(invoicePdfHtml(reported, "Business"), /Reported paid, awaiting ledger match/);
+  const [option] = await invoices.paymentDeposit(owner, id, receipt.line_item_id);
+  assert.equal(option.wholeOffset, true);
+  assert.equal(option.availableMinor, 60000);
+  const match = { request_id: randomUUID(), revision: unpaid.revision, method: "deposit", amount_minor: 60000,
+    line_item_id: receipt.line_item_id, offset_line_item_id: credit.line_item_id, offset_account_id: credit.account_id };
+  await assert.rejects(invoices.applyPayment(owner, id, { ...match, amount_minor: 50000 }),
+    { code: "INVOICE_DEPOSIT_FULL_OFFSET_REQUIRED" });
+  assert.equal(state.postingState, "draft");
+  assert.equal(state.invoice.legacy_reported_paid_minor, undefined);
+  const matched = await invoices.applyPayment(owner, id, match);
+  assert.equal(matched.invoice.postingTransactionId, 40);
+  assert.equal(matched.invoice.status, "paid");
+  assert.equal(matched.invoice.legacyReportedPaidMinor, 60000);
+  assert.equal(matched.invoice.amountPaidMinor, 60000);
+  assert.equal(matched.payment.transactionId, 80);
+  assert.deepEqual(state.ledger.filter((line) => line.transaction_id === 80),
+    [receipt, { ...credit, account_id: 11 }]);
+  assert.equal((await invoices.applyPayment(owner, id, match)).idempotentReplay, true);
+  const unmatched = await invoices.unapplyPayment(owner, id, matched.payment.id, { revision: matched.invoice.revision });
+  assert.equal(unmatched.legacyReportedPaidMinor, 60000);
+  assert.equal(unmatched.amountPaidMinor, 0);
+  assert.equal(unmatched.amountRemainingMinor, 60000);
 });

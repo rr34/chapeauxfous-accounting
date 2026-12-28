@@ -14,6 +14,7 @@ export type InvoicePaymentCredit = {
   accountName: string; availableMinor: number; depositLineItemId: number;
   offsetAccountId: number; offsetAccountName: string; offsetMemo: string | null; moveOffset: boolean;
   receivableAccountId: number;
+  wholeOffset?: boolean;
 };
 export type InvoicePaymentTarget = { invoiceId: string; invoiceNumber: number; currency: string; scale: number;
   receivableAccountId: number; postingDraft?: boolean };
@@ -23,10 +24,10 @@ type PaymentDetails = { method: "record"; receiving_account_id: number; payment_
 export type InvoicePaymentInput = PaymentDetails & { amount_minor: number; request_id: string; revision: string };
 
 export default function InvoicePaymentForm({ currency, scale, remaining, revision, receivableAccountId, accounts, today,
-  busy, credit, postingDate, onFindPayment, onApply, onCancel }: {
+  busy, credit, postingDate, historicalPostingDate, onFindPayment, onApply, onCancel }: {
   currency: string; scale: number; remaining: number; revision: string; receivableAccountId: number; accounts: Account[];
   today: string; busy: boolean;
-  credit: InvoicePaymentCredit | null; postingDate?: string; onFindPayment: () => void;
+  credit: InvoicePaymentCredit | null; postingDate?: string; historicalPostingDate?: string; onFindPayment: () => void;
   onApply: (input: InvoicePaymentInput, issueDate: string) => void;
   onCancel: () => void;
 }) {
@@ -34,7 +35,7 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
   const [date, setDate] = useState(postingDate ?? today);
   const [memo, setMemo] = useState("");
   const limit = Math.min(remaining, credit?.availableMinor ?? remaining);
-  const [amount, setAmount] = useState(unitsToDecimal(String(limit), scale));
+  const [amount, setAmount] = useState(unitsToDecimal(String(credit?.wholeOffset ? credit.availableMinor : limit), scale));
   const request = useRef<{ key: string; id: string } | null>(null);
   const names = accountFullNames(accounts);
   const choices = accounts.filter((item) => item.type === "asset" && item.currencyCode === currency
@@ -62,7 +63,7 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
     onApply({ ...input, request_id: request.current.id }, date);
   }
 
-  const heading = postingDate ? "Apply existing payment before posting" : "Payments";
+  const heading = postingDate || historicalPostingDate ? "Apply existing payment before posting" : "Payments";
   return <section className="invoice-confirmation" aria-label={heading}>
     <h3>{heading}</h3>
     <div className="invoice-actions">
@@ -88,17 +89,19 @@ export default function InvoicePaymentForm({ currency, scale, remaining, revisio
       {!credit.moveOffset && <p>The other side of this deposit is already in {names.get(receivableAccountId) ?? "Accounts Receivable"}.
         {" "}Applying it connects that existing line to this invoice.</p>}
     </>}
-    <label>Payment amount ({currency})<input inputMode="decimal" value={amount} disabled={busy}
+    <label>Payment amount ({currency})<input inputMode="decimal" value={amount} disabled={busy} readOnly={credit?.wholeOffset}
       onChange={(event) => setAmount(event.target.value)} /></label>
     {postingDate && <label>Invoice posting date<input type="date" value={date} disabled={busy}
       onChange={(event) => setDate(event.target.value)} /></label>}
+    {historicalPostingDate && <p>This will post the invoice on {historicalPostingDate}.</p>}
     {validAmount ? <p>Balance after payment <strong>{money(remaining - amountMinor)}</strong></p>
-      : <p>Enter a positive amount up to {money(limit)}.</p>}
+      : credit?.wholeOffset ? <p>Split the credit in the ledger to {money(remaining)} or less before applying it.</p>
+        : <p>Enter a positive amount up to {money(limit)}.</p>}
     {credit && validAmount && credit.availableMinor > amountMinor &&
       <p>{money(credit.availableMinor - amountMinor)} will remain available on this payment.</p>}
     <div className="invoice-actions">
       <button type="button" className="primary" disabled={busy || !canApply} onClick={apply}>
-        {postingDate ? "Apply payment and post invoice" : "Apply payment"}
+        {postingDate || historicalPostingDate ? "Apply payment and post invoice" : "Apply payment"}
       </button>
       <button type="button" className="secondary" disabled={busy} onClick={onCancel}>Cancel payment</button>
     </div>
