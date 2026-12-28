@@ -17,7 +17,16 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 46 }, (_, index) => index + 1));
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 48 }, (_, index) => index + 1));
+  const sourceTime = migrations.find(({ version }) => version === 47);
+  const sourceTimeStatements = splitMariaDbStatements(sourceTime.sql);
+  assert.match(sourceTimeStatements[0], /ADD COLUMN IF NOT EXISTS source_at_utc DATETIME\(3\)/);
+  assert.match(sourceTime.sql, /SET li.source_at_utc = t.TransactionAtUtc/);
+  assert.match(sourceTime.sql, /Transaction source timestamp could not be preserved on its postings/);
+  assert.match(sourceTimeStatements.at(-1), /DROP COLUMN IF EXISTS TransactionAtUtc/);
+  const anchoredImports = migrations.find(({ version }) => version === 48);
+  assert.match(anchoredImports.sql, /ADD COLUMN IF NOT EXISTS anchored_import_json JSON NULL/);
+  assert.match(anchoredImports.sql, /CREATE TABLE IF NOT EXISTS accounting_anchored_import_matches/);
   const receiptStorage = migrations.find(({ version }) => version === 45);
   assert.equal((receiptStorage.sql.match(/DROP TABLE IF EXISTS accounting_purchase_evidence_/g) ?? []).length, 6);
   assert.match(receiptStorage.sql, /Cannot retire purchase evidence tables with saved jobs/);

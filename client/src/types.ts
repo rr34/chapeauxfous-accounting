@@ -67,6 +67,14 @@ export type EvidenceFile = {
   downloadPath?: string;
 };
 
+export type AnchoredImportSettings = {
+  instructions: string;
+  anchorInstructions: string;
+  accounts: Array<{ accountId: number; role: "preserve" | "suspense" | "expense"; instructions: string }>;
+  referenceRateSourceId: number | null;
+  maximumQuoteAgeMinutes: number;
+};
+
 export type StatementImportJob = {
   objectType: "accounting.statement_import_job";
   id: string;
@@ -91,6 +99,8 @@ export type StatementImportJob = {
   committedAt: string | null;
   copiedPrompt: string;
   transactionListCopiedPrompt: string;
+  anchoredImport?: AnchoredImportSettings;
+  anchoredCopiedPrompt?: string;
 };
 
 export type AccountLedgerEntry = {
@@ -215,6 +225,7 @@ export type TransactionDetail = {
     id: number;
     amountUnits: string;
     valueUnits: string | null;
+    sourceAt?: string | null;
     memo: string | null;
     accountId: number;
     accountName: string;
@@ -238,6 +249,7 @@ export type TransactionDetail = {
 export type CanonicalImportRecord = {
   transaction_external_id: string;
   line_external_id?: string | null;
+  source_at?: string | null;
   transaction_date: string;
   transaction_at?: string | null;
   description?: string | null;

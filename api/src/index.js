@@ -1,3 +1,4 @@
+import { configureAnchoredImport } from "./anchored-import.js";
 import express from "express";
 import cors from "cors";
 import "./env.js";
@@ -72,6 +73,7 @@ import {
 } from "./transaction-import-job.js";
 import {
   commitTransactionImportPlan,
+  getTransactionImportPlan,
   listAccountTransactionImportReviews,
   reverseTransactionImportReviewSigns,
   updateTransactionImportReviewDecision,
@@ -432,6 +434,35 @@ app.post("/api/accounts/:accountId/transaction-list-import-jobs", requireAuth, a
 app.get("/api/statement-import-jobs/:statementImportJobId", requireAuth, async (req, res, next) => {
   try { res.json({ job: await getStatementImportJob({ pool, personId: req.auth.personId,
     statementImportJobId: req.params.statementImportJobId }) }); } catch (error) { next(error); }
+});
+
+app.put("/api/statement-import-jobs/:statementImportJobId/related-accounts", requireAuth, async (req, res, next) => {
+  try {
+    const jobId = req.params.statementImportJobId;
+    const personId = req.auth.personId;
+    await configureAnchoredImport({ pool, personId, jobId, settings: req.body });
+    res.json({ job: await getStatementImportJob({ pool, personId, statementImportJobId: jobId }) });
+  } catch (error) { next(error); }
+});
+
+app.get("/api/statement-import-jobs/:statementImportJobId/related-accounts/preview", requireAuth, async (req, res, next) => {
+  try {
+    const personId = req.auth.personId;
+    const job = await getStatementImportJob({ pool, personId, statementImportJobId: req.params.statementImportJobId });
+    if (!job.anchoredImport || !job.importPlanId) return res.status(404).json({ message: "No related-accounts preview is saved." });
+    res.json(await getTransactionImportPlan({ pool, personId, importPlanId: job.importPlanId }));
+  } catch (error) { return next(error); }
+});
+
+app.post("/api/statement-import-jobs/:statementImportJobId/related-accounts/commit", requireAuth, async (req, res, next) => {
+  try {
+    const personId = req.auth.personId;
+    const job = await getStatementImportJob({ pool, personId, statementImportJobId: req.params.statementImportJobId });
+    if (!job.anchoredImport || !job.importPlanId || job.importPlanId !== req.body?.importPlanId) {
+      return res.status(409).json({ message: "Refresh and approve the current related-accounts preview." });
+    }
+    res.json({ result: await commitTransactionImportPlan({ pool, personId, importPlanId: job.importPlanId }) });
+  } catch (error) { return next(error); }
 });
 
 app.post("/api/statement-import-jobs/:statementImportJobId/restart", requireAuth, async (req, res, next) => {

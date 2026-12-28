@@ -1,3 +1,4 @@
+import RelatedAccountsImport from "./RelatedAccountsImport";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent } from "react";
 import { api, downloadEvidenceFile, uploadEvidenceFile } from "./api";
@@ -30,6 +31,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   const paths = useMemo(() => fullPaths(accounts), [accounts]);
   const postable = accounts.filter((account) => !account.placeholder && !account.archivedAt);
   const [accountId, setAccountId] = useState(initialAccountId == null ? "" : String(initialAccountId));
+  const [includeRelatedAccounts, setIncludeRelatedAccounts] = useState(false);
   const [designationId, setDesignationId] = useState("");
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [transactionText, setTransactionText] = useState("");
@@ -48,6 +50,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   const latestAssertion = assertions.filter((assertion) => assertion.accountId === account?.id)
     .sort((left, right) => right.date.localeCompare(left.date))[0];
   const activeStatementJob = statementJobs.find((job) => job.status !== "committed") ?? null;
+  const relatedMode = includeRelatedAccounts || Boolean(activeStatementJob?.anchoredImport);
   const evidenceSignificance = activeStatementJob == null ? [] : [
     activeStatementJob.evidenceFile.startDate == null && activeStatementJob.evidenceFile.startAmountUnits == null
       ? null : `Start ${activeStatementJob.evidenceFile.startDate ?? "date not found"}${
@@ -67,6 +70,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
 
   useEffect(() => {
     setDesignationId("");
+    setIncludeRelatedAccounts(false);
   }, [accountId]);
 
   useEffect(() => () => {
@@ -214,12 +218,12 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
 
   return <section className="statement-workspace card">
     <div className="section-heading"><div><p className="eyebrow">Agent import workflow</p>
-      <h2>Import transactions for one account</h2></div></div>
+      <h2>Import transactions</h2></div></div>
     <p className="muted">Your agent retrieves the evidence you save in Accounting and prepares a review for the selected account. You approve posting after review.</p>
     <div className="statement-layout">
       <section className="statement-import-panel" onPaste={pasteSourceImage}>
-        <h3>Destination account</h3>
-        <label>Account receiving these movements<select value={accountId} onChange={(event) => {
+        <h3>Anchor account</h3>
+        <label>Account receiving the imported activity<select value={accountId} onChange={(event) => {
           const value = event.target.value;
           setAccountId(value);
           if (value) onAccountSelected(Number(value));
@@ -263,6 +267,18 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
             onClick={() => void clearSourceEvidence()}>
             {busy === "delete-evidence" ? "Clearing…" : "Clear saved source evidence"}</button></div></div>}
 
+        {activeStatementJob?.status === "ready" && !activeStatementJob.anchoredImport && <label className="related-import-choice">
+          <input type="checkbox" checked={includeRelatedAccounts}
+            onChange={(event) => setIncludeRelatedAccounts(event.target.checked)} /> Include related accounts
+        </label>}
+        {relatedMode && activeStatementJob && <RelatedAccountsImport key={activeStatementJob.id}
+          job={activeStatementJob} accounts={accounts} paths={paths} token={token}
+          onSaved={(saved) => setStatementJobs((current) => current.map((job) => job.id === saved.id ? saved : job))}
+          onCommitted={async () => {
+            setNotice("Related-accounts import posted."); setIncludeRelatedAccounts(false);
+            await loadStatementJobs(); await onChanged();
+          }} />}
+        {!relatedMode && <>
         <h3>2. Designate where unknown sides wait</h3>
         {suspense && <p className="statement-file">Suspense account: {paths.get(suspense.id)} · {suspense.currencyCode}</p>}
         {account?.suspense && !suspense && <p className="statement-warning">This statement account is designated as the suspense account. Clear that designation in the chart of accounts before importing its own statement.</p>}
@@ -298,6 +314,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
           className={`primary handoff-copy${handoffCopied === "transactions" ? " copied" : ""}`}
           disabled={!suspense || Boolean(busy)} onClick={() => void copyAgentHandoff("transactions")} aria-live="polite">
           {handoffCopied === "transactions" ? "✓ Copied to clipboard" : "Copy transaction-list handoff"}</button>}
+        </>}
         {activeStatementJob && activeStatementJob.status !== "committed" && <button type="button" className="secondary"
           disabled={Boolean(busy)} onClick={() => void restartStatementJob()}>
           {busy === "restart" ? "Restarting…" : "Restart from source evidence"}</button>}

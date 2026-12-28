@@ -589,7 +589,7 @@ type TransactionRate = Omit<TransactionDetail["rates"][number], "id"> & {
   referenceSource?: string | null;
 };
 const spreadMemo = /^Spread(?: · |$)/;
-type EditableLine = { id: number | null; accountId: string; amount: string; value: string; memo: string;
+type EditableLine = { id: number | null; accountId: string; amount: string; value: string; memo: string; sourceAt?: string;
   rateDecimal: string; rateDirection: RateDirection; rateChanges: "amount" | "value"; autoBalance: boolean;
   movementInput?: string; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole;
   suspenseFee?: { amountSource: "reference" | "stored" | "manual"; bitcoinAmount: string } };
@@ -834,8 +834,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const movements = initialTransaction.lineItems.filter((line) =>
       ["asset", "liability"].includes(accountMap.get(line.accountId)?.type ?? ""));
     if (candidates.length === 1 && movements.length === 2
-      && movements.some((line) => line.currencyId === rate.fromCurrencyId && BigInt(line.amountUnits) < 0n)
-      && movements.some((line) => line.currencyId === rate.toCurrencyId && BigInt(line.amountUnits) > 0n)) {
+      && movements.some((line) => line.currencyId === rate.fromCurrencyId)
+      && movements.some((line) => line.currencyId === rate.toCurrencyId)) {
       return candidates[0];
     }
   });
@@ -843,7 +843,6 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     rateDecimal: "", rateDirection: "value-per-amount", rateChanges: "value", autoBalance: false });
   const [description, setDescription] = useState(initialTransaction?.description ?? "");
   const [date, setDate] = useState(initialTransaction?.date ?? today());
-  const [transactionAt, setTransactionAt] = useState(initialTransaction?.transactionAt ?? "");
   const [valuationCurrencyId, setValuationCurrencyId] = useState<number | "">(
     initialTransaction?.valuationCurrencyId ?? initialAccount?.currencyId ?? "");
   const [lines, setLines] = useState<EditableLine[]>(() => {
@@ -874,7 +873,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       const sourceRateDecimal = sourceRate && line.currencyId !== initialTransaction.valuationCurrencyId
         ? decimalRatio(unitsToDecimal(sourceRate.toUnits, valuationScale),
           unitsToDecimal(sourceRate.fromUnits, line.scale)) : "";
-      return { id: line.id, accountId: String(line.accountId), amount, value, memo: line.memo ?? "",
+      return { id: line.id, accountId: String(line.accountId), amount, value, memo: line.memo ?? "", sourceAt: line.sourceAt ?? "",
         rateDecimal: sourceRateDecimal || lineRate(rateRecord, "value-per-amount"),
         rateDirection: "value-per-amount" as const, rateChanges: "value" as const, autoBalance: false,
         rateSource: sourceRateDecimal ? "xrates" as const : "implied" as const };
@@ -927,18 +926,25 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const received = exchangePair.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) > 0n);
   const givenAccount = given?.account;
   const receivedAccount = received?.account;
-  const fromId = givenAccount?.currencyId;
-  const toId = receivedAccount?.currencyId;
+  const valueInGivenCurrency = givenAccount != null
+    && initialTransaction?.valuationCurrencyId === givenAccount.currencyId;
+  const rateFromAccount = valueInGivenCurrency ? receivedAccount : givenAccount;
+  const exchangeValueAccount = valueInGivenCurrency ? givenAccount : receivedAccount;
+  const fromId = rateFromAccount?.currencyId;
+  const toId = exchangeValueAccount?.currencyId;
   const selectedRate = exchangeRate?.fromCurrencyId === fromId && exchangeRate?.toCurrencyId === toId ? exchangeRate : null;
   const feeReferenceLine = !isExchange && valuationCurrency?.code === "BTC"
     ? lines.find((line) => line.suspenseFee?.amountSource === "reference") : undefined;
   const feeAccount = accountMap.get(Number(feeReferenceLine?.accountId));
-  const feeLookupAt = transactionAt.trim() || (date ? `${date}T00:00:00Z` : "");
+  const exchangeSourceAt = (givenAccount?.currencyCode === "BTC" ? given?.line.sourceAt
+    : receivedAccount?.currencyCode === "BTC" ? received?.line.sourceAt
+      : given?.line.sourceAt || received?.line.sourceAt)?.trim() ?? "";
+  const feeLookupAt = feeReferenceLine?.sourceAt?.trim() || lines.find((line) => line.sourceAt)?.sourceAt?.trim() || (date ? `${date}T00:00:00Z` : "");
   const feeSuggestionKey = feeAccount && feeLookupAt
     ? new URLSearchParams({ fromCurrencyId: String(resolvedValuationCurrencyId),
       toCurrencyId: String(feeAccount.currencyId), at: feeLookupAt }).toString() : "";
-  const suggestionKey = isExchange && showValuationDetails && fromId && toId && transactionAt.trim()
-    ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: transactionAt.trim() }).toString() : "";
+  const suggestionKey = isExchange && showValuationDetails && fromId && toId && exchangeSourceAt
+    ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: exchangeSourceAt }).toString() : "";
 
   useEffect(() => {
     const key = feeSuggestionKey || suggestionKey;
@@ -972,20 +978,20 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const pair = shape?.movements.map((entry) => entry.account?.currencyId) ?? [];
     return account?.type === "expense" && pair.includes(account.currencyId);
   });
-  const rateInput = selectedRate?.exact && givenAccount && receivedAccount
-    ? decimalRatio(unitsToDecimal(selectedRate.exact.toUnits, receivedAccount.scale),
-      unitsToDecimal(selectedRate.exact.fromUnits, givenAccount.scale)) : selectedRate?.input ?? "";
-  const outputRate = givenAccount && receivedAccount && selectedRate
+  const rateInput = selectedRate?.exact && rateFromAccount && exchangeValueAccount
+    ? decimalRatio(unitsToDecimal(selectedRate.exact.toUnits, exchangeValueAccount.scale),
+      unitsToDecimal(selectedRate.exact.fromUnits, rateFromAccount.scale)) : selectedRate?.input ?? "";
+  const outputRate = rateFromAccount && exchangeValueAccount && selectedRate
     ? selectedRate.exact ?? (() => {
-      const ratio = storedRateFromDecimal(selectedRate.input, "value-per-amount", givenAccount.scale, receivedAccount.scale);
-      return ratio ? { ...ratio, fromCurrencyId: givenAccount.currencyId, toCurrencyId: receivedAccount.currencyId } : null;
+      const ratio = storedRateFromDecimal(selectedRate.input, "value-per-amount", rateFromAccount.scale, exchangeValueAccount.scale);
+      return ratio ? { ...ratio, fromCurrencyId: rateFromAccount.currencyId, toCurrencyId: exchangeValueAccount.currencyId } : null;
     })() : null;
 
-  let calculatedExchange: { givenValue: bigint; feeValue: bigint; spread: bigint } | null = null;
+  let calculatedExchange: { givenValue: bigint; receivedValue: bigint; feeValue: bigint; spread: bigint } | null = null;
   let exchangeError = !shape ? "Choose two asset or liability accounts in different currencies."
     : shape.movements.length > 2 ? "Keep one Given and one Received posting."
     : "Enter the amount given as a credit and the amount received as a debit.";
-  if (given && received && givenAccount && receivedAccount && shape) {
+  if (given && received && givenAccount && receivedAccount && exchangeValueAccount && shape) {
     exchangeError = shape.extra.length ? "Review the extra postings. Remove them or assign the stated fee to an expense account."
       : shape.expenses.length > 1 ? (storedSpread ? "Keep only one stated fee posting."
         : "Choose which existing expense posting is the spread, and keep at most one stated fee.")
@@ -1000,18 +1006,25 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         const givenUnits = -BigInt(decimalToUnits(given.line.amount, givenAccount.scale));
         const receivedUnits = BigInt(decimalToUnits(received.line.amount, receivedAccount.scale));
         const feeUnits = fee && feeAccount ? BigInt(decimalToUnits(fee.line.amount, feeAccount.scale)) : 0n;
-        if (feeUnits < 0n) throw new Error("Enter the stated fee as a debit.");
         const max = 2n ** 63n - 1n;
         const from = BigInt(outputRate.fromUnits);
         const to = BigInt(outputRate.toUnits);
-        if ([givenUnits, receivedUnits, feeUnits, from, to].some((units) => units > max)) throw new Error("An amount or rate is too large.");
-        calculatedExchange = valueExchangePostings(givenUnits, receivedUnits, feeUnits, feeAccount?.currencyId === fromId, from, to);
+        if ([givenUnits, receivedUnits, feeUnits, from, to].some((units) => units > max || units < -max - 1n)) throw new Error("An amount or rate is too large.");
+        if (valueInGivenCurrency) {
+          const receivedValue = signedRoundedQuotient(receivedUnits * to, from);
+          const feeValue = feeAccount?.currencyId === fromId ? signedRoundedQuotient(feeUnits * to, from) : feeUnits;
+          calculatedExchange = { givenValue: -givenUnits, receivedValue, feeValue,
+            spread: givenUnits - receivedValue - feeValue };
+        } else {
+          calculatedExchange = { ...valueExchangePostings(givenUnits, receivedUnits, feeUnits,
+            feeAccount?.currencyId === fromId, from, to), receivedValue: receivedUnits };
+        }
         if (Object.values(calculatedExchange).some((value) => value > max || value < -max - 1n)) {
           calculatedExchange = null;
           throw new Error("A calculated exchange value is too large.");
         }
         exchangeError = spreadChoices.some((choice) => choice.value === spreadAccountId) ? ""
-          : `Choose a spread expense account in ${receivedAccount.currencyCode}.`;
+          : `Choose a spread expense account in ${exchangeValueAccount.currencyCode}.`;
       } catch (failure) { exchangeError = errorMessage(failure); }
     }
   }
@@ -1069,18 +1082,18 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   function exchangeRateControl() {
     const suggestion = rateSuggestion?.key === suggestionKey ? rateSuggestion : null;
     return <div className="register-inline-value-controls">
-      {givenAccount && receivedAccount ? <>
-        <label>Reference exchange rate · {receivedAccount.currencyCode} per {givenAccount.currencyCode}
+      {rateFromAccount && exchangeValueAccount ? <>
+        <label>Reference exchange rate · {exchangeValueAccount.currencyCode} per {rateFromAccount.currencyCode}
           <input inputMode="decimal" value={rateInput} onChange={(event) => setExchangeRate({
-            fromCurrencyId: givenAccount.currencyId, toCurrencyId: receivedAccount.currencyId, input: event.target.value,
+            fromCurrencyId: rateFromAccount.currencyId, toCurrencyId: exchangeValueAccount.currencyId, input: event.target.value,
           })} /></label>
         {selectedRate?.exact?.referenceAt && <small>Selected {selectedRate.exact.referenceSource ?? "reference rate"} · {selectedRate.exact.referenceAt}</small>}
         {suggestedRate && suggestedRate.referenceRateId !== selectedRate?.exact?.referenceRateId && <button type="button" className="secondary"
           onClick={() => setExchangeRate({ ...suggestedRate, input: "", exact: suggestedRate })}>
-          Use {decimalRatio(unitsToDecimal(suggestedRate.toUnits, receivedAccount.scale),
-            unitsToDecimal(suggestedRate.fromUnits, givenAccount.scale))} · {suggestedRate.referenceSource ?? "Reference table"} · {suggestedRate.referenceAt}
+          Use {decimalRatio(unitsToDecimal(suggestedRate.toUnits, exchangeValueAccount.scale),
+            unitsToDecimal(suggestedRate.fromUnits, rateFromAccount.scale))} · {suggestedRate.referenceSource ?? "Reference table"} · {suggestedRate.referenceAt}
         </button>}
-        {!transactionAt.trim() ? <small>Enter the UTC time for a suggested rate, or enter your own rate.</small>
+        {!exchangeSourceAt ? <small>Enter a UTC source time on the exchange split for a suggested rate, or enter your own rate.</small>
           : suggestion?.error ? <small role="status">{suggestion.error}</small>
           : suggestion?.rate === null ? <small>No reference rate found for this pair.</small> : null}
       </> : <small>Enter the amounts given and received to set the rate direction.</small>}
@@ -1088,8 +1101,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function spreadAmount() {
-    return calculatedExchange && receivedAccount
-      ? `${unitsToGroupedDecimal(String(calculatedExchange.spread), receivedAccount.scale)} ${receivedAccount.currencyCode}` : "—";
+    return calculatedExchange && exchangeValueAccount
+      ? `${unitsToGroupedDecimal(String(calculatedExchange.spread), exchangeValueAccount.scale)} ${exchangeValueAccount.currencyCode}` : "—";
   }
 
   function spreadAccountField() {
@@ -1272,14 +1285,14 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     && !lines.at(-1)?.accountId && !lines.at(-1)?.amount && !lines.at(-1)?.value && !lines.at(-1)?.memo
     ? lines.slice(0, -1) : lines;
   const activeLines = feeReferenceLine ? enteredLines.map(withFeeQuote) : enteredLines;
-  const [savedDraft, setSavedDraft] = useState(() => ({ description, date, transactionAt,
+  const [savedDraft, setSavedDraft] = useState(() => ({ description, date,
     valuationCurrencyId, lines: activeLines }));
   const dirty = isRegisterEdit && (description !== savedDraft.description || date !== savedDraft.date
-    || transactionAt.trim() !== savedDraft.transactionAt.trim()
     || valuationCurrencyId !== savedDraft.valuationCurrencyId || activeLines.length !== savedDraft.lines.length
     || activeLines.some((line, index) => {
       const saved = savedDraft.lines[index];
       if (line.id !== saved.id || line.accountId !== saved.accountId || line.memo !== saved.memo
+        || (line.sourceAt ?? "").trim() !== (saved.sourceAt ?? "").trim()
         || (!line.accountId && (line.movementInput ?? "") !== (saved.movementInput ?? ""))
         || !sameDecimalInput(line.amount, saved.amount) || !sameDecimalInput(line.value, saved.value)) return true;
       if (line.rateSource !== "edited") return false;
@@ -1326,7 +1339,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     : Boolean(date && valuationCurrency && hasEnoughLines
     && firstIncompleteLine < 0 && valueWithoutAmountLine < 0 && signMismatchLine < 0
     && invalidRateLine < 0 && balanced);
-  const liveStatus = isExchange ? exchangeError || `Exchange balances in ${receivedAccount?.currencyCode}.`
+  const liveStatus = isExchange ? exchangeError || `Exchange balances in ${exchangeValueAccount?.currencyCode}.`
     : !valuationCurrency ? "Choose the transaction value currency."
     : unassignedBalancingLine ? `Assign an account to the ${lines.at(-1)?.value} ${valuationCurrency.code} balancing line.`
     : firstIncompleteLine >= 0 && !activeLines[firstIncompleteLine].accountId && activeLines[firstIncompleteLine].movementInput
@@ -1344,18 +1357,18 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     if (!canSubmit) { setError(liveStatus); return; }
     setBusy(true); setError("");
     try {
-      if (isExchange && given && received && givenAccount && receivedAccount && calculatedExchange && outputRate) {
+      if (isExchange && given && received && givenAccount && receivedAccount && exchangeValueAccount && calculatedExchange && outputRate) {
         const posting = (line: EditableLine, scale: number, valueUnits?: bigint) => {
           const amountUnits = decimalToUnits(line.amount, scale);
           return { id: line.id, accountId: Number(line.accountId), amountUnits,
-            valueUnits: valueUnits == null ? amountUnits : String(valueUnits), memo: line.memo };
+            valueUnits: valueUnits == null ? amountUnits : String(valueUnits), memo: line.memo, sourceAt: line.sourceAt?.trim() || null };
         };
         const fee = shape?.fee;
         const spread = String(calculatedExchange.spread);
         const memo = storedSpread?.memo;
         const payloadLines = [
           posting(given.line, givenAccount.scale, calculatedExchange.givenValue),
-          posting(received.line, receivedAccount.scale),
+          posting(received.line, receivedAccount.scale, calculatedExchange.receivedValue),
           ...(fee?.account ? [posting(fee.line, fee.account.scale, calculatedExchange.feeValue)] : []),
           { id: storedSpread?.id ?? null, accountId: Number(spreadAccountId), amountUnits: spread,
             valueUnits: spread, memo: memo && !spreadMemo.test(memo) ? `Spread · ${memo}` : memo || "Spread" },
@@ -1364,8 +1377,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         const saved = await api<{ transactionId: number }>(initialTransaction
           ? `/transactions/${initialTransaction.id}` : "/transactions", {
           method: initialTransaction ? "PATCH" : "POST", body: JSON.stringify({
-            description, transactionDate: date, transactionAt: transactionAt.trim() || null,
-            valuationCurrencyId: receivedAccount.currencyId, lineItems: payloadLines,
+            description, transactionDate: date,
+            valuationCurrencyId: exchangeValueAccount.currencyId, lineItems: payloadLines,
             rates: [{ fromCurrencyId, toCurrencyId, fromUnits, toUnits }], post: true,
           }),
         }, token);
@@ -1378,7 +1391,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         const account = accountMap.get(Number(line.accountId));
         if (!account) throw new Error("Choose an account for every line.");
         return { id: line.id, accountId: account.id, amountUnits: decimalToUnits(line.amount, account.scale),
-          valueUnits: decimalToUnits(line.value, valuationCurrency.scale), memo: line.memo, tags: [] };
+          valueUnits: decimalToUnits(line.value, valuationCurrency.scale), memo: line.memo,
+          sourceAt: line.sourceAt?.trim() || null, tags: [] };
       });
       const foreignCurrencyIds = new Set(activeLines.map((line) => accountMap.get(Number(line.accountId))?.currencyId)
         .filter((currencyId): currencyId is number => currencyId != null && currencyId !== resolvedValuationCurrencyId));
@@ -1399,19 +1413,28 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       const saved = await api<{ transactionId: number }>(initialTransaction
         ? `/transactions/${initialTransaction.id}` : "/transactions",
         { method: initialTransaction ? "PATCH" : "POST", body: JSON.stringify({ description, transactionDate: date,
-        transactionAt: transactionAt.trim() || null,
         valuationCurrencyId: resolvedValuationCurrencyId, lineItems: payloadLines,
         rates: [...ratesByCurrency.values()], post: true }) }, token);
       if (!initialTransaction) {
-        setDescription(""); setDate(today()); setTransactionAt(""); setLines([
+        setDescription(""); setDate(today()); setLines([
           blankLine(initialAccountId == null ? "" : String(initialAccountId)),
         ]);
       }
-      if (isRegisterEdit) setSavedDraft({ description, date, transactionAt, valuationCurrencyId, lines: activeLines });
+      if (isRegisterEdit) setSavedDraft({ description, date, valuationCurrencyId, lines: activeLines });
       setShowValuationDetails(false); await onSaved({ transactionId: saved.transactionId,
         lineItems: payloadLines.map((line) => ({ id: line.id, accountId: line.accountId })) });
     } catch (nextError) { setError(errorMessage(nextError)); }
     finally { setBusy(false); }
+  }
+
+  function splitSourceTime(line: EditableLine, index: number) {
+    if (!line.accountId) return null;
+    return <details className="split-source-time">
+      <summary>{line.sourceAt?.trim() || "Source time (UTC)"}</summary>
+      <input aria-label={`UTC source time for split ${index + 1}`} value={line.sourceAt ?? ""}
+        placeholder="YYYY-MM-DDTHH:mm:ssZ"
+        onChange={(event) => updateLine(index, { sourceAt: event.target.value })} />
+    </details>;
   }
 
   function registerEditValueRow(line: EditableLine, index: number) {
@@ -1475,9 +1498,6 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         <div className="register-inline-date-controls">
           <label>Ledger date<input type="date" required value={date}
             onChange={(event) => setDate(event.target.value)} /></label>
-          <label>UTC date and time (optional)<input aria-label="Transaction UTC date and time"
-            value={transactionAt} onChange={(event) => setTransactionAt(event.target.value)}
-            placeholder="YYYY-MM-DDTHH:mm:ssZ" /></label>
           <button type="button" className="link-button" onClick={() => setShowDateEditor(false)}>Done</button>
         </div>
       </td></tr>}
@@ -1502,6 +1522,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             <td>{exchangePostingLabel(index)}<input aria-label={`Memo for line ${index + 1}`} value={line.memo}
               onChange={(event) => updateLine(index, { memo: event.target.value })}
               placeholder={line.autoBalance ? "New line or balancing line" : isSelectedAccountLine ? "Memo for this account line" : "Memo"} />
+              {splitSourceTime(line, index)}
               {onBrowseTag && line.id != null && <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
                 onBrowse={onBrowseTag} />}</td>
             <td>{isThisAccount && registerMovementInput(line, index)}</td>
@@ -1596,7 +1617,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
         <tr className={`register-inline-line ${line.autoBalance ? "auto-balanced" : ""}`}>
           <td><span className="register-line-marker" aria-hidden="true">↳</span></td>
           <td>{exchangePostingLabel(index)}<input aria-label={`Memo for line ${index + 1}`} value={line.memo}
-            onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" /></td>
+            onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" />
+            {splitSourceTime(line, index)}</td>
           <td>{isThisAccount && registerMovementInput(line, index)}</td>
           <td>{!isThisAccount && registerMovementInput(line, index)}</td>
           <td><div className="split-account-field">{index === 0 && initialAccount
@@ -1645,8 +1667,6 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             setLines((current) => rebalanceLines(current.map((candidate) => synchronizeLine(candidate, Number(nextId))), Number(nextId)));
           }}><option value="">Choose currency…</option>
           <CurrencyOptions currencies={currencies} accounts={accounts} /></select></label>}
-        <label>UTC time (optional)<input aria-label="Transaction UTC time" value={transactionAt}
-          onChange={(event) => setTransactionAt(event.target.value)} placeholder="YYYY-MM-DDTHH:mm:ssZ" /></label>
         {isExchange ? exchangeRateToggle() : <button type="button" className="link-button" aria-expanded={showValuationDetails}
           onClick={() => setShowValuationDetails((current) => !current)}>
           {showValuationDetails ? "Hide values & rates" : "Values & rates"}</button>}
@@ -1663,8 +1683,6 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   return <section className="composer">
     <form onSubmit={submit}>
       <div className="transaction-meta"><label>Date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>
-        <label>UTC time (optional)<input value={transactionAt} onChange={(event) => setTransactionAt(event.target.value)}
-          placeholder="YYYY-MM-DDTHH:mm:ssZ" /></label>
         <label>Description<input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What happened?" /></label>
         {!isExchange && <label>Value currency<select required value={valuationCurrencyId}
           onChange={(event) => {
@@ -1696,7 +1714,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           const inverseRateUnits = exchangeRateUnits(oppositeRateDirection(line.rateDirection),
             valueCurrencyCode, amountCurrencyCode);
           return <div className={`transaction-split ${line.autoBalance ? "auto-balanced" : ""}`} key={index}><div className="line-grid">
-            <div>{exchangePostingLabel(index)}<input value={line.memo} onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" /></div>
+            <div>{exchangePostingLabel(index)}<input value={line.memo} onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" />
+              {splitSourceTime(line, index)}</div>
             <div className="split-account-field"><AccountCombobox label={`Account for split ${index + 1}`} value={line.accountId}
               choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />
               {exchangeSpreadChoice(index)}

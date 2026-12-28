@@ -7,6 +7,70 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0048: related-accounts-imports
+ALTER TABLE accounting_statement_import_jobs
+  ADD COLUMN IF NOT EXISTS anchored_import_json JSON NULL
+    COMMENT 'User-selected roles, instructions, and reference source for an import centered on this account.';
+
+CREATE TABLE IF NOT EXISTS accounting_anchored_import_matches (
+  anchored_import_match_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT 'Stable identity of this source-to-existing-transaction match.',
+  owner_person_id INT NOT NULL COMMENT 'Owner whose import completed this existing transaction.',
+  transaction_id BIGINT NOT NULL COMMENT 'Existing transaction completed by the import.',
+  source_system VARCHAR(32) NOT NULL COMMENT 'Stable source namespace for retry and duplicate detection.',
+  source_id VARCHAR(128) NOT NULL COMMENT 'External transaction or grouped-source identifier.',
+  source_fingerprint CHAR(64) NOT NULL COMMENT 'Digest of the exact transaction proposed by the import.',
+  original_suspense_line_item_id BIGINT NOT NULL COMMENT 'ID of the original suspense posting replaced by the import.',
+  original_suspense_memo TEXT NULL COMMENT 'Original suspense memo preserved for review.',
+  UNIQUE KEY accounting_anchored_import_match_source_UQ (owner_person_id, source_system, source_id),
+  CONSTRAINT accounting_anchored_import_match_owner_FK FOREIGN KEY (owner_person_id)
+    REFERENCES people2_people (person_id) ON DELETE CASCADE,
+  CONSTRAINT accounting_anchored_import_match_transaction_FK FOREIGN KEY (transaction_id)
+    REFERENCES transactions (transaction_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+  COMMENT='Source identity and original suspense memo for an existing transaction completed by a related-accounts import.';
+-- end migration 0048
+
+-- migration 0047: move-source-timestamps-to-postings
+-- Stop Accounting writers before applying this migration.
+ALTER TABLE line_items
+  ADD COLUMN IF NOT EXISTS source_at_utc DATETIME(3) NULL DEFAULT NULL
+    COMMENT 'Optional UTC source instant for this posting. The transaction date controls ledger ordering and reconciliation.';
+
+SET @accounting_move_source_time_sql = IF(
+  EXISTS (SELECT 1 FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'transactions' AND COLUMN_NAME = 'TransactionAtUtc'),
+  'UPDATE line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
+       SET li.source_at_utc = t.TransactionAtUtc WHERE NOT (li.source_at_utc <=> t.TransactionAtUtc)',
+  'DO 0'
+);
+PREPARE accounting_move_source_time FROM @accounting_move_source_time_sql;
+EXECUTE accounting_move_source_time;
+DEALLOCATE PREPARE accounting_move_source_time;
+
+SET @accounting_verify_source_time_sql = IF(
+  EXISTS (SELECT 1 FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'transactions' AND COLUMN_NAME = 'TransactionAtUtc'),
+  'SELECT EXISTS (
+     SELECT 1 FROM transactions t LEFT JOIN line_items li ON li.transaction_id = t.transaction_id
+      WHERE NOT (li.source_at_utc <=> t.TransactionAtUtc)
+   ) INTO @accounting_source_time_mismatch',
+  'SET @accounting_source_time_mismatch = 0'
+);
+PREPARE accounting_verify_source_time FROM @accounting_verify_source_time_sql;
+EXECUTE accounting_verify_source_time;
+DEALLOCATE PREPARE accounting_verify_source_time;
+SET @accounting_verify_source_time_sql = IF(
+  @accounting_source_time_mismatch,
+  'SIGNAL SQLSTATE ''45000'' SET MESSAGE_TEXT = ''Transaction source timestamp could not be preserved on its postings''',
+  'DO 0'
+);
+PREPARE accounting_verify_source_time FROM @accounting_verify_source_time_sql;
+EXECUTE accounting_verify_source_time;
+DEALLOCATE PREPARE accounting_verify_source_time;
+
+ALTER TABLE transactions DROP COLUMN IF EXISTS TransactionAtUtc;
+-- end migration 0047
+
 -- migration 0046: retain-reported-invoice-payments
 ALTER TABLE accounting_invoices
   ADD COLUMN IF NOT EXISTS legacy_reported_paid_minor BIGINT UNSIGNED NULL DEFAULT NULL

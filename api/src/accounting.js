@@ -664,10 +664,10 @@ runInTransaction = withTransaction, { legacySigned = false } = {}) {
       const [result] = await connection.query(
         `INSERT INTO transactions
           (owner_person_id, description, valuation_currency_id, TransactionState, TransactionDate,
-           TransactionAtUtc, source_system, source_id)
-         VALUES (?, ?, ?, 'draft', ?, ?, ?, ?)`,
+           source_system, source_id)
+         VALUES (?, ?, ?, 'draft', ?, ?, ?)`,
         [personId, resolvedDescription, valuationCurrencyId, resolvedTransactionDate,
-          transactionAtForDatabase(resolvedTransactionAt), resolvedSourceSystem, resolvedSourceId],
+          resolvedSourceSystem, resolvedSourceId],
       );
       const transactionId = Number(result.insertId);
       for (const line of lineItems) {
@@ -686,6 +686,7 @@ runInTransaction = withTransaction, { legacySigned = false } = {}) {
           : Number(accountRows[0].account_currency_id) === Number(valuationCurrencyId) ? amountUnits : null;
         const memo = optionalBoundedText(line.memo, "line memo", 16000);
         const sourceId = optionalBoundedText(line.sourceId, "line source id", 128);
+        const sourceAt = line.sourceAt === undefined ? resolvedTransactionAt : normalizeTransactionAt(line.sourceAt);
         const [lineResult] = legacySigned
           ? await connection.query(
             `INSERT INTO line_items (transaction_id, amount_units, value_units, memo, account_id, source_id)
@@ -693,9 +694,9 @@ runInTransaction = withTransaction, { legacySigned = false } = {}) {
             [transactionId, amountUnits, valueUnits, memo, accountId, sourceId],
           )
           : await connection.query(
-            `INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            [transactionId, ...postingStorageUnits(amountUnits, valueUnits), memo, accountId, sourceId],
+            `INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id, source_at_utc)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [transactionId, ...postingStorageUnits(amountUnits, valueUnits), memo, accountId, sourceId, transactionAtForDatabase(sourceAt)],
           );
         await attachTags(connection, personId, Number(lineResult.insertId), line.tags);
       }
@@ -741,7 +742,7 @@ export async function updateTransaction({ personId, transactionId, description, 
 
   return runInTransaction(async (connection) => {
     const [transactionRows] = await connection.query(
-      `SELECT transaction_id, TransactionState, TransactionDate, TransactionAtUtc, valuation_currency_id, source_system,
+      `SELECT transaction_id, TransactionState, TransactionDate, valuation_currency_id, source_system,
               EXISTS (SELECT 1 FROM accounting_invoices i WHERE i.ledger_transaction_id = transactions.transaction_id) AS has_invoice
          FROM transactions
         WHERE transaction_id = ? AND owner_person_id = ?
@@ -756,7 +757,7 @@ export async function updateTransaction({ personId, transactionId, description, 
 
     const [existingRows] = await connection.query(
       `SELECT line_item_id, account_id, ${signedPostingAmount("line_items")} AS amount_units,
-              ${signedPostingValue("line_items")} AS value_units, reconciliation_state, memo,
+              ${signedPostingValue("line_items")} AS value_units, reconciliation_state, memo, source_at_utc,
               EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = line_items.line_item_id) AS has_invoice_payment
          FROM line_items
         WHERE transaction_id = ?
@@ -764,6 +765,7 @@ export async function updateTransaction({ personId, transactionId, description, 
         FOR UPDATE`,
       [resolvedTransactionId],
     );
+    const existingById = new Map(existingRows.map((row) => [Number(row.line_item_id), row]));
     const existingIds = new Set(existingRows.map((row) => Number(row.line_item_id)));
     const existingAccountByLineId = new Map(existingRows.map((row) =>
       [Number(row.line_item_id), Number(row.account_id)]));
@@ -819,12 +821,10 @@ export async function updateTransaction({ personId, transactionId, description, 
 
     await connection.query(
       `UPDATE transactions
-          SET description = ?, valuation_currency_id = ?, TransactionDate = ?, TransactionAtUtc = ?,
+          SET description = ?, valuation_currency_id = ?, TransactionDate = ?,
               UpdatedAt = CURRENT_TIMESTAMP()
         WHERE transaction_id = ? AND owner_person_id = ?`,
-      [resolvedDescription, Number(valuationCurrencyId), resolvedTransactionDate,
-        normalizedTransactionAt === undefined ? transactionRows[0].TransactionAtUtc
-          : transactionAtForDatabase(normalizedTransactionAt), resolvedTransactionId, personId],
+      [resolvedDescription, Number(valuationCurrencyId), resolvedTransactionDate, resolvedTransactionId, personId],
     );
 
     for (const line of lineItems) {
@@ -850,19 +850,22 @@ export async function updateTransaction({ personId, transactionId, description, 
         ? integerString(line.valueUnits, "valueUnits")
         : Number(accountRows[0].account_currency_id) === Number(valuationCurrencyId) ? amountUnits : null;
       const memo = optionalBoundedText(line.memo, "line memo", 16000);
+      const existingSourceAt = transactionAtFromDatabase(existingById.get(Number(line.id))?.source_at_utc);
+      const sourceAt = line.sourceAt !== undefined ? normalizeTransactionAt(line.sourceAt)
+        : normalizedTransactionAt === undefined ? existingSourceAt : normalizedTransactionAt;
       if (line.id == null) {
         const [lineResult] = await connection.query(
-          `INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id)
-           VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-          [resolvedTransactionId, ...postingStorageUnits(amountUnits, valueUnits), memo, accountId],
+          `INSERT INTO line_items (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id, source_at_utc)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+          [resolvedTransactionId, ...postingStorageUnits(amountUnits, valueUnits), memo, accountId, transactionAtForDatabase(sourceAt)],
         );
         await attachTags(connection, personId, Number(lineResult.insertId), line.tags);
       } else {
         await connection.query(
           `UPDATE line_items
-              SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?, account_id = ?
+              SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?, account_id = ?, source_at_utc = ?
             WHERE line_item_id = ? AND transaction_id = ?`,
-          [...postingStorageUnits(amountUnits, valueUnits), memo, accountId, Number(line.id), resolvedTransactionId],
+          [...postingStorageUnits(amountUnits, valueUnits), memo, accountId, transactionAtForDatabase(sourceAt), Number(line.id), resolvedTransactionId],
         );
       }
     }
@@ -918,14 +921,15 @@ export async function listTransactionsPage(pool, personId, { limit = 100, before
   if (cursor != null) params.push(cursor, personId, cursor, personId, cursor);
   params.push(resolvedLimit + 1);
   const [rows] = await pool.query(
-    `SELECT t.transaction_id, t.TransactionDate, t.TransactionAtUtc, t.description, t.TransactionState,
+    `SELECT t.transaction_id, t.TransactionDate, t.description, t.TransactionState,
+            CASE WHEN COUNT(DISTINCT li.source_at_utc) = 1 THEN MIN(li.source_at_utc) END AS TransactionAtUtc,
             t.valuation_currency_id, c.CurrencyAbbreviation, c.scale,
             COUNT(li.line_item_id) AS line_item_count
        FROM transactions t
        JOIN currencies c ON c.currency_id = t.valuation_currency_id
        LEFT JOIN line_items li ON li.transaction_id = t.transaction_id
       WHERE t.owner_person_id = ?${tagSql}${cursorSql}
-      GROUP BY t.transaction_id, t.TransactionDate, t.TransactionAtUtc, t.description, t.TransactionState,
+      GROUP BY t.transaction_id, t.TransactionDate, t.description, t.TransactionState,
                t.valuation_currency_id, c.CurrencyAbbreviation, c.scale
       ORDER BY t.TransactionDate DESC, t.transaction_id DESC
       LIMIT ?`,
@@ -948,7 +952,7 @@ export async function listTransactions(pool, personId, limit = 100) {
 
 export async function getTransaction(pool, personId, transactionId) {
   const [transactions] = await pool.query(
-    `SELECT t.transaction_id, t.TransactionDate, t.TransactionAtUtc, t.description,
+    `SELECT t.transaction_id, t.TransactionDate, t.description,
             t.TransactionState, t.valuation_currency_id
        FROM transactions t WHERE t.transaction_id = ? AND t.owner_person_id = ?`,
     [transactionId, personId],
@@ -956,7 +960,7 @@ export async function getTransaction(pool, personId, transactionId) {
   if (!transactions.length) throw applicationError("Transaction not found.", 404, "TRANSACTION_NOT_FOUND");
   const [lines] = await pool.query(
     `SELECT li.line_item_id, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.reconciliation_state, li.reconciled_at,
-            li.memo, li.account_id, a.AccountName,
+            li.memo, li.source_at_utc, li.account_id, a.AccountName,
             a.account_currency_id, c.CurrencyAbbreviation, c.scale
        FROM line_items li JOIN accounts a ON a.account_id = li.account_id
        JOIN currencies c ON c.currency_id = a.account_currency_id
@@ -988,13 +992,15 @@ export async function getTransaction(pool, personId, transactionId) {
     if (!tagsByLine.has(key)) tagsByLine.set(key, []);
     tagsByLine.get(key).push({ key: tag.tag_key, value: tag.tag_value });
   }
+  const sourceInstants = new Set(lines.map((line) => transactionAtFromDatabase(line.source_at_utc)).filter(Boolean));
   return {
     id: Number(transactions[0].transaction_id), date: transactions[0].TransactionDate,
-    transactionAt: transactionAtFromDatabase(transactions[0].TransactionAtUtc),
+    transactionAt: sourceInstants.size === 1 ? [...sourceInstants][0] : null,
     description: transactions[0].description, state: transactions[0].TransactionState,
     valuationCurrencyId: Number(transactions[0].valuation_currency_id),
     lineItems: lines.map((line) => ({ id: Number(line.line_item_id), amountUnits: String(line.amount_units),
       valueUnits: line.value_units == null ? null : String(line.value_units), memo: line.memo,
+      sourceAt: transactionAtFromDatabase(line.source_at_utc),
       reconciliationState: line.reconciliation_state,
       reconciledAt: line.reconciled_at == null ? null : String(line.reconciled_at).slice(0, 10),
       accountId: Number(line.account_id), accountName: line.AccountName, currencyId: Number(line.account_currency_id),

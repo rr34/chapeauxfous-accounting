@@ -249,12 +249,16 @@ function statementJobValue(row) {
     download: downloadDescriptor(evidence),
     copiedPrompt: copiedPrompt(id, evidence.mediaType),
     transactionListCopiedPrompt: transactionListCopiedPrompt(id),
+    ...(row.anchored_import_json == null ? {} : {
+      anchoredImport: JSON.parse(row.anchored_import_json),
+      anchoredCopiedPrompt: `Process my related-accounts Accounting import at accounting://statement-import-jobs/${id}. Call start_anchored_import_job. Apply the saved account rules and instructions, and prepare one preview for review.`,
+    }),
   };
 }
 
 const statementJobSelect = `
   SELECT sij.statement_import_job_id, sij.account_id, sij.evidence_file_id, sij.job_status,
-         sij.import_plan_id, sij.canonical_artifact_id, sij.created_at, sij.updated_at, sij.committed_at,
+         sij.import_plan_id, sij.canonical_artifact_id, sij.anchored_import_json, sij.created_at, sij.updated_at, sij.committed_at,
          ef.original_file_name, ef.media_type, ef.byte_size, ef.sha256, ef.storage_key,
          ef.start_date, ef.start_amount_units, ef.end_date, ef.end_amount_units,
          ef.currency_id AS evidence_currency_id,
@@ -458,7 +462,7 @@ export async function listEvidenceFileObjectsPage(pool, personId, {
   return { objects, nextCursor: rows.length > resolvedLimit ? String(objects.at(-1).id) : null };
 }
 
-export async function startStatementImportJob({ pool, personId, statementImportJobId }) {
+export async function startStatementImportJob({ pool, personId, statementImportJobId, anchored = false }) {
   const existing = await getStatementImportJob({ pool, personId, statementImportJobId });
   if (![...STATEMENT_EVIDENCE_MEDIA_TYPES, TRANSACTION_LIST_EVIDENCE_MEDIA_TYPE]
     .includes(existing.evidenceFile.mediaType)) {
@@ -469,6 +473,9 @@ export async function startStatementImportJob({ pool, personId, statementImportJ
     await connection.query("SELECT person_id FROM people2_people WHERE person_id = ? FOR UPDATE",
       [ownerId(personId)]);
     const row = await loadStatementJob(connection, personId, statementImportJobId, { lock: true });
+    if (Boolean(row.anchored_import_json) !== anchored) {
+      throw statementError("Use the handoff for the saved import mode.", "IMPORT_MODE_MISMATCH", undefined, 409);
+    }
     let transitioned = false;
     if (row.job_status === "ready") {
       const [active] = await connection.query(
@@ -586,9 +593,9 @@ export async function restartStatementImportJob({ pool, personId, statementImpor
     }
     await connection.query(
       `INSERT INTO accounting_statement_import_jobs
-        (statement_import_job_id, owner_person_id, account_id, evidence_file_id, job_status)
-       VALUES (?, ?, ?, ?, 'ready')`,
-      [newJobId, ownerId(personId), row.account_id, row.evidence_file_id],
+        (statement_import_job_id, owner_person_id, account_id, evidence_file_id, job_status, anchored_import_json)
+       VALUES (?, ?, ?, ?, 'ready', ?)`,
+      [newJobId, ownerId(personId), row.account_id, row.evidence_file_id, row.anchored_import_json ?? null],
     );
     return { canonicalArtifactId: row.canonical_artifact_id == null ? null : String(row.canonical_artifact_id) };
   });

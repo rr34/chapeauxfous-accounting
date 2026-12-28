@@ -24,7 +24,10 @@ test("ledger reads expose an optional UTC source instant while ordering by accou
       transaction_id: 44, TransactionDate: "2026-09-02", TransactionAtUtc: "2026-09-01 23:30:00.000",
       description: "Bitcoin sale", TransactionState: "posted", valuation_currency_id: 1,
     }]];
-    if (sql.includes("FROM line_items li JOIN accounts")) return [[]];
+    if (sql.includes("FROM line_items li JOIN accounts")) return [[{
+      line_item_id: 10, source_at_utc: "2026-09-01 23:30:00.000", amount_units: "100",
+      account_id: 11, AccountName: "Checking", account_currency_id: 1, CurrencyAbbreviation: "USD", scale: 2,
+    }]];
     if (sql.includes("FROM lineitems_tags_join")) return [[]];
     if (sql.includes("FROM xrates")) return [[]];
     if (sql.includes("FROM accounting_transaction_merges")) return [[]];
@@ -36,7 +39,7 @@ test("ledger reads expose an optional UTC source instant while ordering by accou
   assert.match(queries[0], /ORDER BY t\.TransactionDate DESC, t\.transaction_id DESC/);
   const detail = await getTransaction(pool, 7, 44);
   assert.equal(detail.date, "2026-09-02");
-  assert.equal(detail.transactionAt, "2026-09-01T23:30:00.000Z");
+  assert.equal(detail.lineItems[0].sourceAt, "2026-09-01T23:30:00.000Z");
 });
 
 test("account balances follow each account type's normal side", async () => {
@@ -285,10 +288,9 @@ test("an existing transaction is updated atomically without replacing retained l
 
   const result = await updateTransaction({
     personId: 7, transactionId: 44, description: "Corrected", transactionDate: "2026-08-12",
-    transactionAt: "2026-08-12T19:30:00Z",
     valuationCurrencyId: 3, rates: [], lineItems: [
-      { id: 10, accountId: 20, amountUnits: "1250", valueUnits: "1250", memo: "Debit" },
-      { id: 11, accountId: 21, amountUnits: "-1250", valueUnits: "-1250", memo: "Credit" },
+      { id: 10, accountId: 20, amountUnits: "1250", valueUnits: "1250", memo: "Debit", sourceAt: "2026-08-12T19:30:00Z" },
+      { id: 11, accountId: 21, amountUnits: "-1250", valueUnits: "-1250", memo: "Credit", sourceAt: "2026-08-12T22:00:00Z" },
     ],
   }, runInTransaction);
 
@@ -302,7 +304,9 @@ test("an existing transaction is updated atomically without replacing retained l
   assert.deepEqual(lineUpdates.map(({ params }) => params.slice(-2)), [[10, 44], [11, 44]]);
   assert.equal(statements.some(({ sql }) => sql.startsWith("INSERT INTO line_items")), false);
   const headerUpdate = statements.find(({ sql }) => sql.startsWith("UPDATE transactions"));
-  assert.equal(headerUpdate.params[3], "2026-08-12 19:30:00.000");
+  assert.doesNotMatch(headerUpdate.sql, /TransactionAtUtc/);
+  assert.deepEqual(lineUpdates.map(({ params }) => params.at(-3)),
+    ["2026-08-12 19:30:00.000", "2026-08-12 22:00:00.000"]);
 });
 
 test("a ledger edit cannot change an applied invoice payment split", async () => {

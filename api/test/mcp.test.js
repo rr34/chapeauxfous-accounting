@@ -131,8 +131,13 @@ test("the MCP exposes scoped tool and object contracts", async () => {
       return { objects: [statementJobFixture().evidenceFile], nextCursor: null };
     },
     async getStatementImportJob() { return statementJobFixture(); },
-    async startStatementImportJob({ statementImportJobId }) {
+    async startStatementImportJob({ statementImportJobId, anchored }) {
       checkStatementConflict(statementImportJobId);
+      if (anchored) return { job: {
+        ...textJobFixture("processing"),
+        anchoredImport: { accounts: [{ accountId: 20, role: "preserve", instructions: "Reuse existing credits" }],
+          instructions: "", anchorInstructions: "", referenceRateSourceId: 12, maximumQuoteAgeMinutes: 60 },
+      }, transitioned: true };
       return { job: statementJobFixture("processing"), transitioned: true };
     },
     async startTransactionListImportJob({ statementImportJobId }) {
@@ -550,6 +555,7 @@ test("the MCP exposes scoped tool and object contracts", async () => {
     "preview_delete_transactions", "preview_transaction_import_job", "read_one_account_import_evidence_text",
     "reconcile_account_through_date", "record_invoice_payment", "resolve_accounting_question", "restart_purchase_evidence_job", "retry_transaction_import_exception", "save_balance_assertion",
     "search_transactions", "stage_transaction_import_artifact", "stage_transaction_import_chunk",
+    "start_anchored_import_job",
     "start_purchase_evidence_job", "start_single_account_statement_import", "start_statement_import_job",
     "start_transaction_list_import_job", "submit_purchase_evidence_job_artifact",
     "submit_statement_import_job_artifact", "submit_transaction_list_import_job_artifact", "update_account", "update_invoice",
@@ -1285,6 +1291,14 @@ test("the MCP exposes scoped tool and object contracts", async () => {
     /including zero-amount line items such as \$0\.00.*balanced statement-and-suspense transaction/);
   assert.equal(startedStatementJob.structuredContent.extraction.artifactUpload.transportId,
     "statement_import_job");
+  const startedAnchoredJob = await client.callTool({
+    name: "start_anchored_import_job",
+    arguments: { statement_import_job_id: "728c67d8-37b6-4ef0-9c5a-16150fb1f1b3" },
+  });
+  assert.equal(startedAnchoredJob.structuredContent.job.anchoredImport.accounts[0].role, "preserve");
+  assert.equal(startedAnchoredJob.structuredContent.nextTool, "import_transactions");
+  assert.equal(startedAnchoredJob.structuredContent.artifactUpload.transportId, "anchored_transaction_import");
+  assert.equal(startedAnchoredJob.structuredContent.canonicalArtifactSchema.properties.replace_suspense_line_id.minimum, 1);
   const startedTransactionListJob = await client.callTool({
     name: "start_transaction_list_import_job", arguments: {
       statement_import_job_id: "728c67d8-37b6-4ef0-9c5a-16150fb1f1b3",

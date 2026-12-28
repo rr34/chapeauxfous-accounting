@@ -32,6 +32,8 @@ export const transactionImportCanonicalJsonSchema = Object.freeze({
   ],
   properties: {
     transaction_external_id: { type: "string", minLength: 1, maxLength: 128 },
+    source_at: { description: "Exact UTC instant for this posting, independent of the accounting date.",
+      type: ["string", "null"], pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$" },
     line_external_id: { type: ["string", "null"], minLength: 1, maxLength: 128 },
     transaction_date: { type: "string", format: "date", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
     transaction_at: { description: "Optional exact source UTC instant, stored separately from the accounting date. Null means only the accounting date is known; rate lookup then uses midnight UTC on that date.",
@@ -61,6 +63,19 @@ export const transactionImportCanonicalJsonSchema = Object.freeze({
     reconciliation_state: {
       description: "Optional initial line state. Use cleared only for an exact authoritative statement line.",
       type: "string", enum: ["unreconciled", "cleared"],
+    },
+  },
+});
+
+export const anchoredImportCanonicalJsonSchema = Object.freeze({
+  ...transactionImportCanonicalJsonSchema,
+  $id: "accounting://schemas/anchored-import-record/v1",
+  title: "Canonical related-accounts import posting",
+  properties: {
+    ...transactionImportCanonicalJsonSchema.properties,
+    replace_suspense_line_id: {
+      type: ["integer", "null"], minimum: 1,
+      description: "Exact open suspense split to replace. Repeat the same ID on each record of the transaction.",
     },
   },
 });
@@ -117,7 +132,7 @@ function sourceIdentity(job, transactionExternalId, records) {
 
 const canonicalRecordFields = new Set(Object.keys(transactionImportCanonicalJsonSchema.properties));
 
-function canonicalRecordSchemaErrors(record, sourceOrdinal) {
+function canonicalRecordSchemaErrors(record, sourceOrdinal, anchored) {
   const errors = [];
   const details = { source_record_index: sourceOrdinal };
   if (record == null || typeof record !== "object" || Array.isArray(record)) return [{
@@ -125,7 +140,7 @@ function canonicalRecordSchemaErrors(record, sourceOrdinal) {
     message: "Each canonical source record must be a JSON object.",
     details,
   }];
-  const unexpected = Object.keys(record).filter((field) => !canonicalRecordFields.has(field));
+  const unexpected = Object.keys(record).filter((field) => !canonicalRecordFields.has(field) && !(anchored && field === "replace_suspense_line_id"));
   if (unexpected.length) errors.push({
     code: "UNEXPECTED_CANONICAL_FIELDS",
     message: "The canonical record contains fields outside the authoritative JSON Schema.",
@@ -151,10 +166,17 @@ function canonicalRecordSchemaErrors(record, sourceOrdinal) {
     if (pattern && !pattern.test(value)) errors.push({ code: "INVALID_CANONICAL_FIELD_FORMAT",
       message: `${field} has an invalid format.`, details: { ...details, field } });
   };
+  if (anchored && record.replace_suspense_line_id != null
+    && (!Number.isSafeInteger(record.replace_suspense_line_id) || record.replace_suspense_line_id < 1)) {
+    errors.push({ code: "INVALID_SUSPENSE_LINE_ID", message: "replace_suspense_line_id must be a positive integer.",
+      details: { ...details, field: "replace_suspense_line_id" } });
+  }
   stringField("transaction_external_id", { required: true, minimum: 1, maximum: 128 });
   stringField("line_external_id", { nullable: true, minimum: 1, maximum: 128 });
   stringField("transaction_date", { required: true, maximum: 10, pattern: /^\d{4}-\d{2}-\d{2}$/ });
   stringField("transaction_at", { nullable: true, maximum: 24,
+    pattern: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/ });
+  stringField("source_at", { nullable: true, maximum: 24,
     pattern: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/ });
   stringField("description", { nullable: true, maximum: 16000 });
   stringField("valuation_currency_code", { required: true, minimum: 1, maximum: 50 });
@@ -182,7 +204,7 @@ function canonicalRecordSchemaErrors(record, sourceOrdinal) {
   return errors;
 }
 
-export function groupCanonicalTransactionRecords(records) {
+export function groupCanonicalTransactionRecords(records, { anchored = false } = {}) {
   const groups = new Map();
   records.forEach((record, sourceOrdinal) => {
     const externalId = String(record?.transaction_external_id ?? "").trim();
@@ -193,7 +215,7 @@ export function groupCanonicalTransactionRecords(records) {
         ? record
         : { ...record, transaction_external_id: externalId },
       recordObject: record == null || typeof record !== "object" || Array.isArray(record) ? {} : record,
-      schemaErrors: canonicalRecordSchemaErrors(record, sourceOrdinal),
+      schemaErrors: canonicalRecordSchemaErrors(record, sourceOrdinal, anchored),
     });
   });
   return [...groups.entries()].map(([externalId, groupedRecords]) => {
@@ -203,7 +225,7 @@ export function groupCanonicalTransactionRecords(records) {
     const errors = groupedRecords.flatMap(({ schemaErrors }) => schemaErrors);
     if (!externalId) errors.push({ code: "TRANSACTION_EXTERNAL_ID_REQUIRED", message: "transaction_external_id is required." });
     for (const field of ["transaction_date", "transaction_at", "description", "valuation_currency_code",
-      "fee_account_full_name"]) {
+      "fee_account_full_name", ...(anchored ? ["replace_suspense_line_id"] : [])]) {
       const values = new Set(recordObjects.map((record) => JSON.stringify(record[field] ?? null)));
       if (values.size > 1) errors.push({
         code: "INCONSISTENT_TRANSACTION_CONTEXT",
@@ -217,6 +239,7 @@ export function groupCanonicalTransactionRecords(records) {
       errors,
       transaction: {
         externalId,
+        ...(anchored ? { replaceSuspenseLineId: first?.replace_suspense_line_id } : {}),
         transactionDate: first?.transaction_date,
         transactionAt: first?.transaction_at ?? null,
         description: first?.description ?? null,
@@ -224,6 +247,7 @@ export function groupCanonicalTransactionRecords(records) {
         feeAccountFullName: first?.fee_account_full_name ?? null,
         lineItems: recordObjects.map((record) => ({
           externalId: record.line_external_id ?? null,
+          sourceAt: record.source_at,
           accountFullName: record.account_full_name,
           amountDecimal: record.amount_decimal,
           valueDecimal: record.value_decimal,

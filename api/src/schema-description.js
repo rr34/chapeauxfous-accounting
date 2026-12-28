@@ -2,7 +2,7 @@ export const accountingStorageTables = Object.freeze([
   "accounting_invoices", "accounting_invoice_payments", "accounting_stripe_accounts",
   "account_balance_assertions", "accounting_import_plans", "accounting_schema_metadata",
   "accounting_transaction_import_items", "accounting_transaction_import_jobs", "accounting_transaction_import_requests",
-  "accounting_transaction_merges", "accounting_evidence_files", "accounting_statement_import_jobs",
+  "accounting_transaction_merges", "accounting_anchored_import_matches", "accounting_evidence_files", "accounting_statement_import_jobs",
   "line_item_evidence_links", "balance_assertion_evidence_links", "accounts", "api_tokens", "currencies",
   "line_items", "lineitems_tags_join", "people2_people", "tags", "transactions", "xrates", "xrate_sources",
 ]);

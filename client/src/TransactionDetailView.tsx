@@ -4,9 +4,9 @@ import type { TransactionDetail } from "./types";
 
 type DetailLine = TransactionDetail["lineItems"][number];
 export type DisplayLine = Pick<DetailLine, "id" | "accountId" | "accountName" | "amountUnits" | "memo" | "scale" | "currencyCode">
-  & Partial<Pick<DetailLine, "tags">>;
+  & Partial<Pick<DetailLine, "tags" | "sourceAt">>;
 export type DisplayTransaction = Pick<TransactionDetail, "date" | "description">
-  & Partial<Pick<TransactionDetail, "state" | "transactionAt" | "mergedTransactions">> & { lineItems: DisplayLine[] };
+  & Partial<Pick<TransactionDetail, "state" | "mergedTransactions">> & { lineItems: DisplayLine[] };
 
 export function TransactionLineQuestion({ line }: { line: DisplayLine }) {
   const questionTags = line.tags?.filter((tag) => tag.key.startsWith("accounting.question.")) ?? [];
@@ -25,7 +25,6 @@ export default function TransactionDetailView({ transaction, headerActions, head
     <div className="detail-title"><div>
       <h3>{transaction.description || "Untitled transaction"}</h3>
       <p>{transaction.date}{transaction.state ? ` · ${transaction.state}` : ""}</p>
-      {transaction.transactionAt && <p>Source time (UTC): {transaction.transactionAt}</p>}
     </div>{headerActions}</div>
     {headerContent}
     {Boolean(transaction.mergedTransactions?.length) && <details className="transaction-merge-provenance">
@@ -38,6 +37,7 @@ export default function TransactionDetailView({ transaction, headerActions, head
     </details>}
     {transaction.lineItems.map((line) => <div className="detail-line" key={line.id}>
         <div><strong>{line.accountName}</strong><small>{line.memo}</small>
+          {line.sourceAt && <small>Source time (UTC) · {line.sourceAt}</small>}
           {lineDetails?.(line)}
           <TransactionLineQuestion line={line} />
         </div>
