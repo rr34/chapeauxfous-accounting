@@ -11,6 +11,7 @@ process.env.MYSQL_DATABASE = "accounting_test";
 const { createAccountingMcpServer } = await import("../src/mcp.js");
 
 const jobId = "4f876031-4622-4a28-8874-c86b286442a3";
+const previewRevision = "4c14e94c-7ed9-4922-9752-aa2fc85669b4";
 const artifactId = "f47d345c-6c6f-4d9e-98e9-da6210cc1340";
 
 function job(status, { matchedCount = 0, itemCount = 0 } = {}) {
@@ -24,6 +25,7 @@ function job(status, { matchedCount = 0, itemCount = 0 } = {}) {
       currencyId: 1, currencyCode: "USD", scale: 2,
     },
     targetCount: 2, matchedCount, unmatchedCount: 2 - matchedCount, itemCount,
+    previewRevision: status === "preview_ready" || status === "committed" ? previewRevision : null,
     canonicalArtifactId: status === "preview_ready" || status === "committed" ? artifactId : null,
     createdAt: "2026-11-17T12:00:00.000Z", updatedAt: "2026-11-17T12:05:00.000Z",
     committedAt: status === "committed" ? "2026-11-17T12:05:00.000Z" : null,
@@ -68,7 +70,8 @@ test("purchase evidence MCP preserves exact targets, previews tax allocation, an
         submittedRecords = input.records;
         return job("preview_ready", { matchedCount: 1, itemCount: 1 });
       },
-      async commitPurchaseEvidenceJob() {
+      async commitPurchaseEvidenceJob(input) {
+        assert.equal(input.previewRevision, previewRevision);
         return { job: job("committed", { matchedCount: 1, itemCount: 1 }), changed: true,
           matchedChargeCount: 1, createdLineCount: 0, resultingItemCount: 1 };
       },
@@ -98,12 +101,12 @@ test("purchase evidence MCP preserves exact targets, previews tax allocation, an
     assert.equal(boundArtifact.importJobId, jobId);
     assert.equal(previewed.structuredContent.status, "ready");
     assert.deepEqual(previewed.structuredContent.nextAction.onApproval, {
-      tool: "commit_purchase_evidence_job", arguments: { purchase_evidence_job_id: jobId },
+      tool: "commit_purchase_evidence_job", arguments: { purchase_evidence_job_id: jobId, preview_revision: previewRevision },
     });
     assert.match(previewed.structuredContent.nextAction.instruction, /1 matched receipt charge.*1 final-cost item split/);
 
     const committed = await client.callTool({ name: "commit_purchase_evidence_job",
-      arguments: { purchase_evidence_job_id: jobId } });
+      arguments: { purchase_evidence_job_id: jobId, preview_revision: previewRevision } });
     assert.equal(committed.structuredContent.job.status, "committed");
     assert.match(committed.structuredContent.completionNote, /appear in the suspense register/);
 

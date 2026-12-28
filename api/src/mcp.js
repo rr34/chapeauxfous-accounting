@@ -1581,7 +1581,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     }),
     targetCount: z.number().int().positive(), matchedCount: z.number().int().nonnegative(),
     unmatchedCount: z.number().int().nonnegative(), itemCount: z.number().int().nonnegative(),
-    canonicalArtifactId: z.string().uuid().nullable(), createdAt: z.string().min(1),
+    canonicalArtifactId: z.string().uuid().nullable(), previewRevision: z.string().uuid().nullable(), createdAt: z.string().min(1),
     updatedAt: z.string().min(1), committedAt: z.string().nullable(), copiedPrompt: z.string().min(1),
   });
   const purchaseEvidenceJobObjectOutput = successOutputSchema({
@@ -1606,7 +1606,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   const confirmationActionSchema = z.object({
     type: z.literal("request_user_confirmation"), instruction: z.string().min(1),
     onApproval: z.object({ tool: z.literal("commit_purchase_evidence_job"),
-      arguments: z.object({ purchase_evidence_job_id: z.string().uuid() }) }),
+      arguments: z.object({ purchase_evidence_job_id: z.string().uuid(), preview_revision: z.string().uuid() }) }),
   });
   const purchaseEvidencePreviewOutput = successOutputSchema({
     job: purchaseEvidenceJobSchema, nextAction: confirmationActionSchema,
@@ -3026,13 +3026,14 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     await accounting.bindArtifactToImportJob({ artifactRoot, personId, artifactId: artifact_id,
       importJobId: purchase_evidence_job_id });
     const job = await accounting.submitPurchaseEvidencePreview({ pool, personId,
-      purchaseEvidenceJobId: purchase_evidence_job_id, canonicalArtifactId: artifact_id, records: parsed.data });
+      purchaseEvidenceJobId: purchase_evidence_job_id, canonicalArtifactId: artifact_id,
+      artifactSha256: createHash("sha256").update(uploaded.bytes).digest("hex"), records: parsed.data });
     const instruction = `Apply ${job.matchedCount} matched receipt charge${job.matchedCount === 1 ? "" : "s"} as ${job.itemCount} final-cost item split${job.itemCount === 1 ? "" : "s"} in ${job.suspenseAccount.displayName}, while leaving ${job.unmatchedCount} unmatched selected charge${job.unmatchedCount === 1 ? "" : "s"} unchanged?`;
     return {
       status: "ready", job,
       nextAction: { type: "request_user_confirmation", instruction,
         onApproval: { tool: "commit_purchase_evidence_job",
-          arguments: { purchase_evidence_job_id } } },
+          arguments: { purchase_evidence_job_id, preview_revision: job.previewRevision } } },
       effectReceipt: effectReceipt("submit_purchase_evidence_job_artifact",
         { purchase_evidence_job_id, artifact_id }, "created", [
           { type: "purchase_evidence_job", id: purchase_evidence_job_id },
@@ -3042,8 +3043,11 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
 
   registerTool("commit_purchase_evidence_job", {
     title: "Apply purchase evidence item splits",
-    description: "Commit the exact prepared purchase-evidence preview after the user approves its provider-written confirmation. Accounting retains each original transaction, replaces only its matched suspense posting with final-cost item postings that include allocated tax and adjustments and sum exactly to the original amount and value, opens one classification question per item, and leaves unmatched selected charges unchanged.",
-    inputSchema: { purchase_evidence_job_id: z.string().trim().uuid() },
+    description: "Commit the exact prepared purchase-evidence preview after the user approves its provider-written confirmation. Accounting retains each original transaction, replaces only its matched suspense posting with final-cost item postings that include allocated tax and adjustments and sum exactly to the original amount and value, opens one classification question per item, saves the receipt breakdown as linked evidence, and leaves unmatched selected charges unchanged.",
+    inputSchema: {
+      purchase_evidence_job_id: z.string().trim().uuid(),
+      preview_revision: z.string().trim().uuid().describe("Exact revision returned in the approved preview's nextAction."),
+    },
     outputSchema: purchaseEvidenceCommitOutput,
     annotations: idempotentWrite,
     _meta: toolMetadata("accounting.transactions", {
@@ -3051,15 +3055,15 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       objectInputs: [{ path: "/purchase_evidence_job_id",
         objectType: "accounting.purchase_evidence_job", value: "id" }],
     }),
-  }, async ({ purchase_evidence_job_id }) => safeToolResult(async () => {
-    const committed = await accounting.commitPurchaseEvidenceJob({ pool, personId,
-      purchaseEvidenceJobId: purchase_evidence_job_id });
+  }, async ({ purchase_evidence_job_id, preview_revision }) => safeToolResult(async () => {
+    const committed = await accounting.commitPurchaseEvidenceJob({ pool, personId, artifactRoot, evidenceRoot,
+      purchaseEvidenceJobId: purchase_evidence_job_id, previewRevision: preview_revision });
     return {
       ...committed,
       completionNote: committed.changed
         ? `${committed.matchedChargeCount} matched charge${committed.matchedChargeCount === 1 ? "" : "s"} now appear in the suspense register as ${committed.resultingItemCount} separate final-cost purchase questions. ${committed.job.unmatchedCount} unmatched selected charge${committed.job.unmatchedCount === 1 ? "" : "s"} remain unchanged.`
         : "This purchase-evidence preview was already committed; no ledger data changed.",
-      effectReceipt: effectReceipt("commit_purchase_evidence_job", { purchase_evidence_job_id },
+      effectReceipt: effectReceipt("commit_purchase_evidence_job", { purchase_evidence_job_id, preview_revision },
         committed.changed ? "committed" : "unchanged", [
           { type: "purchase_evidence_job", id: purchase_evidence_job_id },
         ]),

@@ -1,6 +1,9 @@
 import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { withPoolTransaction } from "./db.js";
+import { parseCanonicalStatementArtifact, readCompleteArtifact } from "./artifact-upload.js";
+import { pruneOwnerAccountingImportPlans } from "./import-plan-retention.js";
+import { storeAccountingEvidence } from "./statement-import-jobs.js";
 import { attachTags, validateTransaction } from "./accounting.js";
 import { accountingQuestionTagKeys, accountingQuestionTags } from "./accounting-questions.js";
 import {
@@ -156,30 +159,70 @@ function copiedPrompt(id) {
   ].join("\n");
 }
 
-const jobBaseSelect = `
-  SELECT pej.purchase_evidence_job_id, pej.suspense_account_id, pej.currency_id, pej.job_status,
-         pej.canonical_artifact_id, pej.created_at, pej.updated_at, pej.committed_at,
-         a.AccountName, c.CurrencyAbbreviation, c.scale
-    FROM accounting_purchase_evidence_jobs pej
-    JOIN accounts a ON a.account_id = pej.suspense_account_id AND a.owner_person_id = pej.owner_person_id
-    JOIN currencies c ON c.currency_id = pej.currency_id`;
+const planSelect = (includePayload = false) => `
+  SELECT ${includePayload ? "p.payload_json, p.payload_sha256," : ""}
+         p.import_plan_id AS purchase_evidence_job_id,
+         p.summary_json, p.created_at, p.committed_at,
+         a.account_id AS suspense_account_id, a.account_currency_id AS currency_id, a.AccountName,
+         c.CurrencyAbbreviation, c.scale
+    FROM accounting_import_plans p
+    JOIN accounts a ON a.account_id = JSON_VALUE(p.summary_json, '$.accountId')
+                   AND a.owner_person_id = p.owner_person_id
+    JOIN currencies c ON c.currency_id = a.account_currency_id
+   WHERE p.owner_person_id = ? AND p.import_kind = 'purchase_evidence'
+     AND (p.plan_status = 'committed' OR (p.plan_status = 'ready' AND p.expires_at > UTC_TIMESTAMP(6)))`;
 
-const jobSelect = `
-  SELECT pej.purchase_evidence_job_id, pej.suspense_account_id, pej.currency_id, pej.job_status,
-         pej.canonical_artifact_id, pej.created_at, pej.updated_at, pej.committed_at,
-         a.AccountName, c.CurrencyAbbreviation, c.scale,
-         COUNT(DISTINCT pejl.line_item_id) AS target_count,
-         COUNT(DISTINCT per.purchase_evidence_record_id) AS matched_count,
-         COUNT(DISTINCT pei.purchase_evidence_item_id) AS item_count
-    FROM accounting_purchase_evidence_jobs pej
-    JOIN accounts a ON a.account_id = pej.suspense_account_id AND a.owner_person_id = pej.owner_person_id
-    JOIN currencies c ON c.currency_id = pej.currency_id
-    JOIN accounting_purchase_evidence_job_lines pejl
-      ON pejl.purchase_evidence_job_id = pej.purchase_evidence_job_id
-    LEFT JOIN accounting_purchase_evidence_records per
-      ON per.purchase_evidence_job_id = pej.purchase_evidence_job_id
-    LEFT JOIN accounting_purchase_evidence_items pei
-      ON pei.purchase_evidence_record_id = per.purchase_evidence_record_id`;
+function payloadDigest(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function expandPlan(row, includePayload = false) {
+  const summary = JSON.parse(row.summary_json);
+  const result = { ...row, ...summary };
+  if (includePayload) {
+    if (payloadDigest(row.payload_json) !== row.payload_sha256) throw purchaseError(
+      "The saved purchase-evidence plan failed its integrity check.", "PURCHASE_EVIDENCE_PLAN_INVALID", undefined, 409);
+    result.payload = JSON.parse(row.payload_json);
+  }
+  return result;
+}
+
+async function savePlan(connection, personId, row, payload, status, canonicalArtifactId = null) {
+  const payloadJson = JSON.stringify(payload);
+  const committed = status === "committed";
+  const [[clock]] = await connection.query("SELECT UTC_TIMESTAMP(6) AS updated_at");
+  const summary = {
+    accountId: Number(row.suspense_account_id), job_status: status, canonical_artifact_id: canonicalArtifactId,
+    updated_at: String(clock.updated_at), target_count: payload.targets.length, preview_revision: payload.previewRevision ?? null,
+    matched_count: payload.purchases.length,
+    item_count: payload.purchases.reduce((count, purchase) => count + purchase.itemCount, 0),
+  };
+  await connection.query(
+    `UPDATE accounting_import_plans
+        SET payload_json = ?, payload_sha256 = ?, preview_sha256 = ?, summary_json = ?,
+            plan_status = ?, committed_at = IF(?, UTC_TIMESTAMP(6), NULL)
+      WHERE import_plan_id = ? AND owner_person_id = ? AND import_kind = 'purchase_evidence'`,
+    [payloadJson, payloadDigest(payloadJson), payload.artifactSha256 ?? payloadDigest("[]"),
+      JSON.stringify(summary), committed ? "committed" : "ready", committed,
+      row.purchase_evidence_job_id, ownerId(personId)],
+  );
+}
+
+// Call after locking the selected ledger lines so concurrent jobs cannot claim the same posting.
+export async function findActivePurchaseEvidenceSelections(connection, personId, accountId, lineItemIds) {
+  const [rows] = await connection.query(
+    `SELECT import_plan_id, payload_json
+       FROM accounting_import_plans
+      WHERE owner_person_id = ? AND import_kind = 'purchase_evidence' AND plan_status = 'ready'
+        AND expires_at > UTC_TIMESTAMP(6) AND JSON_VALUE(summary_json, '$.accountId') = ?
+      FOR UPDATE`,
+    [ownerId(personId), accountId],
+  );
+  const selected = new Set(lineItemIds);
+  return rows.flatMap((row) => JSON.parse(row.payload_json).targets
+    .filter((target) => selected.has(target.lineItemId))
+    .map((target) => ({ lineItemId: target.lineItemId, jobId: String(row.import_plan_id) })));
+}
 
 function jobValue(row) {
   const id = String(row.purchase_evidence_job_id);
@@ -200,7 +243,7 @@ function jobValue(row) {
     },
     targetCount, matchedCount, unmatchedCount: targetCount - matchedCount,
     itemCount: Number(row.item_count),
-    canonicalArtifactId: row.canonical_artifact_id == null ? null : String(row.canonical_artifact_id),
+    canonicalArtifactId: row.canonical_artifact_id ?? null, previewRevision: row.preview_revision ?? null,
     createdAt: String(row.created_at), updatedAt: String(row.updated_at),
     committedAt: row.committed_at == null ? null : String(row.committed_at),
     copiedPrompt: copiedPrompt(id),
@@ -208,164 +251,56 @@ function jobValue(row) {
 }
 
 async function loadJob(connection, personId, purchaseEvidenceJobId, { lock = false } = {}) {
-  const id = jobId(purchaseEvidenceJobId);
-  const [rows] = await connection.query(
-    `${jobBaseSelect}
-      WHERE pej.purchase_evidence_job_id = ? AND pej.owner_person_id = ?${lock ? " FOR UPDATE" : ""}`,
-    [id, ownerId(personId)],
+  const [[row]] = await connection.query(
+    `${planSelect(true)} AND p.import_plan_id = ?${lock ? " FOR UPDATE" : ""}`,
+    [ownerId(personId), jobId(purchaseEvidenceJobId)],
   );
-  if (!rows.length) throw purchaseError("Purchase-evidence job not found.",
+  if (!row) throw purchaseError("Purchase-evidence job not found or expired.",
     "PURCHASE_EVIDENCE_JOB_NOT_FOUND", undefined, 404);
-  const [counts] = await connection.query(
-    `SELECT COUNT(DISTINCT pejl.line_item_id) AS target_count,
-            COUNT(DISTINCT per.purchase_evidence_record_id) AS matched_count,
-            COUNT(DISTINCT pei.purchase_evidence_item_id) AS item_count
-       FROM accounting_purchase_evidence_job_lines pejl
-       LEFT JOIN accounting_purchase_evidence_records per
-         ON per.purchase_evidence_job_id = pejl.purchase_evidence_job_id
-       LEFT JOIN accounting_purchase_evidence_items pei
-         ON pei.purchase_evidence_record_id = per.purchase_evidence_record_id
-      WHERE pejl.purchase_evidence_job_id = ?`,
-    [id],
-  );
-  return { ...rows[0], ...counts[0] };
-}
-
-async function loadPurchaseEvidencePreview(connection, personId, purchaseEvidenceJobId) {
-  const [records] = await connection.query(
-    `SELECT per.purchase_evidence_record_id, per.target_line_item_id, per.merchant,
-            per.purchase_date, per.charge_amount_units, per.receipt_tax_amount_units,
-            t.TransactionDate, t.description AS transaction_description
-       FROM accounting_purchase_evidence_records per
-       JOIN accounting_purchase_evidence_jobs pej
-         ON pej.purchase_evidence_job_id = per.purchase_evidence_job_id
-       JOIN line_items li ON li.line_item_id = per.target_line_item_id
-       JOIN transactions t ON t.transaction_id = li.transaction_id
-      WHERE per.purchase_evidence_job_id = ? AND pej.owner_person_id = ?
-      ORDER BY t.TransactionDate, per.target_line_item_id`,
-    [jobId(purchaseEvidenceJobId), ownerId(personId)],
-  );
-  if (!records.length) return [];
-  const recordIds = records.map((record) => Number(record.purchase_evidence_record_id));
-  const placeholders = recordIds.map(() => "?").join(", ");
-  const [items] = await connection.query(
-    `SELECT purchase_evidence_record_id, purchase_evidence_item_id, item_ordinal, source_item_id,
-            description, quantity_decimal, source_pre_tax_amount_units,
-            allocated_tax_amount_units, allocated_adjustment_amount_units,
-            final_amount_units, resulting_line_item_id
-       FROM accounting_purchase_evidence_items
-      WHERE purchase_evidence_record_id IN (${placeholders})
-      ORDER BY purchase_evidence_record_id, item_ordinal`,
-    recordIds,
-  );
-  const [sources] = await connection.query(
-    `SELECT purchase_evidence_record_id, source_kind, source_ref, source_record_id, display_name
-       FROM accounting_purchase_evidence_sources
-      WHERE purchase_evidence_record_id IN (${placeholders})
-      ORDER BY purchase_evidence_record_id, source_ordinal`,
-    recordIds,
-  );
-  const [adjustments] = await connection.query(
-    `SELECT purchase_evidence_record_id, adjustment_kind, description, source_amount_units
-       FROM accounting_purchase_evidence_adjustments
-      WHERE purchase_evidence_record_id IN (${placeholders})
-      ORDER BY purchase_evidence_record_id, adjustment_ordinal`,
-    recordIds,
-  );
-  const itemsByRecord = new Map();
-  for (const item of items) {
-    const id = Number(item.purchase_evidence_record_id);
-    const values = itemsByRecord.get(id) ?? [];
-    values.push({
-      purchaseEvidenceItemId: Number(item.purchase_evidence_item_id),
-      sourceItemId: item.source_item_id == null ? null : String(item.source_item_id),
-      description: String(item.description),
-      quantityDecimal: item.quantity_decimal == null ? null : String(item.quantity_decimal),
-      preTaxAmountUnits: String(item.source_pre_tax_amount_units),
-      allocatedTaxAmountUnits: String(item.allocated_tax_amount_units),
-      allocatedAdjustmentAmountUnits: String(item.allocated_adjustment_amount_units),
-      finalAmountUnits: String(item.final_amount_units),
-      resultingLineItemId: item.resulting_line_item_id == null ? null : Number(item.resulting_line_item_id),
-    });
-    itemsByRecord.set(id, values);
-  }
-  const sourcesByRecord = new Map();
-  for (const source of sources) {
-    const id = Number(source.purchase_evidence_record_id);
-    const values = sourcesByRecord.get(id) ?? [];
-    values.push({ kind: String(source.source_kind), sourceRef: String(source.source_ref),
-      sourceRecordId: source.source_record_id == null ? null : String(source.source_record_id),
-      displayName: source.display_name == null ? null : String(source.display_name) });
-    sourcesByRecord.set(id, values);
-  }
-  const adjustmentsByRecord = new Map();
-  for (const adjustment of adjustments) {
-    const id = Number(adjustment.purchase_evidence_record_id);
-    const values = adjustmentsByRecord.get(id) ?? [];
-    values.push({ kind: String(adjustment.adjustment_kind), description: String(adjustment.description),
-      amountUnits: String(adjustment.source_amount_units) });
-    adjustmentsByRecord.set(id, values);
-  }
-  return records.map((record) => ({
-    targetLineItemId: Number(record.target_line_item_id),
-    transactionDate: String(record.TransactionDate),
-    transactionDescription: record.transaction_description == null ? null : String(record.transaction_description),
-    merchant: record.merchant == null ? null : String(record.merchant),
-    purchaseDate: record.purchase_date == null ? null : String(record.purchase_date),
-    chargeAmountUnits: String(record.charge_amount_units),
-    taxAmountUnits: String(record.receipt_tax_amount_units),
-    sources: sourcesByRecord.get(Number(record.purchase_evidence_record_id)) ?? [],
-    adjustments: adjustmentsByRecord.get(Number(record.purchase_evidence_record_id)) ?? [],
-    items: itemsByRecord.get(Number(record.purchase_evidence_record_id)) ?? [],
-  }));
+  return expandPlan(row, true);
 }
 
 export async function getPurchaseEvidenceJob({
-  pool, personId, purchaseEvidenceJobId, includePreview = false,
+  pool, personId, purchaseEvidenceJobId, includePreview = false, artifactRoot,
 }) {
-  const job = jobValue(await loadJob(pool, personId, purchaseEvidenceJobId));
-  return includePreview ? { ...job, previewPurchases: await loadPurchaseEvidencePreview(
-    pool, personId, purchaseEvidenceJobId) } : job;
+  const row = await loadJob(pool, personId, purchaseEvidenceJobId);
+  if (!includePreview) return jobValue(row);
+  if (!row.payload.purchases.length) return { ...jobValue(row), previewPurchases: [] };
+  const ids = row.payload.purchases.map((purchase) => purchase.targetLineItemId);
+  const [rows] = await pool.query(
+    `SELECT li.line_item_id, t.TransactionDate, t.description
+       FROM line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
+      WHERE t.owner_person_id = ? AND li.line_item_id IN (${ids.map(() => "?").join(", ")})`,
+    [ownerId(personId), ...ids],
+  );
+  const postings = new Map(rows.map((posting) => [Number(posting.line_item_id), posting]));
+  return { ...jobValue(row), previewPurchases: await readSavedPurchases(row, postings, personId, artifactRoot) };
 }
 
 export async function listPurchaseEvidenceJobs({ pool, personId, accountId = null, limit = 25 }) {
-  const clauses = ["pej.owner_person_id = ?"];
-  const params = [ownerId(personId)];
-  if (accountId != null) { clauses.push("pej.suspense_account_id = ?"); params.push(positiveId(accountId, "Account ID")); }
   const resolvedLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+  const accountFilter = accountId == null ? [] : [positiveId(accountId, "Account ID")];
   const [rows] = await pool.query(
-    `${jobSelect} WHERE ${clauses.join(" AND ")}
-      GROUP BY pej.purchase_evidence_job_id, pej.suspense_account_id, pej.currency_id, pej.job_status,
-               pej.canonical_artifact_id, pej.created_at, pej.updated_at, pej.committed_at,
-               a.AccountName, c.CurrencyAbbreviation, c.scale
-      ORDER BY pej.updated_at DESC, pej.purchase_evidence_job_id DESC LIMIT ?`,
-    [...params, resolvedLimit],
+    `${planSelect()}${accountFilter.length ? " AND a.account_id = ?" : ""}
+      ORDER BY JSON_VALUE(p.summary_json, '$.updated_at') DESC, p.import_plan_id DESC LIMIT ?`,
+    [ownerId(personId), ...accountFilter, resolvedLimit],
   );
-  return rows.map(jobValue);
+  return rows.map((row) => jobValue(expandPlan(row)));
 }
 
 export async function listPurchaseEvidenceJobObjectsPage(pool, personId, {
   limit = 100, cursor = null, purchaseEvidenceJobId = null,
 } = {}) {
-  const clauses = ["pej.owner_person_id = ?"];
-  const params = [ownerId(personId)];
-  if (purchaseEvidenceJobId != null) {
-    if (cursor != null) throw purchaseError("An exact job ID cannot be combined with a cursor.",
-      "INVALID_PURCHASE_EVIDENCE_JOB_FILTER");
-    clauses.push("pej.purchase_evidence_job_id = ?"); params.push(jobId(purchaseEvidenceJobId));
-  } else if (cursor != null) {
-    clauses.push("pej.purchase_evidence_job_id < ?"); params.push(jobId(cursor));
-  }
+  if (purchaseEvidenceJobId != null && cursor != null) throw purchaseError(
+    "An exact job ID cannot be combined with a cursor.", "INVALID_PURCHASE_EVIDENCE_JOB_FILTER");
   const resolvedLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const id = purchaseEvidenceJobId ?? cursor;
   const [rows] = await pool.query(
-    `${jobSelect} WHERE ${clauses.join(" AND ")}
-      GROUP BY pej.purchase_evidence_job_id, pej.suspense_account_id, pej.currency_id, pej.job_status,
-               pej.canonical_artifact_id, pej.created_at, pej.updated_at, pej.committed_at,
-               a.AccountName, c.CurrencyAbbreviation, c.scale
-      ORDER BY pej.purchase_evidence_job_id DESC LIMIT ?`,
-    [...params, resolvedLimit + 1],
+    `${planSelect()}${id == null ? "" : purchaseEvidenceJobId == null ? " AND p.import_plan_id < ?" : " AND p.import_plan_id = ?"}
+      ORDER BY p.import_plan_id DESC LIMIT ?`,
+    [ownerId(personId), ...(id == null ? [] : [jobId(id)]), resolvedLimit + 1],
   );
-  const objects = rows.slice(0, resolvedLimit).map(jobValue);
+  const objects = rows.slice(0, resolvedLimit).map((row) => jobValue(expandPlan(row)));
   return { objects, nextCursor: rows.length > resolvedLimit ? objects.at(-1).id : null };
 }
 
@@ -382,7 +317,9 @@ export async function createPurchaseEvidenceJob({ pool, personId, lineItemIds })
     const placeholders = ids.map(() => "?").join(", ");
     const [rows] = await connection.query(
       `SELECT li.line_item_id, li.account_id, ${signedPostingAmount("li")} AS amount_units, li.reconciliation_state,
-              a.account_currency_id, a.is_suspense, a.is_placeholder, a.archived_at, t.TransactionState,
+              a.account_currency_id, a.is_suspense, a.is_placeholder, a.archived_at, t.TransactionState, c.scale,
+              EXISTS (SELECT 1 FROM line_item_evidence_links e WHERE e.line_item_id = li.line_item_id
+                AND e.evidence_role = 'purchase_breakdown') AS has_purchase_breakdown,
               EXISTS (
                 SELECT 1 FROM lineitems_tags_join tagged
                 JOIN tags tag ON tag.tag_id = tagged.tag_id
@@ -391,6 +328,7 @@ export async function createPurchaseEvidenceJob({ pool, personId, lineItemIds })
          FROM line_items li
          JOIN transactions t ON t.transaction_id = li.transaction_id
          JOIN accounts a ON a.account_id = li.account_id
+         JOIN currencies c ON c.currency_id = a.account_currency_id
         WHERE t.owner_person_id = ? AND li.line_item_id IN (${placeholders})
         ORDER BY li.line_item_id FOR UPDATE`,
       [ownerId(personId), accountingQuestionTagKeys.status, ownerId(personId), ...ids],
@@ -408,89 +346,89 @@ export async function createPurchaseEvidenceJob({ pool, personId, lineItemIds })
       throw purchaseError("Every selected posting must be an open, unreconciled, posted suspense question.",
         "PURCHASE_EVIDENCE_TARGET_NOT_OPEN", undefined, 409);
     }
-    const [activeSelections] = await connection.query(
-      `SELECT pejl.line_item_id, pej.purchase_evidence_job_id
-         FROM accounting_purchase_evidence_job_lines pejl
-         JOIN accounting_purchase_evidence_jobs pej
-           ON pej.purchase_evidence_job_id = pejl.purchase_evidence_job_id
-        WHERE pej.owner_person_id = ? AND pej.job_status <> 'committed'
-          AND pejl.line_item_id IN (${placeholders})
-        ORDER BY pejl.line_item_id FOR UPDATE`,
-      [ownerId(personId), ...ids],
-    );
+    const accountId = Number(rows[0].account_id);
+    const activeSelections = await findActivePurchaseEvidenceSelections(connection, personId, accountId, ids);
     if (activeSelections.length) throw purchaseError(
       "A selected suspense posting already belongs to an active purchase-evidence job.",
       "PURCHASE_EVIDENCE_TARGET_ALREADY_ACTIVE", {
-        lineItemIds: activeSelections.map((selected) => Number(selected.line_item_id)),
-        existingJobIds: [...new Set(activeSelections.map((selected) => String(selected.purchase_evidence_job_id)))],
+        lineItemIds: activeSelections.map((selected) => selected.lineItemId),
+        existingJobIds: [...new Set(activeSelections.map((selected) => selected.jobId))],
       }, 409);
+    if (rows.some((row) => Number(row.has_purchase_breakdown))) throw purchaseError(
+      "A selected posting is already an item from a receipt split.",
+      "PURCHASE_EVIDENCE_TARGET_ALREADY_SPLIT", undefined, 409);
+    await pruneOwnerAccountingImportPlans(connection, personId);
+    const payload = {
+      currencyId: Number(rows[0].account_currency_id), scale: Number(rows[0].scale),
+      targets: rows.map((row) => ({ lineItemId: Number(row.line_item_id), amountUnits: String(row.amount_units) })),
+      purchases: [],
+    };
+    const payloadJson = JSON.stringify(payload);
+    const [[clock]] = await connection.query("SELECT UTC_TIMESTAMP(6) AS updated_at");
+    const summary = {
+      accountId, job_status: "ready", canonical_artifact_id: null, updated_at: String(clock.updated_at),
+      target_count: ids.length, matched_count: 0, item_count: 0,
+    };
     await connection.query(
-      `INSERT INTO accounting_purchase_evidence_jobs
-        (purchase_evidence_job_id, owner_person_id, suspense_account_id, currency_id)
-       VALUES (?, ?, ?, ?)`,
-      [id, ownerId(personId), Number(rows[0].account_id), Number(rows[0].account_currency_id)],
-    );
-    for (const row of rows) await connection.query(
-      `INSERT INTO accounting_purchase_evidence_job_lines
-        (purchase_evidence_job_id, line_item_id, original_amount_units) VALUES (?, ?, ?)`,
-      [id, Number(row.line_item_id), String(row.amount_units)],
+      `INSERT INTO accounting_import_plans
+        (import_plan_id, owner_person_id, import_kind, plan_status, payload_json, payload_sha256,
+         preview_sha256, summary_json, expires_at)
+       VALUES (?, ?, 'purchase_evidence', 'ready', ?, ?, ?, ?, UTC_TIMESTAMP(6) + INTERVAL 30 DAY)`,
+      [id, ownerId(personId), payloadJson, payloadDigest(payloadJson), payloadDigest("[]"), JSON.stringify(summary)],
     );
   });
   return getPurchaseEvidenceJob({ pool, personId, purchaseEvidenceJobId: id });
 }
 
 export async function getPurchaseEvidenceTargets({ pool, personId, purchaseEvidenceJobId }) {
-  const id = jobId(purchaseEvidenceJobId);
-  await loadJob(pool, personId, id);
+  const plan = await loadJob(pool, personId, purchaseEvidenceJobId);
+  const targets = new Map(plan.payload.targets.map((target) => [target.lineItemId, target]));
+  const ids = [...targets.keys()];
   const [rows] = await pool.query(
-    `SELECT pejl.line_item_id, pejl.original_amount_units, li.transaction_id,
-            t.TransactionDate, t.description, c.CurrencyAbbreviation, c.scale,
+    `SELECT li.line_item_id, li.transaction_id, t.TransactionDate, t.description,
             GROUP_CONCAT(DISTINCT CASE WHEN other.account_id <> li.account_id THEN other.account_id END
               ORDER BY other.account_id SEPARATOR ',') AS counterpart_account_ids
-       FROM accounting_purchase_evidence_job_lines pejl
-       JOIN accounting_purchase_evidence_jobs pej
-         ON pej.purchase_evidence_job_id = pejl.purchase_evidence_job_id
-       JOIN line_items li ON li.line_item_id = pejl.line_item_id
-       JOIN transactions t ON t.transaction_id = li.transaction_id AND t.owner_person_id = pej.owner_person_id
-       JOIN currencies c ON c.currency_id = pej.currency_id
+       FROM line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
        LEFT JOIN line_items other ON other.transaction_id = li.transaction_id
-      WHERE pejl.purchase_evidence_job_id = ? AND pej.owner_person_id = ?
-      GROUP BY pejl.line_item_id, pejl.original_amount_units, li.transaction_id,
-               t.TransactionDate, t.description, c.CurrencyAbbreviation, c.scale
-      ORDER BY t.TransactionDate, pejl.line_item_id`,
-    [id, ownerId(personId)],
+      WHERE t.owner_person_id = ? AND li.line_item_id IN (${ids.map(() => "?").join(", ")})
+      GROUP BY li.line_item_id, li.transaction_id, t.TransactionDate, t.description
+      ORDER BY t.TransactionDate, li.line_item_id`,
+    [ownerId(personId), ...ids],
   );
+  if (rows.length !== targets.size) throw purchaseError("A selected suspense posting no longer exists.",
+    "PURCHASE_EVIDENCE_TARGET_CHANGED", undefined, 409);
   const [accounts] = await pool.query(
     "SELECT account_id, AccountName, parent_account_id FROM accounts WHERE owner_person_id = ? ORDER BY account_id",
     [ownerId(personId)],
   );
   const paths = accountPaths(accounts);
-  return rows.map((row) => ({
-    objectType: "accounting.line_item", id: Number(row.line_item_id),
-    sourceRef: `accounting://line-items/${row.line_item_id}`,
-    displayName: `${String(row.TransactionDate)} · ${String(row.description ?? "Untitled transaction")} · ${unitsToDecimal(String(row.original_amount_units), Number(row.scale))} ${String(row.CurrencyAbbreviation).trim()}`,
-    objectRole: "purchase_evidence_target",
-    lineItemId: Number(row.line_item_id), transactionId: Number(row.transaction_id),
-    transactionDate: String(row.TransactionDate), description: row.description == null ? null : String(row.description),
-    amountUnits: String(row.original_amount_units),
-    amountDecimal: unitsToDecimal(String(row.original_amount_units), Number(row.scale)),
-    absoluteChargeDecimal: unitsToDecimal(absolute(BigInt(row.original_amount_units)).toString(), Number(row.scale)),
-    currencyCode: String(row.CurrencyAbbreviation).trim(), scale: Number(row.scale),
-    counterpartAccounts: row.counterpart_account_ids == null ? []
-      : String(row.counterpart_account_ids).split(",").map((accountId) =>
-        paths.get(Number(accountId)) ?? accountId),
-  }));
+  return rows.map((row) => {
+    const amountUnits = targets.get(Number(row.line_item_id)).amountUnits;
+    const scale = plan.payload.scale;
+    const currencyCode = String(plan.CurrencyAbbreviation).trim();
+    return {
+      objectType: "accounting.line_item", id: Number(row.line_item_id),
+      sourceRef: `accounting://line-items/${row.line_item_id}`,
+      displayName: `${String(row.TransactionDate)} · ${String(row.description ?? "Untitled transaction")} · ${unitsToDecimal(amountUnits, scale)} ${currencyCode}`,
+      objectRole: "purchase_evidence_target",
+      lineItemId: Number(row.line_item_id), transactionId: Number(row.transaction_id),
+      transactionDate: String(row.TransactionDate), description: row.description == null ? null : String(row.description),
+      amountUnits,
+      amountDecimal: unitsToDecimal(amountUnits, scale),
+      absoluteChargeDecimal: unitsToDecimal(absolute(BigInt(amountUnits)).toString(), scale),
+      currencyCode, scale,
+      counterpartAccounts: row.counterpart_account_ids == null ? []
+        : String(row.counterpart_account_ids).split(",").map((accountId) =>
+          paths.get(Number(accountId)) ?? accountId),
+    };
+  });
 }
 
 export async function startPurchaseEvidenceJob({ pool, personId, purchaseEvidenceJobId }) {
   const job = await withPoolTransaction(pool, async (connection) => {
     const row = await loadJob(connection, personId, purchaseEvidenceJobId, { lock: true });
     if (row.job_status === "ready") {
-      await connection.query(
-        `UPDATE accounting_purchase_evidence_jobs SET job_status = 'processing', updated_at = UTC_TIMESTAMP(6)
-          WHERE purchase_evidence_job_id = ? AND owner_person_id = ?`,
-        [row.purchase_evidence_job_id, ownerId(personId)],
-      );
+      await savePlan(connection, personId, row, row.payload, "processing");
     } else if (row.job_status !== "processing") {
       throw purchaseError(row.job_status === "preview_ready"
         ? "This purchase-evidence job already has a pending preview."
@@ -512,16 +450,8 @@ export async function restartPurchaseEvidenceJob({ pool, personId, purchaseEvide
       "COMMITTED_PURCHASE_EVIDENCE_RESTART_FORBIDDEN", undefined, 409);
     const removedCanonicalArtifactId = row.canonical_artifact_id == null
       ? null : String(row.canonical_artifact_id);
-    await connection.query(
-      "DELETE FROM accounting_purchase_evidence_records WHERE purchase_evidence_job_id = ?",
-      [row.purchase_evidence_job_id],
-    );
-    await connection.query(
-      `UPDATE accounting_purchase_evidence_jobs
-          SET job_status = 'ready', canonical_artifact_id = NULL, updated_at = UTC_TIMESTAMP(6)
-        WHERE purchase_evidence_job_id = ? AND owner_person_id = ?`,
-      [row.purchase_evidence_job_id, ownerId(personId)],
-    );
+    const { currencyId, scale, targets } = row.payload;
+    await savePlan(connection, personId, row, { currencyId, scale, targets, purchases: [] }, "ready");
     return {
       job: await getPurchaseEvidenceJob({ pool: connection, personId,
         purchaseEvidenceJobId: row.purchase_evidence_job_id }),
@@ -597,8 +527,10 @@ export function normalizePurchaseEvidenceRecord(record, scale) {
 }
 
 export async function submitPurchaseEvidencePreview({
-  pool, personId, purchaseEvidenceJobId, canonicalArtifactId, records,
+  pool, personId, purchaseEvidenceJobId, canonicalArtifactId, artifactSha256, records,
 }) {
+  if (!/^[0-9a-f]{64}$/u.test(artifactSha256 ?? "")) throw purchaseError(
+    "The artifact checksum is missing.", "INVALID_PURCHASE_EVIDENCE_ARTIFACT");
   if (!Array.isArray(records) || records.length < 1 || records.length > PURCHASE_EVIDENCE_MAX_TARGETS) {
     throw purchaseError(`Submit between 1 and ${PURCHASE_EVIDENCE_MAX_TARGETS} matched purchase records.`,
       "INVALID_PURCHASE_EVIDENCE_BATCH");
@@ -606,7 +538,7 @@ export async function submitPurchaseEvidencePreview({
   return withPoolTransaction(pool, async (connection) => {
     const row = await loadJob(connection, personId, purchaseEvidenceJobId, { lock: true });
     if (row.job_status === "preview_ready") {
-      if (String(row.canonical_artifact_id) !== String(canonicalArtifactId)) {
+      if (row.canonical_artifact_id !== canonicalArtifactId || row.payload.artifactSha256 !== artifactSha256) {
         throw purchaseError("This job is already bound to a different purchase-evidence artifact.",
           "PURCHASE_EVIDENCE_PREVIEW_BINDING_CONFLICT", undefined, 409);
       }
@@ -615,17 +547,9 @@ export async function submitPurchaseEvidencePreview({
     }
     if (row.job_status !== "processing") throw purchaseError("Start this purchase-evidence job before submitting evidence.",
       "PURCHASE_EVIDENCE_JOB_NOT_PROCESSING", undefined, 409);
-    const [targetRows] = await connection.query(
-      `SELECT pejl.line_item_id, pejl.original_amount_units, ${signedPostingAmount("li")} AS amount_units, li.account_id,
-              li.reconciliation_state, t.TransactionState
-         FROM accounting_purchase_evidence_job_lines pejl
-         JOIN line_items li ON li.line_item_id = pejl.line_item_id
-         JOIN transactions t ON t.transaction_id = li.transaction_id
-        WHERE pejl.purchase_evidence_job_id = ? ORDER BY pejl.line_item_id FOR UPDATE`,
-      [row.purchase_evidence_job_id],
-    );
-    const targets = new Map(targetRows.map((target) => [Number(target.line_item_id), target]));
-    const normalized = records.map((record) => normalizePurchaseEvidenceRecord(record, Number(row.scale)));
+    const selectedIds = new Set(row.payload.targets.map((target) => target.lineItemId));
+    const targets = await lockPurchaseTargets(connection, personId, row.payload.targets);
+    const normalized = records.map((record) => normalizePurchaseEvidenceRecord(record, row.payload.scale));
     const itemCount = normalized.reduce((sum, record) => sum + record.items.length, 0);
     if (itemCount > PURCHASE_EVIDENCE_MAX_ITEMS) throw purchaseError(
       `A purchase-evidence preview may contain at most ${PURCHASE_EVIDENCE_MAX_ITEMS} item lines.`,
@@ -636,14 +560,9 @@ export async function submitPurchaseEvidencePreview({
     }
     for (const record of normalized) {
       const target = targets.get(record.targetLineItemId);
-      if (!target) throw purchaseError("Evidence targeted a line outside this job's exact selection.",
+      if (!selectedIds.has(record.targetLineItemId)) throw purchaseError("Evidence targeted a line outside this job's exact selection.",
         "PURCHASE_EVIDENCE_TARGET_NOT_SELECTED", { lineItemId: record.targetLineItemId });
-      if (String(target.original_amount_units) !== String(target.amount_units)
-          || Number(target.account_id) !== Number(row.suspense_account_id)
-          || target.TransactionState !== "posted" || target.reconciliation_state === "reconciled") {
-        throw purchaseError("A selected suspense posting changed after this job was created.",
-          "PURCHASE_EVIDENCE_TARGET_CHANGED", { lineItemId: record.targetLineItemId }, 409);
-      }
+      checkPurchaseTarget(row, target, record.targetLineItemId);
       if (absolute(BigInt(target.amount_units)) !== record.charge) throw purchaseError(
         "The evidence charge must exactly equal the selected suspense posting magnitude.",
         "PURCHASE_EVIDENCE_CHARGE_MISMATCH", {
@@ -651,48 +570,111 @@ export async function submitPurchaseEvidencePreview({
           receivedUnits: record.charge.toString(),
         });
     }
-    for (const record of normalized) {
-      const [inserted] = await connection.query(
-        `INSERT INTO accounting_purchase_evidence_records
-          (purchase_evidence_job_id, target_line_item_id, merchant, purchase_date,
-           charge_amount_units, receipt_tax_amount_units)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [row.purchase_evidence_job_id, record.targetLineItemId, record.merchant, record.purchaseDate,
-          record.charge.toString(), record.tax.toString()],
-      );
-      const recordId = Number(inserted.insertId);
-      for (const [index, source] of record.sources.entries()) await connection.query(
-        `INSERT INTO accounting_purchase_evidence_sources
-          (purchase_evidence_record_id, source_ordinal, source_kind, source_ref, source_record_id, display_name)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [recordId, index + 1, source.kind, source.sourceRef, source.sourceRecordId, source.displayName],
-      );
-      for (const [index, adjustment] of record.adjustments.entries()) await connection.query(
-        `INSERT INTO accounting_purchase_evidence_adjustments
-          (purchase_evidence_record_id, adjustment_ordinal, adjustment_kind, description, source_amount_units)
-         VALUES (?, ?, ?, ?, ?)`,
-        [recordId, index + 1, adjustment.kind, adjustment.description, adjustment.amount.toString()],
-      );
-      for (const [index, item] of record.items.entries()) await connection.query(
-        `INSERT INTO accounting_purchase_evidence_items
-          (purchase_evidence_record_id, item_ordinal, source_item_id, description, quantity_decimal,
-           source_pre_tax_amount_units, allocated_tax_amount_units,
-           allocated_adjustment_amount_units, final_amount_units)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [recordId, index + 1, item.sourceItemId, item.description, item.quantityDecimal,
-          item.preTax.toString(), item.allocatedTax.toString(), item.allocatedAdjustment.toString(),
-          item.finalAmount.toString()],
-      );
-    }
-    await connection.query(
-      `UPDATE accounting_purchase_evidence_jobs
-          SET job_status = 'preview_ready', canonical_artifact_id = ?, updated_at = UTC_TIMESTAMP(6)
-        WHERE purchase_evidence_job_id = ? AND owner_person_id = ?`,
-      [String(canonicalArtifactId), row.purchase_evidence_job_id, ownerId(personId)],
-    );
+    const purchases = normalized.map((record) =>
+      ({ targetLineItemId: record.targetLineItemId, itemCount: record.items.length, resultingLineItemIds: [] }));
+    await savePlan(connection, personId, row, { ...row.payload, purchases, artifactSha256, previewRevision: randomUUID() },
+      "preview_ready", canonicalArtifactId);
     return getPurchaseEvidenceJob({ pool: connection, personId,
       purchaseEvidenceJobId: row.purchase_evidence_job_id });
   });
+}
+
+async function readSavedPurchases(plan, postings, personId, artifactRoot) {
+  const uploaded = await readCompleteArtifact({ artifactRoot, personId, artifactId: plan.canonical_artifact_id });
+  if (payloadDigest(uploaded.bytes) !== plan.payload.artifactSha256) throw purchaseError(
+    "The saved purchase-evidence artifact changed after preview.", "PURCHASE_EVIDENCE_PLAN_INVALID", undefined, 409);
+  const records = parseCanonicalStatementArtifact(uploaded.bytes, uploaded.artifact.media_type);
+  const savedPurchases = new Map(plan.payload.purchases.map((purchase) => [purchase.targetLineItemId, purchase]));
+  let itemId = 0;
+  return records.map((raw) => {
+    const record = normalizePurchaseEvidenceRecord(raw, plan.payload.scale);
+    const posting = postings.get(record.targetLineItemId);
+    const saved = savedPurchases.get(record.targetLineItemId);
+    return {
+      targetLineItemId: record.targetLineItemId, merchant: record.merchant, purchaseDate: record.purchaseDate,
+      transactionDate: posting?.TransactionDate ?? "", transactionDescription: posting?.description ?? null,
+      chargeAmountUnits: record.charge.toString(), taxAmountUnits: record.tax.toString(),
+      sources: record.sources,
+      adjustments: record.adjustments.map(({ amount, ...adjustment }) =>
+        ({ ...adjustment, amountUnits: amount.toString() })),
+      items: record.items.map((item, index) => ({
+        purchaseEvidenceItemId: ++itemId, sourceItemId: item.sourceItemId,
+        description: item.description, quantityDecimal: item.quantityDecimal,
+        preTaxAmountUnits: item.preTax.toString(), allocatedTaxAmountUnits: item.allocatedTax.toString(),
+        allocatedAdjustmentAmountUnits: item.allocatedAdjustment.toString(),
+        finalAmountUnits: item.finalAmount.toString(), resultingLineItemId: saved.resultingLineItemIds[index] ?? null,
+      })),
+    };
+  }).sort((left, right) => left.transactionDate.localeCompare(right.transactionDate)
+    || left.targetLineItemId - right.targetLineItemId);
+}
+
+async function lockPurchaseTargets(connection, personId, targets) {
+  const [rows] = await connection.query(
+    `SELECT li.line_item_id, ${signedPostingAmount("li")} AS amount_units,
+            ${signedPostingValue("li")} AS value_units, li.account_id, li.transaction_id,
+            li.reconciliation_state, t.TransactionState, t.TransactionDate, t.description,
+            a.account_currency_id, a.is_suspense, c.scale,
+            EXISTS (SELECT 1 FROM lineitems_tags_join tagged JOIN tags tag ON tag.tag_id = tagged.tag_id
+                     WHERE tagged.tagged_line_item_id = li.line_item_id AND tag.owner_person_id = ?
+                       AND tag.tag_key = ? AND tag.tag_value = 'open') AS is_open
+       FROM line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
+       JOIN accounts a ON a.account_id = li.account_id AND a.owner_person_id = t.owner_person_id
+       JOIN currencies c ON c.currency_id = a.account_currency_id
+      WHERE t.owner_person_id = ? AND li.line_item_id IN (${targets.map(() => "?").join(", ")})
+      ORDER BY li.line_item_id FOR UPDATE`,
+    [ownerId(personId), accountingQuestionTagKeys.status, ownerId(personId), ...targets.map((target) => target.lineItemId)],
+  );
+  const frozenAmounts = new Map(targets.map(({ lineItemId, amountUnits }) => [lineItemId, amountUnits]));
+  return new Map(rows.map((row) => [Number(row.line_item_id), {
+    ...row, original_amount_units: frozenAmounts.get(Number(row.line_item_id)),
+  }]));
+}
+
+function checkPurchaseTarget(plan, target, lineItemId) {
+  if (!target || String(target.original_amount_units) !== String(target.amount_units)
+      || Number(target.account_id) !== Number(plan.suspense_account_id)
+      || Number(target.account_currency_id) !== plan.payload.currencyId
+      || Number(target.scale) !== plan.payload.scale
+      || !Number(target.is_suspense) || !Number(target.is_open)
+      || target.TransactionState !== "posted" || target.reconciliation_state === "reconciled") {
+    throw purchaseError("A selected suspense posting changed after this job was created.",
+      "PURCHASE_EVIDENCE_TARGET_CHANGED", { lineItemId }, 409);
+  }
+}
+
+async function linkPurchaseEvidence(connection, personId, evidenceRoot, job, purchase) {
+  const references = new Map();
+  for (const source of purchase.sources) {
+    const match = /^accounting:\/\/evidence-files\/([1-9][0-9]*)$/u.exec(source.sourceRef);
+    if (match && Number.isSafeInteger(Number(match[1]))) references.set(Number(match[1]), source.sourceRecordId);
+  }
+  const sourceIds = [...references.keys()];
+  const [sources] = sourceIds.length ? await connection.query(
+    `SELECT evidence_file_id FROM accounting_evidence_files
+      WHERE owner_person_id = ? AND evidence_file_id IN (${sourceIds.map(() => "?").join(", ")})`,
+    [personId, ...sourceIds],
+  ) : [[]];
+  const report = await storeAccountingEvidence({
+    db: connection, evidenceRoot, personId,
+    fileName: `Receipt breakdown for posting ${purchase.targetLineItemId}.json`,
+    mediaType: "text/plain",
+    bytes: Buffer.from(JSON.stringify({
+      schema: "accounting://schemas/committed-purchase-breakdown/v1",
+      currencyCode: String(job.CurrencyAbbreviation).trim(), scale: job.payload.scale, purchase,
+    }, null, 2)),
+  });
+  const fileLinks = [{ id: report.evidence_file_id, role: "purchase_breakdown", sourceRecordId: null },
+    ...sources.map(({ evidence_file_id: id }) =>
+      ({ id, role: "source_receipt", sourceRecordId: references.get(Number(id))?.slice(0, 128) ?? null }))];
+  const links = purchase.items.flatMap((item) => fileLinks.map((file) => [
+    file.id, item.resultingLineItemId, file.role,
+    file.role === "purchase_breakdown" ? String(item.purchaseEvidenceItemId) : file.sourceRecordId,
+  ]));
+  await connection.query(
+    `INSERT INTO line_item_evidence_links (evidence_file_id, line_item_id, evidence_role, source_record_id) VALUES ?`,
+    [links],
+  );
 }
 
 async function replaceQuestionTag(connection, personId, lineItemId, key, value) {
@@ -709,86 +691,66 @@ function itemQuestion(description, merchant) {
   return `Which final account should receive ${JSON.stringify(description)}${merchant ? ` from ${merchant}` : ""}? The amount includes its proportional share of receipt sales tax.`;
 }
 
-export async function commitPurchaseEvidenceJob({ pool, personId, purchaseEvidenceJobId }) {
+export async function commitPurchaseEvidenceJob({
+  pool, personId, purchaseEvidenceJobId, previewRevision, artifactRoot, evidenceRoot,
+}) {
   return withPoolTransaction(pool, async (connection) => {
     const row = await loadJob(connection, personId, purchaseEvidenceJobId, { lock: true });
+    if (!previewRevision || row.payload.previewRevision !== previewRevision) throw purchaseError(
+      "Review and approve the current purchase-evidence preview before applying item splits.",
+      "PURCHASE_EVIDENCE_PREVIEW_BINDING_CONFLICT", undefined, 409);
     if (row.job_status === "committed") return {
       job: jobValue(row), changed: false, matchedChargeCount: Number(row.matched_count),
-      createdLineCount: Math.max(0, Number(row.item_count) - Number(row.matched_count)),
+      createdLineCount: Number(row.item_count) - Number(row.matched_count),
       resultingItemCount: Number(row.item_count),
     };
     if (row.job_status !== "preview_ready") throw purchaseError("This job does not have a purchase-evidence preview to commit.",
       "PURCHASE_EVIDENCE_PREVIEW_NOT_READY", undefined, 409);
-    const [records] = await connection.query(
-      `SELECT per.purchase_evidence_record_id, per.target_line_item_id, per.merchant,
-              pejl.original_amount_units, ${signedPostingAmount("li")} AS amount_units, ${signedPostingValue("li")} AS value_units, li.account_id,
-              li.transaction_id, li.reconciliation_state, t.TransactionState
-         FROM accounting_purchase_evidence_records per
-         JOIN accounting_purchase_evidence_job_lines pejl
-           ON pejl.purchase_evidence_job_id = per.purchase_evidence_job_id
-          AND pejl.line_item_id = per.target_line_item_id
-         JOIN line_items li ON li.line_item_id = per.target_line_item_id
-         JOIN transactions t ON t.transaction_id = li.transaction_id
-        WHERE per.purchase_evidence_job_id = ? ORDER BY per.purchase_evidence_record_id FOR UPDATE`,
-      [row.purchase_evidence_job_id],
-    );
+    const { targets } = row.payload;
+    const matchedIds = new Set(row.payload.purchases.map((purchase) => purchase.targetLineItemId));
+    const postings = await lockPurchaseTargets(connection, personId,
+      targets.filter((target) => matchedIds.has(target.lineItemId)));
+    for (const id of matchedIds) checkPurchaseTarget(row, postings.get(id), id);
+    const purchases = await readSavedPurchases(row, postings, personId, artifactRoot);
     const affectedTransactions = new Set();
     let createdLineCount = 0;
-    for (const record of records) {
-      if (String(record.amount_units) !== String(record.original_amount_units)
-          || Number(record.account_id) !== Number(row.suspense_account_id)
-          || record.TransactionState !== "posted" || record.reconciliation_state === "reconciled") {
-        throw purchaseError("A selected suspense posting changed after preview.",
-          "PURCHASE_EVIDENCE_TARGET_CHANGED", { lineItemId: Number(record.target_line_item_id) }, 409);
-      }
-      const [items] = await connection.query(
-        `SELECT purchase_evidence_item_id, item_ordinal, description, final_amount_units
-           FROM accounting_purchase_evidence_items
-          WHERE purchase_evidence_record_id = ? ORDER BY item_ordinal FOR UPDATE`,
-        [record.purchase_evidence_record_id],
-      );
-      const originalAmount = BigInt(record.original_amount_units);
+    for (const purchase of purchases) {
+      const posting = postings.get(purchase.targetLineItemId);
+      const { items } = purchase;
+      const originalAmount = BigInt(posting.original_amount_units);
       const amountSign = originalAmount < 0n ? -1n : 1n;
-      const originalValue = record.value_units == null ? null : BigInt(record.value_units);
+      const originalValue = posting.value_units == null ? null : BigInt(posting.value_units);
       const valueAllocations = originalValue == null ? null
-        : allocateProportionally(absolute(originalValue), items.map((item) => BigInt(item.final_amount_units)));
+        : allocateProportionally(absolute(originalValue), items.map((item) => BigInt(item.finalAmountUnits)));
       const valueSign = originalValue != null && originalValue < 0n ? -1n : 1n;
       for (const [index, item] of items.entries()) {
-        const amountUnits = BigInt(item.final_amount_units) * amountSign;
+        const amountUnits = BigInt(item.finalAmountUnits) * amountSign;
         const valueUnits = valueAllocations == null ? null : valueAllocations[index] * valueSign;
-        let resultingLineItemId;
+        const sourceId = `purchase-evidence:${row.purchase_evidence_job_id}:${item.purchaseEvidenceItemId}`;
+        const storedUnits = postingStorageUnits(amountUnits, valueUnits);
+        const prompt = itemQuestion(item.description, purchase.merchant);
         if (index === 0) {
-          resultingLineItemId = Number(record.target_line_item_id);
+          item.resultingLineItemId = purchase.targetLineItemId;
           await connection.query(
             `UPDATE line_items SET side = ?, amount_magnitude_units = ?, value_magnitude_units = ?, memo = ?, source_id = ?
               WHERE line_item_id = ?`,
-            [...postingStorageUnits(amountUnits, valueUnits), String(item.description),
-              `purchase-evidence:${record.purchase_evidence_record_id}:${item.item_ordinal}`, resultingLineItemId],
+            [...storedUnits, item.description, sourceId, item.resultingLineItemId],
           );
-          await replaceQuestionTag(connection, personId, resultingLineItemId,
-            accountingQuestionTagKeys.prompt, itemQuestion(String(item.description), record.merchant));
+          await replaceQuestionTag(connection, personId, item.resultingLineItemId, accountingQuestionTagKeys.prompt, prompt);
         } else {
           const [inserted] = await connection.query(
             `INSERT INTO line_items
               (transaction_id, side, amount_magnitude_units, value_magnitude_units, memo, account_id, source_id)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            [Number(record.transaction_id), ...postingStorageUnits(amountUnits, valueUnits),
-              String(item.description), Number(record.account_id),
-              `purchase-evidence:${record.purchase_evidence_record_id}:${item.item_ordinal}`],
+            [Number(posting.transaction_id), ...storedUnits, item.description, Number(posting.account_id), sourceId],
           );
-          resultingLineItemId = Number(inserted.insertId);
-          await attachTags(connection, personId, resultingLineItemId, accountingQuestionTags({
-            audience: "human", prompt: itemQuestion(String(item.description), record.merchant),
-          }));
+          item.resultingLineItemId = Number(inserted.insertId);
+          await attachTags(connection, personId, item.resultingLineItemId, accountingQuestionTags({ audience: "human", prompt }));
           createdLineCount += 1;
         }
-        await connection.query(
-          `UPDATE accounting_purchase_evidence_items SET resulting_line_item_id = ?
-            WHERE purchase_evidence_item_id = ?`,
-          [resultingLineItemId, Number(item.purchase_evidence_item_id)],
-        );
       }
-      affectedTransactions.add(Number(record.transaction_id));
+      await linkPurchaseEvidence(connection, ownerId(personId), evidenceRoot, row, purchase);
+      affectedTransactions.add(Number(posting.transaction_id));
     }
     for (const transactionId of affectedTransactions) {
       await connection.query(
@@ -797,17 +759,15 @@ export async function commitPurchaseEvidenceJob({ pool, personId, purchaseEviden
       );
       await validateTransaction(connection, transactionId, ownerId(personId), { lock: true });
     }
-    await connection.query(
-      `UPDATE accounting_purchase_evidence_jobs
-          SET job_status = 'committed', committed_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
-        WHERE purchase_evidence_job_id = ? AND owner_person_id = ?`,
-      [row.purchase_evidence_job_id, ownerId(personId)],
-    );
+    const committed = purchases.map((purchase) => ({
+      targetLineItemId: purchase.targetLineItemId, itemCount: purchase.items.length,
+      resultingLineItemIds: purchase.items.map((item) => item.resultingLineItemId),
+    }));
+    await savePlan(connection, personId, row, { ...row.payload, purchases: committed }, "committed", row.canonical_artifact_id);
     return {
-      job: await getPurchaseEvidenceJob({ pool: connection, personId,
-        purchaseEvidenceJobId: row.purchase_evidence_job_id }),
-      changed: true, matchedChargeCount: records.length, createdLineCount,
-      resultingItemCount: records.length + createdLineCount,
+      job: await getPurchaseEvidenceJob({ pool: connection, personId, purchaseEvidenceJobId }),
+      changed: true, matchedChargeCount: purchases.length, createdLineCount,
+      resultingItemCount: purchases.length + createdLineCount,
     };
   });
 }

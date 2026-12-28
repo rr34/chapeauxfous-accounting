@@ -1414,10 +1414,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           {onBrowseTag && <TransactionTags editor={tagEditor} token={token} onBrowse={onBrowseTag}
             transaction={initialTransaction} onRecurrence={onRecurrence} />}
           {evidenceFiles.map((evidence) => <button type="button" className="register-evidence-link"
-            key={evidence.id} onClick={() => void downloadEvidenceFile(evidence.downloadPath
+            key={`${evidence.id}:${evidence.role ?? ""}`} onClick={() => void downloadEvidenceFile(evidence.downloadPath
               ?? `/api/evidence-files/${evidence.id}/content`, evidence.fileName, token)
               .catch((nextError) => setError(errorMessage(nextError)))}>
-            PDF evidence · {evidence.fileName}</button>)}</td>
+            {evidence.role === "purchase_breakdown" ? "Receipt breakdown" : "Evidence"} · {evidence.fileName}</button>)}</td>
         <td /><td />
         <td><span className="register-transaction-label">Transaction header</span></td>
         <td />
@@ -2515,6 +2515,7 @@ type PurchaseEvidenceJob = {
   itemCount: number;
   copiedPrompt: string;
   updatedAt: string;
+  previewRevision: string | null;
   previewPurchases?: Array<{
     targetLineItemId: number;
     transactionDate: string;
@@ -2832,7 +2833,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
       .map((question) => question.lineItemId)), [account.id, openSuspenseQuestions]);
   const suspenseTransferCandidates = useMemo(() => suspenseReviewRows.flatMap((row) => {
     const { entry } = row;
-    if (!openSuspenseQuestionIds.has(entry.lineItemId) || entry.purchaseEvidence) return [];
+    if (!openSuspenseQuestionIds.has(entry.lineItemId) || entry.evidenceFiles.some((file) => file.role === "purchase_breakdown")) return [];
     return [{ lineItemId: entry.lineItemId, transactionId: entry.transactionId, date: row.date,
       amountUnits: row.totalAmountUnits, counterpartAccountIds: entry.splits
         .filter((split) => split.accountId !== account.id && !accountById.get(split.accountId)?.suspense)
@@ -3145,7 +3146,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
     setSuspenseReviewBusy("evidence-commit"); setSuspenseReviewError("");
     try {
       const result = await api<{ job: PurchaseEvidenceJob; resultingItemCount: number }>(
-        `/purchase-evidence-jobs/${job.id}/commit`, { method: "POST", body: "{}" }, token);
+        `/purchase-evidence-jobs/${job.id}/commit`, { method: "POST",
+          body: JSON.stringify({ previewRevision: job.previewRevision }) }, token);
       setPurchaseEvidenceJobs((current) => [result.job,
         ...current.filter((job) => job.id !== result.job.id)]);
       setOpenSuspenseQuestions(await loadOpenSuspenseQuestions());
@@ -3952,18 +3954,15 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   onClick={(event) => event.stopPropagation()}
                   onChange={() => toggleSuspenseLine(entry.lineItemId)} />}</>}
               descriptionDetails={<>{suspenseReviewOpen && entry.memo && entry.description && <small>Original charge: {entry.description}</small>}
-                {entry.purchaseEvidence && <small className="register-purchase-evidence">
-                  Receipt evidence · pre-tax {unitsToDecimal(entry.purchaseEvidence.preTaxAmountUnits, account.scale)}
-                  {BigInt(entry.purchaseEvidence.allocatedTaxAmountUnits) !== 0n
-                    ? ` + tax ${unitsToDecimal(entry.purchaseEvidence.allocatedTaxAmountUnits, account.scale)}` : ""}
-                  {BigInt(entry.purchaseEvidence.allocatedAdjustmentAmountUnits) !== 0n
-                    ? ` + adjustments ${unitsToDecimal(entry.purchaseEvidence.allocatedAdjustmentAmountUnits, account.scale)}` : ""}
-                  {entry.purchaseEvidence.merchant ? ` · ${entry.purchaseEvidence.merchant}` : ""}
-                  {entry.purchaseEvidence.sourceNames.length
-                    ? ` · ${entry.purchaseEvidence.sourceNames.join(" + ")}` : ""}
-                </small>}
+                {entry.evidenceFiles.filter((file) => file.role === "purchase_breakdown" || file.role === "source_receipt")
+                  .map((file) => <button type="button" className="register-evidence-link" key={`${file.id}:${file.role}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void downloadEvidenceFile(file.downloadPath ?? `/api/evidence-files/${file.id}/content`, file.fileName, token)
+                        .catch((error) => setSuspenseReviewError(errorMessage(error)));
+                    }}>{file.role === "purchase_breakdown" ? "Receipt breakdown" : file.fileName}</button>)}
                 {selectingTransactionId === entry.transactionId && <small>Opening transaction…</small>}
-                {account.suspense && entry.reconciliationState !== "reconciled" && !entry.purchaseEvidence
+                {account.suspense && entry.reconciliationState !== "reconciled" && !entry.evidenceFiles.some((file) => file.role === "purchase_breakdown")
                   && !paymentPicker && !bulkEditing && !selectedTransaction &&
                   <button type="button" className="link-button past-split-action" disabled={Boolean(suspenseReviewBusy)}
                     onClick={(event) => { event.stopPropagation(); setPastSplitLineId(entry.lineItemId); }}>Use a past split</button>}</>}

@@ -7,6 +7,45 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0045: reuse-plans-and-evidence-for-receipt-splits
+-- Stop Accounting writers before applying. Refuse to drop any saved legacy jobs.
+SET @accounting_receipt_guard_sql = IF(
+  EXISTS (SELECT 1 FROM information_schema.TABLES
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'accounting_purchase_evidence_jobs'),
+  'SELECT EXISTS (SELECT 1 FROM accounting_purchase_evidence_jobs) INTO @accounting_has_legacy_receipts',
+  'SET @accounting_has_legacy_receipts = 0'
+);
+PREPARE accounting_receipt_guard FROM @accounting_receipt_guard_sql;
+EXECUTE accounting_receipt_guard;
+DEALLOCATE PREPARE accounting_receipt_guard;
+SET @accounting_receipt_guard_sql = IF(
+  @accounting_has_legacy_receipts,
+  'SIGNAL SQLSTATE ''45000'' SET MESSAGE_TEXT = ''Cannot retire purchase evidence tables with saved jobs''',
+  'DO 0'
+);
+PREPARE accounting_receipt_guard FROM @accounting_receipt_guard_sql;
+EXECUTE accounting_receipt_guard;
+DEALLOCATE PREPARE accounting_receipt_guard;
+
+ALTER TABLE accounting_import_plans
+  MODIFY COLUMN import_kind
+    ENUM('account_tree','transactions','account_delete','transaction_delete','import_restart','user_delete','purchase_evidence')
+    NOT NULL COMMENT 'Owning plan workflow for import, deletion, restart, or purchase-evidence matching and splitting. Only the matching owner-scoped workflow can consume the plan.';
+
+ALTER TABLE line_item_evidence_links
+  MODIFY COLUMN line_item_id BIGINT(20) NOT NULL
+    COMMENT 'Ledger posting supported by the evidence file.',
+  MODIFY COLUMN evidence_role ENUM('source_statement','source_receipt','purchase_breakdown') NOT NULL
+    COMMENT 'source_statement reports the account movement. source_receipt is an original receipt file. purchase_breakdown is an Accounting report of the applied receipt-item split.';
+
+DROP TABLE IF EXISTS accounting_purchase_evidence_adjustments;
+DROP TABLE IF EXISTS accounting_purchase_evidence_items;
+DROP TABLE IF EXISTS accounting_purchase_evidence_sources;
+DROP TABLE IF EXISTS accounting_purchase_evidence_records;
+DROP TABLE IF EXISTS accounting_purchase_evidence_job_lines;
+DROP TABLE IF EXISTS accounting_purchase_evidence_jobs;
+-- end migration 0045
+
 -- migration 0044: explicit-posting-side
 ALTER TABLE line_items
   ADD COLUMN IF NOT EXISTS side ENUM('debit','credit') NULL DEFAULT NULL

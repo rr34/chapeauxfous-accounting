@@ -606,14 +606,14 @@ app.post("/api/purchase-evidence-jobs", requireAuth, async (req, res, next) => {
 app.get("/api/purchase-evidence-jobs/:purchaseEvidenceJobId", requireAuth, async (req, res, next) => {
   try {
     res.json({ job: await getPurchaseEvidenceJob({ pool, personId: req.auth.personId,
-      purchaseEvidenceJobId: req.params.purchaseEvidenceJobId, includePreview: true }) });
+      purchaseEvidenceJobId: req.params.purchaseEvidenceJobId, includePreview: true, artifactRoot }) });
   } catch (error) { next(error); }
 });
 
 app.post("/api/purchase-evidence-jobs/:purchaseEvidenceJobId/commit", requireAuth, async (req, res, next) => {
   try {
-    res.json(await commitPurchaseEvidenceJob({ pool, personId: req.auth.personId,
-      purchaseEvidenceJobId: req.params.purchaseEvidenceJobId }));
+    res.json(await commitPurchaseEvidenceJob({ pool, artifactRoot, evidenceRoot, personId: req.auth.personId,
+      purchaseEvidenceJobId: req.params.purchaseEvidenceJobId, previewRevision: req.body?.previewRevision }));
   } catch (error) { next(error); }
 });
 

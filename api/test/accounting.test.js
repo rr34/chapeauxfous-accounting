@@ -133,11 +133,9 @@ test("an account ledger groups split accounts and calculates its running balance
       }
       if (sql.includes("FROM line_item_evidence_links")) {
         assert.deepEqual(params, [7, 20, 21]);
-        return [[]];
-      }
-      if (sql.includes("FROM accounting_purchase_evidence_items")) {
-        assert.deepEqual(params, [7, 20, 21]);
-        return [[]];
+        return [[{ line_item_id: 21, evidence_file_id: 5, original_file_name: "Receipt breakdown.json",
+          media_type: "text/plain", byte_size: 48, sha256: "a".repeat(64),
+          evidence_role: "purchase_breakdown", source_record_id: "2" }]];
       }
       throw new Error(`Unexpected query: ${sql}`);
     },
@@ -153,7 +151,7 @@ test("an account ledger groups split accounts and calculates its running balance
           currencyId: 1, currencyCode: "USD", scale: 2 },
         { lineItemId: 22, accountId: 8, accountName: "Income", memo: null, amountUnits: "-320",
           currencyId: 1, currencyCode: "USD", scale: 2 },
-      ], evidenceFiles: [], purchaseEvidence: null,
+      ], evidenceFiles: [],
       debitUnits: "320", creditUnits: null, runningBalanceUnits: "320" },
     { lineItemId: 21, transactionId: 11, date: "2026-08-02", description: "Card purchase", memo: "Lunch",
       reconciliationState: "unreconciled", reconciledAt: null,
@@ -164,7 +162,12 @@ test("an account ledger groups split accounts and calculates its running balance
           currencyId: 1, currencyCode: "USD", scale: 2 },
         { lineItemId: 24, accountId: 10, accountName: "Tax", memo: null, amountUnits: "20",
           currencyId: 1, currencyCode: "USD", scale: 2 },
-      ], evidenceFiles: [], purchaseEvidence: null,
+      ], evidenceFiles: [{
+        id: 5, fileName: "Receipt breakdown.json", mediaType: "text/plain", byteSize: 48,
+        sha256: `sha256:${"a".repeat(64)}`, role: "purchase_breakdown", sourceRecordId: "2",
+        startDate: null, startAmountUnits: null, endDate: null, endAmountUnits: null,
+        currencyId: null, currencyCode: null, scale: null, downloadPath: "/api/evidence-files/5/content",
+      }],
       debitUnits: null, creditUnits: "120", runningBalanceUnits: "200" },
   ]);
 });
@@ -198,10 +201,6 @@ test("a credit-normal account register keeps journal sides and reverses running-
         ]];
       }
       if (sql.includes("FROM line_item_evidence_links")) {
-        assert.deepEqual(params, [7, 20, 21]);
-        return [[]];
-      }
-      if (sql.includes("FROM accounting_purchase_evidence_items")) {
         assert.deepEqual(params, [7, 20, 21]);
         return [[]];
       }

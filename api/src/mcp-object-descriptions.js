@@ -183,7 +183,7 @@ export const purchaseEvidenceJobObjectDescription = Object.freeze({
   types: [{
     id: "accounting.purchase_evidence_job",
     title: "Purchase evidence job",
-    summary: "One owner-scoped workflow binding selected suspense postings to receipt emails, exports, files, and item-level purchase evidence.",
+    summary: "An owner-scoped temporary plan binding selected suspense postings to receipt evidence and one reviewable item split. Pending jobs expire 30 days after creation. Committed item breakdowns are available as ledger evidence after plan cleanup.",
     aliases: ["receipt job", "purchase evidence", "Amazon receipt batch", "item split job"],
     identity: { field: "id", summary: "Provider-owned purchase-evidence job UUID." },
     reference: { field: "sourceRef", summary: "Stable accounting://purchase-evidence-jobs/{id} reference." },
@@ -192,6 +192,7 @@ export const purchaseEvidenceJobObjectDescription = Object.freeze({
       { field: "status", summary: "Ready, processing, preview-ready, or committed workflow state." },
       { field: "targetCount", summary: "Exact number of selected suspense postings bound to the job." },
       { field: "matchedCount", summary: "Number of selected charges with reconciled canonical purchase evidence." },
+      { field: "previewRevision", summary: "Exact revision of a prepared preview. A fresh submission after restart receives a new revision." },
       { field: "itemCount", summary: "Number of final-cost item lines prepared from matched receipts." },
       { field: "updatedAt", summary: "Time the workflow state last changed." },
     ],

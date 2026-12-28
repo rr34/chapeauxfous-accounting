@@ -17,8 +17,13 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 44 }, (_, index) => index + 1));
-  const postingSide = migrations.at(-1);
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 45 }, (_, index) => index + 1));
+  const receiptStorage = migrations.at(-1);
+  assert.equal((receiptStorage.sql.match(/DROP TABLE IF EXISTS accounting_purchase_evidence_/g) ?? []).length, 6);
+  assert.match(receiptStorage.sql, /Cannot retire purchase evidence tables with saved jobs/);
+  assert.match(receiptStorage.sql, /ENUM\('source_statement','source_receipt','purchase_breakdown'\)/);
+  assert.doesNotMatch(receiptStorage.sql, /CREATE TABLE/);
+  const postingSide = migrations.find(({ version }) => version === 44);
   const [addPostingColumns, backfillPostingSides, finalizePostingColumns] = splitMariaDbStatements(postingSide.sql);
   assert.match(addPostingColumns, /side ENUM\('debit','credit'\)/);
   assert.match(backfillPostingSides, /ABS\(CAST\(amount_units AS DECIMAL\(20,0\)\)\)/);

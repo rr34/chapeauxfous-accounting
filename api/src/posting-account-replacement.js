@@ -77,7 +77,7 @@ export async function replacePostingAccount({ pool, personId, sourceAccountId, t
               EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = li.line_item_id) AS applied_payment,
               EXISTS (SELECT 1 FROM lineitems_tags_join j JOIN tags g ON g.tag_id = j.tag_id
                        WHERE j.tagged_line_item_id = li.line_item_id AND g.tag_key = ?) AS question_linked,
-              EXISTS (SELECT 1 FROM line_item_evidence_links e WHERE e.line_item_id = li.line_item_id) AS statement_linked
+              EXISTS (SELECT 1 FROM line_item_evidence_links e WHERE e.line_item_id = li.line_item_id AND e.evidence_role = 'source_statement') AS statement_linked
          FROM line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
         WHERE t.owner_person_id = ? AND li.account_id = ? AND li.transaction_id IN (${placeholders})
         ORDER BY li.line_item_id LIMIT ${maxSplits + 1}${lock}`,

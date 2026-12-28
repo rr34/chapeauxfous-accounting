@@ -1,5 +1,6 @@
 import { postingStorageUnits, signedPostingAmount, signedPostingValue } from "./posting-units.js";
 import { withPoolTransaction } from "./db.js";
+import { findActivePurchaseEvidenceSelections } from "./purchase-evidence-jobs.js";
 import { getTransaction, validateTransaction } from "./accounting.js";
 import { accountingQuestionTagKeys } from "./accounting-questions.js";
 
@@ -148,6 +149,8 @@ export async function mergeSuspenseTransferPair({
               t.TransactionDate, t.description, t.valuation_currency_id, c.CurrencyAbbreviation AS valuation_currency_code,
               t.TransactionState,
               t.reversal_of_transaction_id, t.source_system, t.source_id, t.source_fingerprint,
+              EXISTS (SELECT 1 FROM line_item_evidence_links e WHERE e.line_item_id = li.line_item_id
+                AND e.evidence_role = 'purchase_breakdown') AS has_purchase_breakdown,
               EXISTS (SELECT 1 FROM accounting_invoices i WHERE i.ledger_transaction_id = t.transaction_id) AS has_invoice,
               EXISTS (SELECT 1 FROM accounting_invoice_payments p
                 JOIN line_items payment_line ON payment_line.line_item_id = p.line_item_id
@@ -195,20 +198,12 @@ export async function mergeSuspenseTransferPair({
       "A reversal transaction cannot be merged as a transfer.",
       "SUSPENSE_TRANSFER_UNSUPPORTED_TRANSACTION");
 
-    const [evidenceJobs] = await connection.query(
-      `SELECT pejl.line_item_id, pej.purchase_evidence_job_id
-         FROM accounting_purchase_evidence_job_lines pejl
-         JOIN accounting_purchase_evidence_jobs pej
-           ON pej.purchase_evidence_job_id = pejl.purchase_evidence_job_id
-        WHERE pej.owner_person_id = ? AND pejl.line_item_id IN (${placeholders})
-        FOR UPDATE`,
-      [ownerId, ...ids],
-    );
-    if (evidenceJobs.length) throw mergeError(
+    const evidenceJobs = await findActivePurchaseEvidenceSelections(
+      connection, ownerId, Number(selected[0].account_id), ids);
+    if (evidenceJobs.length || selected.some((line) => Number(line.has_purchase_breakdown))) throw mergeError(
       "A selected line belongs to a purchase-evidence workflow and cannot be merged as a transfer.",
       "SUSPENSE_TRANSFER_PURCHASE_EVIDENCE_CONFLICT", {
-        purchaseEvidenceJobIds: [...new Set(evidenceJobs.map((row) =>
-          String(row.purchase_evidence_job_id)))],
+        purchaseEvidenceJobIds: [...new Set(evidenceJobs.map((row) => row.jobId))],
       }, 409);
 
     const txPlaceholders = transactionIds.map(() => "?").join(", ");

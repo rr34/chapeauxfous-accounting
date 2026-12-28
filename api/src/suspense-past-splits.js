@@ -37,8 +37,8 @@ async function readTarget(db, personId, lineItemId, lock = false) {
             t.TransactionState, t.TransactionDate, t.description, t.source_system, t.valuation_currency_id,
             EXISTS (SELECT 1 FROM accounting_invoices i WHERE i.ledger_transaction_id = t.transaction_id) AS has_invoice,
             EXISTS (SELECT 1 FROM accounting_invoice_payments p WHERE p.line_item_id = li.line_item_id) AS has_payment,
-            EXISTS (SELECT 1 FROM line_item_evidence_links e WHERE e.line_item_id = li.line_item_id) AS has_statement_line,
-            EXISTS (SELECT 1 FROM accounting_purchase_evidence_items e WHERE e.resulting_line_item_id = li.line_item_id) AS has_item_evidence
+            EXISTS (SELECT 1 FROM line_item_evidence_links e WHERE e.line_item_id = li.line_item_id
+                    AND e.evidence_role IN ('source_statement', 'purchase_breakdown')) AS has_split_evidence
        FROM line_items li JOIN transactions t ON t.transaction_id = li.transaction_id
        JOIN accounts a ON a.account_id = li.account_id AND a.owner_person_id = t.owner_person_id
        JOIN currencies c ON c.currency_id = a.account_currency_id
@@ -47,7 +47,7 @@ async function readTarget(db, personId, lineItemId, lock = false) {
   if (!row) throw splitError("Suspense split not found.", "LINE_ITEM_NOT_FOUND", 404);
   if (row.TransactionState !== "posted" || !Number(row.is_suspense) || row.reconciliation_state === "reconciled"
     || row.source_system === invoicePostingSource || Number(row.has_invoice) || Number(row.has_payment)
-    || Number(row.has_statement_line) || Number(row.has_item_evidence)) {
+    || Number(row.has_split_evidence)) {
     throw splitError("Choose an unreconciled suspense split that can be reclassified.", "PAST_SPLIT_TARGET_UNAVAILABLE", 409);
   }
   const amount = BigInt(row.amount_units);
