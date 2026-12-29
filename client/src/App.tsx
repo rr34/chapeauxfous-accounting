@@ -869,6 +869,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   const [storedSpread, setStoredSpread] = useState(savedSpread);
   const [useExchangeFormat, setUseExchangeFormat] = useState(!initialTransaction || Boolean(savedSpread));
+  const [exchangeValuationCurrencyId, setExchangeValuationCurrencyId] = useState(initialTransaction?.valuationCurrencyId);
+  const exchangeValuationLocked = initialTransaction?.lineItems.some((line) => line.reconciliationState === "reconciled") ?? false;
   const [spreadAccountId, setSpreadAccountId] = useState(() => String(storedSpread?.accountId ?? ""));
   const [exchangeRate, setExchangeRate] = useState<{
     fromCurrencyId: number; toCurrencyId: number; input: string; exact?: TransactionRate;
@@ -899,8 +901,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const received = exchangePair.find(({ line }) => (decimalParts(line.amount)?.units ?? 0n) > 0n);
   const givenAccount = given?.account;
   const receivedAccount = received?.account;
-  const valueInGivenCurrency = givenAccount != null
-    && initialTransaction?.valuationCurrencyId === givenAccount.currencyId;
+  const valueInGivenCurrency = givenAccount != null && exchangeValuationCurrencyId === givenAccount.currencyId;
   const rateFromAccount = valueInGivenCurrency ? receivedAccount : givenAccount;
   const exchangeValueAccount = valueInGivenCurrency ? givenAccount : receivedAccount;
   const fromId = rateFromAccount?.currencyId;
@@ -912,12 +913,13 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const exchangeSourceAt = (givenAccount?.currencyCode === "BTC" ? given?.line.sourceAt
     : receivedAccount?.currencyCode === "BTC" ? received?.line.sourceAt
       : given?.line.sourceAt || received?.line.sourceAt)?.trim() ?? "";
+  const exchangeLookupAt = exchangeSourceAt || (date ? `${date}T00:00:00Z` : "");
   const feeLookupAt = feeReferenceLine?.sourceAt?.trim() || lines.find((line) => line.sourceAt)?.sourceAt?.trim() || (date ? `${date}T00:00:00Z` : "");
   const feeSuggestionKey = feeAccount && feeLookupAt
     ? new URLSearchParams({ fromCurrencyId: String(resolvedValuationCurrencyId),
       toCurrencyId: String(feeAccount.currencyId), at: feeLookupAt }).toString() : "";
-  const suggestionKey = isExchange && showValuationDetails && fromId && toId && exchangeSourceAt
-    ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: exchangeSourceAt }).toString() : "";
+  const suggestionKey = isExchange && showValuationDetails && fromId && toId && exchangeLookupAt
+    ? new URLSearchParams({ fromCurrencyId: String(fromId), toCurrencyId: String(toId), at: exchangeLookupAt }).toString() : "";
 
   useEffect(() => {
     const key = feeSuggestionKey || suggestionKey;
@@ -944,12 +946,12 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     : `${feeQuotePrice.relation === "=" ? "" : `${feeQuotePrice.relation} `}${feeQuotePrice.amount} USD per BTC · ${feeQuote.referenceAt} · ${feeQuote.referenceSource ?? "Source unknown"}`;
   const spreadChoices = accountChoices.filter((choice) => {
     const account = accountMap.get(Number(choice.value));
-    return account?.type === "expense" && account.currencyId === toId;
+    return account?.type === "expense" && !account.suspense && account.currencyId === toId;
   });
   const feeChoices = accountChoices.filter((choice) => {
     const account = accountMap.get(Number(choice.value));
     const pair = shape?.movements.map((entry) => entry.account?.currencyId) ?? [];
-    return account?.type === "expense" && pair.includes(account.currencyId);
+    return account?.type === "expense" && !account.suspense && pair.includes(account.currencyId);
   });
   const rateInput = selectedRate?.exact && rateFromAccount && exchangeValueAccount
     ? decimalRatio(unitsToDecimal(selectedRate.exact.toUnits, exchangeValueAccount.scale),
@@ -1031,6 +1033,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   function exchangeFormatAction() {
     if (useExchangeFormat || !shape || !initialTransaction) return null;
     return <button type="button" className="secondary" onClick={() => {
+      if (!exchangeValuationLocked) {
+        const fiat = shape.movements.filter(({ account }) => account && currencyMap.get(account.currencyId)?.type === "iso_4217");
+        if (fiat.length === 1) setExchangeValuationCurrencyId(fiat[0].account?.currencyId);
+      }
       setUseExchangeFormat(true);
       setShowValuationDetails(true);
     }}>Use currency exchange format</button>;
@@ -1047,7 +1053,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     setLines((current) => {
       const blank = current.findIndex((line) => !line.accountId && !line.memo
         && (line.autoBalance || (!line.amount && !line.value)));
-      const fee = { ...blankLine(), memo: "Stated fee", exchangeRole: "fee" as const };
+      const fee = { ...blankLine(feeChoices.some(({ value }) => value === spreadAccountId) ? spreadAccountId : ""),
+        memo: "Stated fee", exchangeRole: "fee" as const };
       return blank === -1 ? [...current, fee] : current.map((line, index) => index === blank ? fee : line);
     });
   }
@@ -1066,9 +1073,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           Use {decimalRatio(unitsToDecimal(suggestedRate.toUnits, exchangeValueAccount.scale),
             unitsToDecimal(suggestedRate.fromUnits, rateFromAccount.scale))} · {suggestedRate.referenceSource ?? "Reference table"} · {suggestedRate.referenceAt}
         </button>}
-        {!exchangeSourceAt ? <small>Enter a UTC source time on the exchange split for a suggested rate, or enter your own rate.</small>
-          : suggestion?.error ? <small role="status">{suggestion.error}</small>
-          : suggestion?.rate === null ? <small>No reference rate found for this pair.</small> : null}
+        {!exchangeSourceAt && date && <small>Quote lookup uses the ledger date ({date}, midnight UTC). Set the trade’s source time for a more precise lookup.</small>}
+        {suggestion?.error ? <small role="status">{suggestion.error}</small>
+          : suggestion?.rate === null ? <small>No reference rate found for this pair. Enter a rate to calculate the spread.</small> : null}
       </> : <small>Enter the amounts given and received to set the rate direction.</small>}
     </div>;
   }
@@ -1079,8 +1086,20 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   function spreadAccountField() {
-    return <AccountCombobox label="Spread account" placeholder="Choose spread account" value={spreadAccountId}
-      choices={spreadChoices} onChange={setSpreadAccountId} />;
+    return <div>
+      {givenAccount && receivedAccount && <label>Value currency<select value={toId} disabled={exchangeValuationLocked}
+        onChange={(event) => {
+          setExchangeValuationCurrencyId(Number(event.target.value));
+          setSpreadAccountId("");
+        }}>
+        <option value={givenAccount.currencyId}>{givenAccount.currencyCode}</option>
+        <option value={receivedAccount.currencyId}>{receivedAccount.currencyCode}</option>
+      </select></label>}
+      {exchangeValuationLocked && <small>A reconciled posting fixes the value currency.</small>}
+      <AccountCombobox label="Spread account" placeholder={exchangeValueAccount
+        ? `Type to find a ${exchangeValueAccount.currencyCode} expense account…` : "Choose spread account"}
+        value={spreadAccountId} choices={spreadChoices} onChange={setSpreadAccountId} />
+    </div>;
   }
 
   function registerSpreadRow() {
@@ -1264,10 +1283,11 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const activeLines = feeReferenceLine ? enteredLines.map(withFeeQuote) : enteredLines;
   const [savedDraft, setSavedDraft] = useState(() => ({ description, date,
     valuationCurrencyId, lines: activeLines }));
-  const [savedExchange] = useState(() => ({ useExchangeFormat, spreadAccountId, exchangeRate }));
+  const [savedExchange] = useState(() => ({ useExchangeFormat, spreadAccountId, exchangeRate, exchangeValuationCurrencyId }));
   const dirty = isRegisterEdit && (description !== savedDraft.description || date !== savedDraft.date
     || valuationCurrencyId !== savedDraft.valuationCurrencyId || activeLines.length !== savedDraft.lines.length
     || useExchangeFormat !== savedExchange.useExchangeFormat || spreadAccountId !== savedExchange.spreadAccountId
+    || exchangeValuationCurrencyId !== savedExchange.exchangeValuationCurrencyId
     || exchangeRate !== savedExchange.exchangeRate
     || activeLines.some((line, index) => {
       const saved = savedDraft.lines[index];

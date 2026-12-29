@@ -227,6 +227,7 @@ export type TransactionDetail = {
     amountUnits: string;
     valueUnits: string | null;
     sourceAt?: string | null;
+    reconciliationState?: "unreconciled" | "cleared" | "reconciled";
     memo: string | null;
     accountId: number;
     accountName: string;
