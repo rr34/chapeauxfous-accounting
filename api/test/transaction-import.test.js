@@ -1156,4 +1156,18 @@ test("standard account import values a sale before adding cash to suspense", asy
   const missingQuote = await previewTransactionImport(options);
   assert.equal(missingQuote.readyToCommit, false);
   assert.equal(missingQuote.transactions[0].errors[0].code, "EXCHANGE_IMPORT_QUOTE_REQUIRED");
+
+  pool.state.referenceRates.push({
+    xrate_id: 92, xrate_source_id: null, owner_person_id: 7, ValidAt: "2026-12-24 17:17:20",
+    from_currency_id: 3, to_currency_id: 1, from_units: "100000000", to_units: "5100000",
+  });
+  const unassigned = await previewTransactionImport({ ...options, transactions: [{
+    ...transactions[0], externalId: "another-sale-from-unassigned", exchangeReferenceSourceId: null,
+  }] });
+  assert.equal(unassigned.readyToCommit, true);
+  assert.equal(unassigned.summary.exchangeExample.postings[0].quote.sourceId, null);
+  assert.equal(unassigned.summary.exchangeExample.postings[0].quote.toDecimal, "51000");
+  assert.equal(unassigned.summary.exchangeExample.postings.at(-1).memo, "Spread");
+  await commitTransactionImportPlan({ pool, personId: 7, importPlanId: unassigned.importPlanId });
+  assert.equal(pool.state.rates.at(-1).to_units, "5100000");
 });

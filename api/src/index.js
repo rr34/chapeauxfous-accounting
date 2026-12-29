@@ -26,7 +26,7 @@ import {
 } from "./accounting.js";
 import { createCurrency, listCurrencies, updateCurrency } from "./currencies.js";
 import { exchangeRateSortKeys, listExchangeRatesPage, suggestExchangeRate } from "./reference-rates.js";
-import { createRateSource, importRateSourceCsv, listRateSources, updateRateSource } from "./exchange-rate-sources.js";
+import { createRateSource, importRateSourceCsv, listExchangeImportRateSources, listRateSources, updateRateSource } from "./exchange-rate-sources.js";
 import { commitAccountDeletion, previewAccountDeletion } from "./account-delete.js";
 import { commitTransactionDeletion, previewTransactionDeletion } from "./transaction-delete.js";
 import { commitImportRestart, previewImportRestart } from "./import-restart.js";
@@ -299,6 +299,14 @@ app.get("/api/exchange-rates/suggestion", requireAuth, async (req, res, next) =>
 
 app.get("/api/exchange-rate-sources", requireAuth, async (req, res, next) => {
   try { res.json({ sources: await listRateSources(pool, req.auth.personId) }); } catch (error) { next(error); }
+});
+
+app.get("/api/exchange-rates/import-sources", requireAuth, async (req, res, next) => {
+  try {
+    const currencyId = rateListId.safeParse(req.query.currencyId);
+    if (!currencyId.success) return res.status(400).json({ message: "Choose an import account currency." });
+    res.json({ sources: await listExchangeImportRateSources(pool, req.auth.personId, currencyId.data) });
+  } catch (error) { next(error); }
 });
 
 app.post("/api/exchange-rate-sources", requireAuth, async (req, res, next) => {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withPoolTransaction } from "./db.js";
 import { z } from "zod";
-import { listRateSources } from "./exchange-rate-sources.js";
+import { listExchangeImportRateSources } from "./exchange-rate-sources.js";
 
 export const STATEMENT_EVIDENCE_MAX_BYTES = 64 * 1024 * 1024;
 export const STATEMENT_EVIDENCE_MEDIA_TYPE = "application/pdf";
@@ -223,15 +223,15 @@ function downloadDescriptor(evidence) {
 }
 
 export const exchangeImportSettingsSchema = z.object({
-  referenceRateSourceId: z.number().int().positive(),
+  referenceRateSourceId: z.number().int().positive().nullable(),
   feeAccountId: z.number().int().positive(),
   settlementCurrencyId: z.number().int().positive(),
   maximumQuoteAgeMinutes: z.number().int().positive(),
 }).strict();
 
 export async function configureStatementExchangeImport({ pool, personId, statementImportJobId, settings }) {
-  const parsed = exchangeImportSettingsSchema.pick({ referenceRateSourceId: true, feeAccountId: true })
-    .nullable().safeParse(settings);
+  const parsed = exchangeImportSettingsSchema.pick({ referenceRateSourceId: true, feeAccountId: true, settlementCurrencyId: true })
+    .partial({ settlementCurrencyId: true }).nullable().safeParse(settings);
   if (!parsed.success) throw statementError("Choose a reference price source and expense account.", "INVALID_EXCHANGE_IMPORT_SETTINGS");
   return withPoolTransaction(pool, async (connection) => {
     const job = await loadStatementJob(connection, personId, statementImportJobId, { lock: true });
@@ -240,10 +240,11 @@ export async function configureStatementExchangeImport({ pool, personId, stateme
     }
     let configured = null;
     if (parsed.data) {
-      const source = (await listRateSources(connection, personId)).find((item) => item.id === parsed.data.referenceRateSourceId);
-      const currencyId = Number(job.account_currency_id);
-      const settlementCurrencyId = source?.fromCurrencyId === currencyId ? source.toCurrencyId
-        : source?.toCurrencyId === currencyId ? source.fromCurrencyId : null;
+      const { referenceRateSourceId, settlementCurrencyId: requestedCurrency } = parsed.data;
+      const sources = await listExchangeImportRateSources(connection, personId, Number(job.account_currency_id));
+      const settlementCurrencyId = sources.find((source) => source.id === referenceRateSourceId
+        && (source.settlementCurrencyId === requestedCurrency || (referenceRateSourceId != null && requestedCurrency == null)))
+        ?.settlementCurrencyId;
       if (!settlementCurrencyId) throw statementError("Choose a source that covers the import account’s currency.", "INVALID_EXCHANGE_IMPORT_SOURCE");
       const [fees] = await connection.query(
         `SELECT account_id FROM accounts WHERE account_id = ? AND owner_person_id = ? AND account_currency_id = ?

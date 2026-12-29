@@ -54,6 +54,30 @@ export async function listRateSources(pool, personId) {
   return rows.map(mapSource);
 }
 
+export async function listExchangeImportRateSources(pool, personId, currencyId) {
+  const sources = (await listRateSources(pool, personId))
+    .filter((source) => source.fromCurrencyId === currencyId || source.toCurrencyId === currencyId)
+    .map((source) => ({ id: source.id, name: source.name, settlementCurrencyId:
+      source.fromCurrencyId === currencyId ? source.toCurrencyId : source.fromCurrencyId }));
+  const [pairs] = await pool.query(
+    `SELECT DISTINCT counter_currency.currency_id, counter_currency.CurrencyAbbreviation, anchor.CurrencyAbbreviation AS anchorCode
+       FROM xrates x
+       JOIN currencies anchor ON anchor.currency_id = ?
+       JOIN currencies counter_currency ON counter_currency.currency_id = IF(x.from_currency_id = anchor.currency_id,
+         x.to_currency_id, x.from_currency_id)
+      WHERE x.owner_person_id = ? AND x.xrate_type = 'reference'
+        AND x.transaction_id IS NULL AND x.xrate_source_id IS NULL
+        AND (x.from_currency_id = anchor.currency_id OR x.to_currency_id = anchor.currency_id)
+        AND counter_currency.currency_id <> anchor.currency_id
+      ORDER BY counter_currency.CurrencyAbbreviation, counter_currency.currency_id`, [currencyId, personId],
+  );
+  return [...sources, ...pairs.map((pair) => ({
+    id: null,
+    name: `${pair.anchorCode.trim()}/${pair.CurrencyAbbreviation.trim()} reference rates (no saved source)`,
+    settlementCurrencyId: Number(pair.currency_id),
+  }))];
+}
+
 async function getRateSource(pool, personId, sourceId) {
   const [rows] = await pool.query(`${sourceSelect} AND s.xrate_source_id = ?`, [personId, sourceId]);
   if (!rows.length) throw sourceError("Exchange rate source not found.", 404);

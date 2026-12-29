@@ -3,9 +3,9 @@ import { useEffect, useId, useRef, useState } from "react";
 type AccountChoice = { value: string; label: string; currencyCode: string };
 
 export default function AccountCombobox({ value, choices, onChange, label, placeholder = "Type to find an account…",
-  id, disabled = false, clearOnType = true, selectedLabel }: {
+  id, disabled = false, clearOnType = true, selectedLabel, showChoicesOnEmpty = false }: {
   value: string; choices: AccountChoice[]; onChange: (value: string) => void; label: string; placeholder?: string;
-  id?: string; disabled?: boolean; clearOnType?: boolean; selectedLabel?: string;
+  id?: string; disabled?: boolean; clearOnType?: boolean; selectedLabel?: string; showChoicesOnEmpty?: boolean;
 }) {
   const listId = useId();
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -20,7 +20,7 @@ export default function AccountCombobox({ value, choices, onChange, label, place
   const normalized = query.trim().toLocaleLowerCase("en-US");
   const matches = normalized
     ? choices.filter((choice) => `${choice.label} ${choice.currencyCode}`.toLocaleLowerCase("en-US").includes(normalized)).slice(0, 40)
-    : choices.filter((choice) => choice.value === "");
+    : showChoicesOnEmpty ? choices.slice(0, 40) : choices.filter((choice) => choice.value === "");
 
   useEffect(() => {
     if (!expanded || activeIndex < 0) return;
@@ -94,7 +94,7 @@ export default function AccountCombobox({ value, choices, onChange, label, place
       }} />
     {expanded && <div className="account-combobox-list" id={listId} role="listbox"
       onPointerDownCapture={() => { interactingWithList.current = true; }}>
-      {!normalized && <span>Type part of an account name to filter.</span>}
+      {!normalized && <span>{showChoicesOnEmpty ? "Type to filter." : "Type part of an account name to filter."}</span>}
       {matches.map((choice, index) => <button type="button" role="option" tabIndex={-1} key={choice.value}
         id={`${listId}-option-${index}`} aria-selected={index === activeIndex}
         className={index === activeIndex ? "active" : undefined}
@@ -102,7 +102,7 @@ export default function AccountCombobox({ value, choices, onChange, label, place
         onClick={() => choose(choice)}>
         <strong>{choice.label}</strong><small>{choice.currencyCode}</small>
       </button>)}
-      {normalized && !matches.length && <span>No postable accounts match “{query}”.</span>}
+      {normalized && !matches.length && <span>{showChoicesOnEmpty ? "Nothing matches" : "No postable accounts match"} “{query}”.</span>}
     </div>}
   </div>;
 }

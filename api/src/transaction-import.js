@@ -103,7 +103,7 @@ function normalizeTransaction(transaction) {
     externalId,
     transactionDate,
     transactionAt: normalizeTransactionAt(transaction?.transactionAt),
-    ...(transaction?.exchangeReferenceSourceId == null ? {} : {
+    ...(transaction?.exchangeReferenceSourceId === undefined ? {} : {
       exchangeReferenceSourceId: transaction.exchangeReferenceSourceId,
       exchangeMaximumQuoteAgeMinutes: transaction.exchangeMaximumQuoteAgeMinutes,
     }),
@@ -554,6 +554,7 @@ function importResolutionDigest(entries) {
 }
 
 function resolveTransaction(input, context, conflictingExternalIds) {
+  const isExchangeImport = input.exchangeReferenceSourceId !== undefined;
   const errors = [];
   if (conflictingExternalIds.has(input.externalId)) {
     errors.push(issue("CONFLICTING_DUPLICATE_EXTERNAL_ID",
@@ -621,14 +622,15 @@ function resolveTransaction(input, context, conflictingExternalIds) {
           valueUnits = amountUnits;
         } else if (account.currencyId !== valuationCurrency.id) {
           const pair = referenceRatePairKey(account.currencyId, valuationCurrency.id);
-          const policy = input.exchangeReferenceSourceId == null ? null : {
+          const policy = !isExchangeImport ? null : {
             referenceRateSourceId: input.exchangeReferenceSourceId,
             maximumQuoteAgeMinutes: input.exchangeMaximumQuoteAgeMinutes,
           };
           const referenceRates = context.referenceRatesByPair.get(pair);
           const sourceAt = policy ? line.sourceAt : line.sourceAt === undefined ? input.transactionAt : line.sourceAt;
           const selected = nearestReferenceRate(policy
-            ? referenceRates?.filter((rate) => Number(rate.xrate_source_id) === policy.referenceRateSourceId)
+            ? referenceRates?.filter((rate) => (rate.xrate_source_id == null ? null : Number(rate.xrate_source_id))
+              === policy.referenceRateSourceId)
             : referenceRates,
             sourceAt ?? `${input.transactionDate}T00:00:00.000Z`,
             account.currencyId, valuationCurrency.id);
@@ -640,13 +642,12 @@ function resolveTransaction(input, context, conflictingExternalIds) {
             valueUnits = valueAtReferenceRate(amountUnits, selected);
             referenceRate = { id: Number(selected.rate.xrate_id),
               validAt: new Date(selected.validAtMs).toISOString(),
-              ...(policy ? { sourceId: Number(selected.rate.xrate_source_id), distanceMs: selected.distance,
+              ...(policy ? { sourceId: policy.referenceRateSourceId, distanceMs: selected.distance,
                 fromUnits: String(selected.direct ? selected.rate.from_units : selected.rate.to_units),
                 toUnits: String(selected.direct ? selected.rate.to_units : selected.rate.from_units),
-                ...(input.exchangeReferenceSourceId ? {
-                  fromDecimal: unitsToDecimal(selected.direct ? selected.rate.from_units : selected.rate.to_units, account.scale),
-                  toDecimal: unitsToDecimal(selected.direct ? selected.rate.to_units : selected.rate.from_units, valuationCurrency.scale),
-                } : {}) } : {}) };
+                fromDecimal: unitsToDecimal(selected.direct ? selected.rate.from_units : selected.rate.to_units, account.scale),
+                toDecimal: unitsToDecimal(selected.direct ? selected.rate.to_units : selected.rate.from_units, valuationCurrency.scale),
+              } : {}) };
             const nativeValue = BigInt(valueUnits);
             if (nativeValue < signedBigIntMinimum || nativeValue > signedBigIntMaximum) {
               errors.push(issue("REFERENCE_VALUATION_OUT_OF_RANGE",
@@ -686,7 +687,7 @@ function resolveTransaction(input, context, conflictingExternalIds) {
     }
   }
 
-  if (input.exchangeReferenceSourceId && resolvedLines.some((line) => line.question != null && !line.suspense)) {
+  if (isExchangeImport && resolvedLines.some((line) => line.question != null && !line.suspense)) {
     errors.push(issue("EXCHANGE_SETTLEMENT_SUSPENSE_REQUIRED",
       "The exchange cash posting requires a designated settlement-currency suspense account."));
   }
@@ -697,17 +698,17 @@ function resolveTransaction(input, context, conflictingExternalIds) {
     const hasRatedForeignLine = ratedForeignLines.length > 0;
     const hasNativeCashLine = resolvedLines.some((line) => line.accountCurrencyId === valuationCurrency.id
       && (line.accountType === "asset" || line.accountType === "liability"
-        || (input.exchangeReferenceSourceId && line.suspense)));
+        || (isExchangeImport && line.suspense)));
     if (errors.length === 0 && resolvedLines.length >= 2 && hasRatedForeignLine
-        && hasNativeCashLine && (valueTotal !== 0n || (input.exchangeReferenceSourceId && input.feeAccountFullName))) {
+        && hasNativeCashLine && (valueTotal !== 0n || (isExchangeImport && input.feeAccountFullName))) {
       const feePath = input.feeAccountFullName;
       const candidates = feePath == null ? [] : context.accountsByPath.get(feePath) ?? [];
       const feeAccount = candidates.length === 1 ? candidates[0] : null;
       if (feeAccount == null || feeAccount.type !== "expense" || feeAccount.currencyId !== valuationCurrency.id
           || feeAccount.placeholder || feeAccount.archived
-          || (input.exchangeReferenceSourceId && feeAccount.suspense)) {
+          || (isExchangeImport && feeAccount.suspense)) {
         errors.push(issue("FEE_ACCOUNT_REQUIRED",
-          input.exchangeReferenceSourceId ? "Select an expense account in the settlement currency for the spread."
+          isExchangeImport ? "Select an expense account in the settlement currency for the spread."
             : "The reference-rate valuation and exact cash amount differ; supply one postable expense account in the valuation currency for the residual fee.", {
             feeAccountFullName: feePath, feeValueUnits: (-valueTotal).toString(),
           }));
@@ -719,8 +720,8 @@ function resolveTransaction(input, context, conflictingExternalIds) {
           const feeDecimal = unitsToDecimal(feeUnits, valuationCurrency.scale);
           resolvedLines.push({ externalId: null, accountFullName: feePath,
             amountDecimal: feeDecimal, valueDecimal: feeDecimal,
-            memo: input.exchangeReferenceSourceId ? "Spread" : "Reference-rate valuation difference", question: null,
-            ...(input.exchangeReferenceSourceId ? { sourceAt: null } : {}),
+            memo: isExchangeImport ? "Spread" : "Reference-rate valuation difference", question: null,
+            ...(isExchangeImport ? { sourceAt: null } : {}),
             reconciliationState: "unreconciled", accountId: feeAccount.id,
             accountCurrencyId: feeAccount.currencyId, accountCurrencyCode: feeAccount.currencyCode,
             accountType: feeAccount.type,
@@ -767,7 +768,8 @@ function resolveTransaction(input, context, conflictingExternalIds) {
   }
 
   if (errors.length) return { input, errors };
-  const rated = resolvedLines.filter((line) => line.referenceRate?.sourceId != null);
+  const rated = !isExchangeImport ? []
+    : resolvedLines.filter((line) => line.referenceRate != null);
   const [foreignLine] = rated;
   const rates = rated.length === 1 && resolvedLines.some((line) => line.memo === "Spread")
     ? [{ fromCurrencyId: foreignLine.accountCurrencyId, toCurrencyId: valuationCurrency.id,
@@ -882,7 +884,7 @@ function reversedDecimal(value) {
 }
 
 function summarizeExchangeExample(entries) {
-  const example = entries.find((entry) => entry.status === "planned" && entry.resolved.exchangeReferenceSourceId);
+  const example = entries.find((entry) => entry.status === "planned" && entry.resolved.exchangeReferenceSourceId !== undefined);
   return example && {
     description: example.resolved.description,
     date: example.resolved.transactionDate,
@@ -1212,7 +1214,7 @@ function importReviewView(normalized, plan) {
     sourceSystem: normalized.sourceSystem,
     signInterpretation: review.signInterpretation ?? null,
     signsReversed: Boolean(review.signsReversed),
-    ...(normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId) ? { containsExchanges: true } : {}),
+    ...(normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId !== undefined) ? { containsExchanges: true } : {}),
     statementSummary: storedSummary.statementSummary ?? null,
     rows,
     includedCount: rows.filter((row) => row.decision === "include").length,
@@ -1319,7 +1321,7 @@ export async function reverseTransactionImportReviewSigns({ pool, personId, impo
         "IMPORT_REVIEW_NOT_FOUND", undefined, 404);
     }
     if (normalized.sourceSystem !== "single_account_transaction_list"
-      || normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId)) {
+      || normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId !== undefined)) {
       throw importError("Only a transaction-list review can reverse every movement sign.",
         "IMPORT_REVIEW_SIGN_REVERSAL_UNAVAILABLE", undefined, 409);
     }

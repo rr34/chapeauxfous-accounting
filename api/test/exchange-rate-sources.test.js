@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { importRateSourceCsv, parseRateSourceCsv } from "../src/exchange-rate-sources.js";
+import { importRateSourceCsv, listExchangeImportRateSources, parseRateSourceCsv } from "../src/exchange-rate-sources.js";
 
 const source = {
   id: 3, fromCurrencyId: 8, toCurrencyId: 1, timestampColumn: "Time", priceColumn: "Close",
@@ -63,4 +63,22 @@ test("saved-source preview and import preserve freshness, provenance, and an ato
   await assert.rejects(importRateSourceCsv({ ...input, csv: Buffer.from(String(csv).replace("42000.50", "41000.50")) }),
     { code: "REFERENCE_RATE_CONFLICT" });
   assert.equal(rows.length, 2);
+});
+
+test("the exchange import picker includes saved sources and reference rates without a saved source", async () => {
+  const pool = { async query(sql, params) {
+    if (sql.includes("FROM xrate_sources")) {
+      assert.deepEqual(params, [7]);
+      return [[{ ...source, name: "Daily BTC" }, { ...source, id: 4, fromCurrencyId: 9 }]];
+    }
+    assert.match(sql, /x\.xrate_type = 'reference'/);
+    assert.match(sql, /x\.xrate_source_id IS NULL/);
+    assert.deepEqual(params, [8, 7]);
+    return [[{ currency_id: "1", CurrencyAbbreviation: "USD", anchorCode: "BTC" }]];
+  } };
+
+  assert.deepEqual(await listExchangeImportRateSources(pool, 7, 8), [
+    { id: 3, name: "Daily BTC", settlementCurrencyId: 1 },
+    { id: null, name: "BTC/USD reference rates (no saved source)", settlementCurrencyId: 1 },
+  ]);
 });

@@ -1002,7 +1002,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         `Accounting import job for ${account.displayName} (${account.currencyCode}, ${account.type}). Status: ${job.status}.`,
         `Source evidence: ${evidenceFile.fileName} (${evidenceFile.mediaType}). Process the complete original evidence for the workflow requested by the user.`,
         exchangeImport
-          ? `Saved exchange settings: reference rate source ${exchangeImport.referenceRateSourceId}, fee account ${exchangeImport.feeAccountId}, settlement currency ${exchangeImport.settlementCurrencyId}, maximum quote age ${exchangeImport.maximumQuoteAgeMinutes} minutes.`
+          ? `Saved exchange settings: reference rates ${exchangeImport.referenceRateSourceId == null ? "with no saved source" : `from source ${exchangeImport.referenceRateSourceId}`}, fee account ${exchangeImport.feeAccountId}, settlement currency ${exchangeImport.settlementCurrencyId}, maximum quote age ${exchangeImport.maximumQuoteAgeMinutes} minutes.`
           : null,
         restartRequired ? "This retired import job must be restarted from its saved evidence in Accounting." : null,
         "For an import preparation request, create one pending preview for review.",

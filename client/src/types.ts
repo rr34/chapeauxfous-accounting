@@ -68,7 +68,7 @@ export type EvidenceFile = {
 };
 
 export type ExchangeImportSettings = {
-  referenceRateSourceId: number;
+  referenceRateSourceId: number | null;
   feeAccountId: number;
   settlementCurrencyId: number;
   maximumQuoteAgeMinutes: number;

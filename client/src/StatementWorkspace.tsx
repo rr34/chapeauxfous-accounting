@@ -16,6 +16,10 @@ function fullPaths(accounts: Account[]) {
   return new Map(accounts.map((account) => [account.id, resolve(account)]));
 }
 
+function rateSourceKey(id: number | null, settlementCurrencyId: number) {
+  return id == null ? `unassigned-${settlementCurrencyId}` : String(id);
+}
+
 function message(error: unknown) {
   return error instanceof Error ? error.message : "The operation failed.";
 }
@@ -36,8 +40,9 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   const [rateSourceId, setRateSourceId] = useState("");
   const [feeAccountId, setFeeAccountId] = useState("");
   const [rateSources, setRateSources] = useState<Array<{
-    id: number; name: string; fromCurrencyId: number; toCurrencyId: number;
+    id: number | null; name: string; settlementCurrencyId: number;
   }>>([]);
+  const [rateSourcesLoaded, setRateSourcesLoaded] = useState(false);
   const [exchangeExample, setExchangeExample] = useState<{
     description: string | null; date: string; valuationCurrencyCode: string;
     postings: Array<{ accountFullName: string; currencyCode: string; amount: string; memo: string | null;
@@ -61,19 +66,19 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   const latestAssertion = assertions.filter((assertion) => assertion.accountId === account?.id)
     .sort((left, right) => right.date.localeCompare(left.date))[0];
   const activeStatementJob = statementJobs.find((job) => job.status !== "committed") ?? null;
-  const eligibleSources = rateSources.filter((source) =>
-    source.fromCurrencyId === account?.currencyId || source.toCurrencyId === account?.currencyId);
-  const rateSource = eligibleSources.find((source) => String(source.id) === rateSourceId);
-  const settlementCurrencyId = rateSource?.fromCurrencyId === account?.currencyId
-    ? rateSource?.toCurrencyId : rateSource?.fromCurrencyId;
+  const rateSource = rateSources.find((source) => rateSourceKey(source.id, source.settlementCurrencyId) === rateSourceId);
+  const settlementCurrencyId = rateSource?.settlementCurrencyId;
   const eligibleExpenses = postable.filter((candidate) => candidate.type === "expense" && !candidate.suspense
-    && candidate.currencyId === settlementCurrencyId);
+    && candidate.currencyId !== account?.currencyId
+    && (settlementCurrencyId == null || candidate.currencyId === settlementCurrencyId));
   const settlementSuspense = postable.find((candidate) => candidate.suspense
     && candidate.currencyId === settlementCurrencyId);
+  const savedExchange = activeStatementJob?.exchangeImport;
   const exchangeSettingsSaved = includeExchanges
-    ? String(activeStatementJob?.exchangeImport?.referenceRateSourceId) === rateSourceId
-      && String(activeStatementJob?.exchangeImport?.feeAccountId) === feeAccountId && Boolean(settlementSuspense)
-    : !activeStatementJob?.exchangeImport;
+    ? Boolean(savedExchange && rateSource && savedExchange.referenceRateSourceId === rateSource.id
+      && savedExchange.settlementCurrencyId === settlementCurrencyId
+      && String(savedExchange.feeAccountId) === feeAccountId && settlementSuspense)
+    : !savedExchange;
   const canCopyHandoff = Boolean(activeStatementJob && !activeStatementJob.restartRequired
     && ["ready", "processing"].includes(activeStatementJob.status) && suspense && exchangeSettingsSaved && !busy);
   const evidenceSignificance = activeStatementJob == null ? [] : [
@@ -108,19 +113,26 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   useEffect(() => {
     const settings = activeStatementJob?.exchangeImport;
     setIncludeExchanges(Boolean(settings));
-    setRateSourceId(settings ? String(settings.referenceRateSourceId) : "");
+    setRateSourceId(settings ? rateSourceKey(settings.referenceRateSourceId, settings.settlementCurrencyId) : "");
     setFeeAccountId(settings ? String(settings.feeAccountId) : "");
   }, [activeStatementJob?.id, activeStatementJob?.exchangeImport?.referenceRateSourceId,
-    activeStatementJob?.exchangeImport?.feeAccountId]);
+    activeStatementJob?.exchangeImport?.feeAccountId, activeStatementJob?.exchangeImport?.settlementCurrencyId]);
 
   useEffect(() => {
-    if (!includeExchanges) return;
-    let current = true;
-    void api<{ sources: typeof rateSources }>("/exchange-rate-sources", {}, token)
-      .then((result) => { if (current) setRateSources(result.sources); })
-      .catch((failure) => { if (current) setError(message(failure)); });
-    return () => { current = false; };
-  }, [includeExchanges, token]);
+    if (!includeExchanges || !account?.currencyId) return;
+    const controller = new AbortController();
+    setRateSources([]);
+    setRateSourcesLoaded(false);
+    void api<{ sources: typeof rateSources }>(`/exchange-rates/import-sources?currencyId=${account.currencyId}`,
+      { signal: controller.signal }, token)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setRateSources(result.sources);
+        setRateSourcesLoaded(true);
+      })
+      .catch((failure) => { if (!controller.signal.aborted) setError(message(failure)); });
+    return () => controller.abort();
+  }, [account?.currencyId, includeExchanges, token]);
 
   useEffect(() => {
     setExchangeExample(null);
@@ -142,7 +154,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
         `/statement-import-jobs/${activeStatementJob.id}/exchange`, {
           method: "PUT",
           body: JSON.stringify({ settings: includeExchanges
-            ? { referenceRateSourceId: rateSource?.id, feeAccountId: Number(feeAccountId) } : null }),
+            ? { referenceRateSourceId: rateSource?.id, settlementCurrencyId, feeAccountId: Number(feeAccountId) } : null }),
         }, token,
       );
       setStatementJobs((current) => current.map((candidate) => candidate.id === job.id ? job : candidate));
@@ -349,16 +361,23 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
             <label htmlFor={`${exchangeFieldId}-source`}>Independent reference price source</label>
             <AccountCombobox id={`${exchangeFieldId}-source`} label="Independent reference price source" value={rateSourceId} clearOnType={false}
               placeholder="Type to find a reference price source…"
-              choices={eligibleSources.map((source) => ({
-                value: String(source.id), label: source.name,
-                currencyCode: accounts.find((candidate) => candidate.currencyId === (
-                  source.fromCurrencyId === account?.currencyId ? source.toCurrencyId : source.fromCurrencyId
-                ))?.currencyCode ?? "",
+              showChoicesOnEmpty
+              choices={rateSources.map((source) => ({
+                value: rateSourceKey(source.id, source.settlementCurrencyId), label: source.name,
+                currencyCode: accounts.find((candidate) => candidate.currencyId === source.settlementCurrencyId)?.currencyCode ?? "",
               }))}
-              onChange={(value) => { setRateSourceId(value); setFeeAccountId(""); }} />
+              onChange={(value) => {
+                setRateSourceId(value);
+                const next = rateSources.find((source) => rateSourceKey(source.id, source.settlementCurrencyId) === value);
+                const feeAccount = postable.find((candidate) => String(candidate.id) === feeAccountId);
+                if (next && feeAccount && feeAccount.currencyId !== next.settlementCurrencyId) setFeeAccountId("");
+              }} />
+            {rateSourcesLoaded && rateSources.length === 0 && <p className="statement-warning">
+              Exchange Rates has no reference prices or saved sources for {account?.currencyCode}.
+            </p>}
             <label htmlFor={`${exchangeFieldId}-expense`}>Fee and spread expense account</label>
             <AccountCombobox id={`${exchangeFieldId}-expense`} label="Fee and spread expense account" value={feeAccountId} clearOnType={false}
-              disabled={!rateSourceId || activeStatementJob.status !== "ready" || Boolean(busy)}
+              disabled={activeStatementJob.status !== "ready" || Boolean(busy)}
               placeholder="Type to find a fee and spread expense account…"
               choices={eligibleExpenses.map((candidate) => ({
                 value: String(candidate.id), label: paths.get(candidate.id) ?? candidate.name, currencyCode: candidate.currencyCode,
