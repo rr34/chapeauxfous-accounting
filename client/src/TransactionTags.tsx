@@ -12,9 +12,10 @@ export function tagName(tag: LedgerTag) {
 
 type TaggedPage = { tag: LedgerTag; transactions: TransactionDetail[]; nextCursor: string | null };
 
-export function TaggedTransactionGroup({ tagId, token, renderTransaction, onRecurrence, showAccountAmount }: {
+export function TaggedTransactionGroup({ tagId, token, renderTransaction, onRecurrence, columnAccountType }: {
   tagId: number; token: string; renderTransaction: (transaction: TransactionDetail) => ReactNode;
-  onRecurrence: (tag: LedgerTag) => void; showAccountAmount: boolean;
+  onRecurrence: (tag: LedgerTag) => void;
+  columnAccountType?: Account["type"];
 }) {
   const [page, setPage] = useState<TaggedPage | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -45,8 +46,8 @@ export function TaggedTransactionGroup({ tagId, token, renderTransaction, onRecu
       <div className="tagged-transactions-actions"><button type="button" className="secondary" onClick={() => onRecurrence(page.tag)}>
         {page.tag.key === recurrenceKey ? "Edit recurrence" : "Set up recurrence"}
       </button></div>}
-    <TransactionGroupView transactions={page?.transactions ?? []} transactionKey={(transaction) => transaction.id} showAccountAmount={showAccountAmount}
-      renderTransaction={renderTransaction} loadingMessage={loading ? "Loading tagged transactions…" : undefined}
+    <TransactionGroupView transactions={page?.transactions ?? []} transactionKey={(transaction) => transaction.id}
+      renderTransaction={renderTransaction} columnAccountType={columnAccountType} loadingMessage={loading ? "Loading tagged transactions…" : undefined}
       emptyMessage="No transactions have this tag." error={error} />
     {page?.nextCursor && <button type="button" className="secondary" disabled={loading}
       onClick={() => setCursor(page.nextCursor)}>More transactions</button>}

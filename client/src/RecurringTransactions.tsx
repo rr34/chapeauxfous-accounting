@@ -4,7 +4,7 @@ import { addDays, recurrenceCadences, recurrenceDate, suggestRecurrenceCadence,
 import { api } from "./api";
 import { debitIncreasesAccount, unitsToDecimal } from "./money";
 import { formatRegisterDate, GroupedLedgerTransaction, LedgerTransactionRow, movementEffectClass,
-  signedAccountMovement } from "./LedgerTransactionRows";
+  PostingAmountCells } from "./LedgerTransactionRows";
 import type { DisplayTransaction } from "./TransactionDetailView";
 import TransactionGroupView from "./TransactionGroupView";
 import type { Account, LedgerTag, TransactionDetail } from "./types";
@@ -207,7 +207,7 @@ export function RecurrenceSetup({ request, token, account, accounts, onSaved, on
     {!loading && !suggestions.length && rows.length <= 1 && <p className="muted">{series && rows.length === 0
       ? "Open a posted transaction and add it to this series to restore its template."
       : "You can set a schedule using a single past transaction."}</p>}
-    <TransactionGroupView transactions={rows} transactionKey={(entry) => entry.id} showAccountAmount={Boolean(account)}
+    <TransactionGroupView transactions={rows} transactionKey={(entry) => entry.id} columnAccountType={account?.type}
       descriptionHeaderControl={eligible.length > 0 && <button type="button" className="link-button" disabled={loading || busy}
         onClick={() => setChosen(allSelected ? [] : eligible.map(({ id }) => id))}>
         {allSelected ? "Clear all" : "Select all"}
@@ -295,15 +295,15 @@ export function LookAhead({ token, accounts, initialAccountId, onManage, revisio
     </div>
     {dismissError && <p className="error" role="alert">{dismissError}</p>}
     <TransactionGroupView transactions={loading ? [] : displayedRows} transactionKey={(entry) => `${entry.tagId}:${entry.date}`}
-      showAccountAmount={Boolean(account)} forecast
+      showAccountAmount={Boolean(account)} columnAccountType={account?.type} forecast
       dateSort={{ direction: sortDirection, onToggle: () => setSortDirection((direction) => direction === "asc" ? "desc" : "asc") }}
       divider={{ index: todayIndex, label: `Today · ${formatRegisterDate(asOf)}` }}
       loadingMessage={loading ? "Loading projections…" : undefined} error={error}
       emptyMessage="No projected transactions in this view."
       renderTransaction={(entry) => <LedgerTransactionRow date={entry.date} description={entry.transaction.description || "Untitled transaction"}
-        journal projected overdue={entry.overdue} showAccountAmount={Boolean(account)} showOtherAccounts={false}
-        accountAmount={account && signedAccountMovement(entry.amountUnits, account)}
-        accountAmountClass={account && movementEffectClass(entry.amountUnits, account.type)}
+        journal projected overdue={entry.overdue}
+        amountCells={account ? <PostingAmountCells columnAccountType={account.type} amount={unitsToDecimal(entry.amountUnits, account.scale)}
+          currencyCode={account.currencyCode} amountClass={movementEffectClass(entry.amountUnits, account.type)} /> : <></>}
         trailingCells={account && <td className="amount balance">
           {unitsToDecimal(entry.balance, account.scale)} {account.currencyCode}
         </td>}

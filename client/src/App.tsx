@@ -1,5 +1,5 @@
 import { valueExchangePostings } from "../../shared/exchange-postings.mjs";
-import { FormEvent, Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { FormEvent, Fragment, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, downloadEvidenceFile, mcpEndpointUrl } from "./api";
 import { debitIncreasesAccount, decimalToUnits, formatExchangeRate, normalizeDecimalInput, referenceAmount,
   roundedQuotient, signedRoundedQuotient, unitsToDecimal, unitsToGroupedDecimal } from "./money";
@@ -18,7 +18,7 @@ import { AccountTags, TaggedTransactionGroup, tagName, TransactionTags, useTrans
 import TaggedAccounts from "./TaggedAccounts";
 import TransactionDetailView, { type DisplayLine } from "./TransactionDetailView";
 import { formatRegisterDate, GroupedLedgerTransaction, LedgerPostingRow, LedgerTransactionRow,
-  movementEffectClass, signedAccountMovement } from "./LedgerTransactionRows";
+  amountForSide, movementEffectClass, PostingAmountCells, postingSideLabels, postingSides, signedAccountMovement } from "./LedgerTransactionRows";
 import { LookAhead, RecurrenceSetup, type RecurrenceRequest } from "./RecurringTransactions";
 import PastSplitReview from "./PastSplitReview";
 import type {
@@ -591,7 +591,7 @@ type TransactionRate = Omit<TransactionDetail["rates"][number], "id"> & {
 const spreadMemo = /^Spread(?: · |$)/;
 type EditableLine = { id: number | null; accountId: string; amount: string; value: string; memo: string; sourceAt?: string;
   rateDecimal: string; rateDirection: RateDirection; rateChanges: "amount" | "value"; autoBalance: boolean;
-  movementInput?: string; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole;
+  balanceAccountChosen?: boolean; rateSource?: "xrates" | "implied" | "edited"; exchangeRole?: ExchangeRole;
   suspenseFee?: { amountSource: "reference" | "stored" | "manual"; bitcoinAmount: string } };
 type EditableImportRecord = Omit<CanonicalImportRecord, "value_decimal"> & {
   value_decimal: string | null;
@@ -606,33 +606,10 @@ type TransactionCardSave = {
   lineItems: Array<{ id: number | null; accountId: number }>;
 };
 
-function amountForSide(amount: string, side: "debit" | "credit") {
-  const trimmed = amount.trim();
-  const isCredit = trimmed.startsWith("-");
-  if ((side === "credit") !== isCredit || !trimmed) return "";
-  return trimmed.replace(/^[+-]/, "");
-}
-
 function signedAmountForSide(side: "debit" | "credit", value: string) {
   const unsigned = value.trim().replace(/^[+-]/, "");
   if (!unsigned) return "";
   return side === "credit" ? `-${unsigned}` : unsigned;
-}
-
-function reversePostingSign(value: string) {
-  if (!value) return "";
-  if (value.startsWith("-")) return `+${value.slice(1)}`;
-  if (value.startsWith("+")) return `-${value.slice(1)}`;
-  return `-${value}`;
-}
-
-function accountMovementInput(amount: string, accountType: Account["type"]) {
-  const movement = debitIncreasesAccount(accountType) ? amount : reversePostingSign(amount);
-  return movement.startsWith("+") && movement.length > 1 ? movement.slice(1) : movement;
-}
-
-function postingAmountFromMovement(movement: string, accountType: Account["type"]) {
-  return debitIncreasesAccount(accountType) ? movement : reversePostingSign(movement);
 }
 
 type DecimalParts = { units: bigint; scale: number };
@@ -666,13 +643,6 @@ function powerOfTen(exponent: number) {
 function formattedDecimal(units: bigint, scale: number) {
   const value = unitsToDecimal(units.toString(), scale);
   return scale === 0 ? value : value.replace(/\.?0+$/, "");
-}
-
-function signedAccountMovementDecimal(amount: string | null, account: Pick<Account, "type" | "currencyCode">) {
-  const parts = decimalParts(amount);
-  if (!parts) return "—";
-  const movementUnits = parts.units * (debitIncreasesAccount(account.type) ? 1n : -1n);
-  return `${movementUnits > 0n ? "+" : ""}${formattedDecimal(movementUnits, parts.scale)} ${account.currencyCode}`;
 }
 
 function sumDecimals(values: Array<string | null | undefined>, { ignoreBlank = false } = {}) {
@@ -806,13 +776,14 @@ function TransactionEditorModal({ eyebrow, title, onClose, children }: {
 function TransactionCard({ accounts, currencies, initialAccountId, initialTransaction = null,
   initialLineItemId = null, initialDateEditorOpen = false,
   knownBalanceAction = null, evidenceFiles = [],
-  layout = "standard", token, onSaved, onCancel, onDelete, onOpenInvoiceLinks, onBrowseTag, onRecurrence }: {
+  layout = "standard", token, onSaved, onCancel, onDelete, onOpenInvoiceLinks, onBrowseTag, onRecurrence, navigationBlocked }: {
   accounts: Account[]; currencies: Currency[]; initialAccountId: number | null;
   initialTransaction?: TransactionDetail | null; initialLineItemId?: number | null;
   initialDateEditorOpen?: boolean;
   knownBalanceAction?: React.ReactNode;
   evidenceFiles?: EvidenceFile[];
   layout?: "standard" | "register" | "register-edit"; token: string;
+  navigationBlocked?: { current: boolean };
   onSaved: (saved: TransactionCardSave) => Promise<void>; onCancel?: () => void;
   onDelete?: () => void;
   onOpenInvoiceLinks?: (links: LedgerInvoiceLink[]) => void;
@@ -913,7 +884,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const fee = entries.filter(({ line, account }) => line.exchangeRole === "fee" || (account?.type === "expense" && !account.suspense));
     if (new Set(movements.map(({ account }) => account?.currencyId)).size < 2 || initialTransaction?.invoiceLinks?.length) return null;
     const extra = entries.filter((entry) => !movements.includes(entry) && !fee.includes(entry)
-      && (entry.line.accountId || entry.line.memo || entry.line.movementInput || (!entry.line.autoBalance && entry.line.amount)));
+      && (entry.line.accountId || entry.line.memo || (!entry.line.autoBalance && entry.line.amount)));
     return { movements, expenses: fee, extra, fee: fee.length === 1 ? fee[0] : undefined };
   }
 
@@ -1074,7 +1045,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   function addFee() {
     setLines((current) => {
-      const blank = current.findIndex((line) => !line.accountId && !line.memo && !line.movementInput
+      const blank = current.findIndex((line) => !line.accountId && !line.memo
         && (line.autoBalance || (!line.amount && !line.value)));
       const fee = { ...blankLine(), memo: "Stated fee", exchangeRole: "fee" as const };
       return blank === -1 ? [...current, fee] : current.map((line, index) => index === blank ? fee : line);
@@ -1114,7 +1085,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   function registerSpreadRow() {
     return <tr className="register-inline-line auto-balanced"><td /><td>Spread <small>Calculated</small></td>
-      <td /><td className="amount">{spreadAmount()}</td><td>{spreadAccountField()}</td><td /><td /></tr>;
+      <PostingAmountCells columnAccountType={initialAccount?.type} amount={calculatedExchange && exchangeValueAccount
+        ? unitsToDecimal(String(calculatedExchange.spread), exchangeValueAccount.scale) : undefined}
+        currencyCode={exchangeValueAccount?.currencyCode} />
+      <td>{spreadAccountField()}</td><td /><td /></tr>;
   }
 
   function synchronizeLine(line: EditableLine, nextValuationCurrencyId = resolvedValuationCurrencyId) {
@@ -1129,7 +1103,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   function withFeeQuote(line: EditableLine) {
     return line.suspenseFee?.amountSource === "reference"
-      ? synchronizeLine({ ...line, amount: feeQuoteAmount, movementInput: undefined })
+      ? synchronizeLine({ ...line, amount: feeQuoteAmount })
       : line;
   }
 
@@ -1137,66 +1111,61 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     if (useExchangeFormat && (initialTransaction || fitsNewExchange(exchangeShape(current)))) return current;
     const balanceIndex = current.findIndex((line) => line.autoBalance);
     if (balanceIndex < 0) return current;
-    const otherTotal = sumDecimals(current.filter((_, index) => index !== balanceIndex).map((line) => line.value));
-    if (otherTotal == null) return current;
-    const value = negateDecimal(otherTotal);
+    const otherTotal = sumDecimals(current.filter((line, index) => index !== balanceIndex
+      && (layout === "standard" || line.amount.trim() || line.value.trim())).map((line) => line.value));
     const target = current[balanceIndex];
-    const suspenseBalanceAccount = accounts.find((account) => account.suspense && !account.placeholder
-      && !account.archivedAt && account.currencyId === nextValuationCurrencyId);
-    const accountId = isRegisterEdit
-      ? value === "0" ? "" : String(suspenseBalanceAccount?.id ?? "")
-      : target.accountId;
+    const isRegister = layout !== "standard";
+    if (otherTotal == null && !isRegister) return current;
+    const value = otherTotal == null || (isRegister && otherTotal === "0") ? "" : negateDecimal(otherTotal);
+    const suspenseBalanceAccount = isRegisterEdit && value && !target.balanceAccountChosen
+      ? accounts.find((account) => account.suspense && !account.placeholder
+        && !account.archivedAt && account.currencyId === nextValuationCurrencyId)
+      : null;
+    const accountId = isRegisterEdit && !target.balanceAccountChosen
+      ? String(suspenseBalanceAccount?.id ?? "") : target.accountId;
     const account = accountMap.get(Number(accountId));
     const rate = decimalParts(target.rateDecimal);
     let amount = account && account.currencyId !== nextValuationCurrencyId ? "" : value;
-    if (account && account.currencyId !== nextValuationCurrencyId && rate && rate.units > 0n) {
+    if (value && account && account.currencyId !== nextValuationCurrencyId && rate && rate.units > 0n) {
       amount = target.rateDirection === "value-per-amount"
         ? decimalQuotientToScale(value, target.rateDecimal, account.scale) ?? target.amount
         : decimalProductToScale(value, target.rateDecimal, account.scale) ?? target.amount;
     }
     return current.map((line, index) => index === balanceIndex
-      ? synchronizeLine({ ...line, accountId, amount: isRegisterEdit && value === "0" ? "" : amount,
-        value: isRegisterEdit && value === "0" ? "" : value }, nextValuationCurrencyId) : line);
+      ? synchronizeLine({ ...line, accountId, amount, value }, nextValuationCurrencyId) : line);
   }
 
   function updateLine(index: number, patch: Partial<EditableLine>) {
-    const enteringMovement = Object.hasOwn(patch, "movementInput");
-    const manualValue = enteringMovement || Object.hasOwn(patch, "amount") || Object.hasOwn(patch, "value");
+    const manualValue = Object.hasOwn(patch, "amount") || Object.hasOwn(patch, "value");
     setLines((current) => {
       const line = withFeeQuote(current[index]);
-      const consumeBlank = isRegisterEdit && line.autoBalance
-        && (Boolean(patch.accountId) || Object.hasOwn(patch, "memo") || manualValue);
+      const changingAccount = Object.hasOwn(patch, "accountId") && patch.accountId !== line.accountId;
       const chosenAccount = Object.hasOwn(patch, "accountId") ? accountMap.get(Number(patch.accountId)) : null;
       const previousAccount = accountMap.get(Number(line.accountId));
       const needsNativeAmount = line.autoBalance && chosenAccount
         && chosenAccount.currencyId !== resolvedValuationCurrencyId;
-      let amount = needsNativeAmount ? "" : patch.amount ?? line.amount;
-      let movementInput = patch.movementInput ?? line.movementInput;
-      let value = enteringMovement && line.autoBalance ? "" : patch.value ?? line.value;
-      const reassigningMovement = layout !== "standard" && !line.autoBalance && chosenAccount
-        && chosenAccount.id !== previousAccount?.id;
-      if (reassigningMovement && previousAccount) {
-        movementInput ??= accountMovementInput(line.amount, previousAccount.type);
-        if (chosenAccount.currencyId !== previousAccount.currencyId) value = "";
-        else if (debitIncreasesAccount(chosenAccount.type) !== debitIncreasesAccount(previousAccount.type)) {
-          value = reversePostingSign(value);
-        }
+      const amount = needsNativeAmount ? "" : patch.amount ?? line.amount;
+      let value = patch.value ?? line.value;
+      if (layout !== "standard") {
+        if (patch.amount != null && !line.accountId) value = patch.amount;
+        if (!line.autoBalance && chosenAccount && previousAccount
+          && chosenAccount.currencyId !== previousAccount.currencyId) value = "";
       }
-      if ((enteringMovement || reassigningMovement) && movementInput != null) {
-        const account = chosenAccount ?? previousAccount;
-        const movement = decimalParts(movementInput) ? normalizeDecimalInput(movementInput) : movementInput.trim();
-        amount = account ? postingAmountFromMovement(movement, account.type) : "";
-      }
-      const edited = synchronizeLine({ ...line, ...patch, amount, value, movementInput,
+      const edited = synchronizeLine({ ...line, ...patch, amount, value,
         suspenseFee: chosenAccount && (chosenAccount.type !== "expense" || chosenAccount.currencyCode !== "USD")
           ? undefined : manualValue && line.suspenseFee ? { ...line.suspenseFee, amountSource: "manual" } : line.suspenseFee,
-        rateSource: Object.hasOwn(patch, "accountId") && patch.accountId !== line.accountId
-          ? "implied" : line.rateSource,
-        autoBalance: consumeBlank || manualValue ? false : line.autoBalance });
+        rateSource: changingAccount ? "implied" : line.rateSource,
+        balanceAccountChosen: line.autoBalance && chosenAccount ? true : line.balanceAccountChosen,
+        autoBalance: line.autoBalance && !manualValue });
       const updated = current.map((candidate, lineIndex) => lineIndex === index ? edited : candidate);
-      if (consumeBlank) updated.push({ ...blankLine(), autoBalance: true });
-      if (useExchangeFormat && (initialTransaction || fitsNewExchange(exchangeShape(updated))) && line.autoBalance && chosenAccount) {
-        updated[index] = { ...updated[index], amount: "", value: "", autoBalance: false };
+      if (layout !== "standard" && line.autoBalance) {
+        const exchange = useExchangeFormat && (initialTransaction || fitsNewExchange(exchangeShape(updated)));
+        if (chosenAccount && exchange) {
+          updated[index] = { ...edited, amount: "", value: "", autoBalance: false };
+        } else if (needsNativeAmount) {
+          updated[index] = { ...edited, autoBalance: false };
+        }
+        if (!updated[index].autoBalance) updated.push({ ...blankLine(), autoBalance: true });
       }
       return rebalanceLines(updated);
     });
@@ -1221,10 +1190,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     setLines((current) => rebalanceLines(current.map((candidate, position) => {
       if (position !== index) return candidate;
       if (returningToSuspense) {
-        return synchronizeLine({ ...candidate, accountId, movementInput: undefined, rateSource: "implied",
+        return synchronizeLine({ ...candidate, accountId, rateSource: "implied",
           amount: valuingInBitcoin ? candidate.value : returningToSuspense.bitcoinAmount, suspenseFee: undefined });
       }
-      return synchronizeLine({ ...candidate, accountId, movementInput: undefined, rateSource: "implied",
+      return synchronizeLine({ ...candidate, accountId, rateSource: "implied",
         amount: valuingInBitcoin ? "" : candidate.value,
         suspenseFee: { amountSource: valuingInBitcoin ? "reference" : "stored", bitcoinAmount: candidate.amount } });
     })));
@@ -1234,15 +1203,14 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     updateLine(index, { amount: signedAmountForSide(side, value) });
   }
 
-  function registerMovementInput(line: EditableLine, index: number) {
-    const lineAccount = accountMap.get(Number(line.accountId));
-    const accountName = lineAccount?.name ?? "unassigned line";
-    return <input className="amount-input" inputMode="decimal"
-      aria-label={`Signed amount for ${accountName}, line ${index + 1}`}
-      placeholder="± amount"
-      title={lineAccount ? undefined : "Positive increases the account you select. Negative decreases it."}
-      value={line.movementInput ?? (lineAccount ? accountMovementInput(line.amount, lineAccount.type) : "")}
-      onChange={(event) => updateLine(index, { movementInput: event.target.value })} />;
+  function registerAmountCells(line: EditableLine, index: number) {
+    const currencyCode = accountMap.get(Number(line.accountId))?.currencyCode ?? valuationCurrency?.code;
+    return <>{postingSides(initialAccount?.type).map((side) => <td className="amount" key={side}>
+      <input className="amount-input" inputMode="decimal"
+        aria-label={`${postingSideLabels[side]} for line ${index + 1}${currencyCode ? ` (${currencyCode})` : ""}`}
+        placeholder={currencyCode} value={amountForSide(line.amount, side)}
+        onChange={(event) => updateLineAmount(index, side, event.target.value)} />
+    </td>)}</>;
   }
 
   function updateLineRate(index: number, rateDecimal: string) {
@@ -1256,7 +1224,6 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           ? decimalQuotientToScale(line.value, rateDecimal, account?.scale ?? 2)
           : decimalProductToScale(line.value, rateDecimal, account?.scale ?? 2);
         return { ...line, rateDecimal, amount: amount ?? line.amount,
-          movementInput: amount != null && !sameDecimalInput(amount, line.amount) ? undefined : line.movementInput,
           rateSource: "edited", suspenseFee };
       }
       const value = line.rateDirection === "value-per-amount"
@@ -1279,29 +1246,45 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       { ...blankLine(), autoBalance: true }]));
   }
 
+  function removeRegisterLine(index: number) {
+    setLines((current) => {
+      const remaining = current.filter((_, lineIndex) => lineIndex !== index);
+      if (current[index].autoBalance) remaining.push({ ...blankLine(), autoBalance: true });
+      return rebalanceLines(remaining);
+    });
+  }
+
   const visibleLines = isExchange && shape
     ? lines.map((line, index) => ({ line, index })).filter(({ index }) =>
       [...shape.movements, ...shape.expenses, ...shape.extra].some((entry) => entry.index === index))
     : lines.map((line, index) => ({ line, index }));
-  const enteredLines = isRegisterEdit && lines.at(-1)?.autoBalance
+  const enteredLines = layout !== "standard" && lines.at(-1)?.autoBalance
     && !lines.at(-1)?.accountId && !lines.at(-1)?.amount && !lines.at(-1)?.value && !lines.at(-1)?.memo
     ? lines.slice(0, -1) : lines;
   const activeLines = feeReferenceLine ? enteredLines.map(withFeeQuote) : enteredLines;
   const [savedDraft, setSavedDraft] = useState(() => ({ description, date,
     valuationCurrencyId, lines: activeLines }));
+  const [savedExchange] = useState(() => ({ useExchangeFormat, spreadAccountId, exchangeRate }));
   const dirty = isRegisterEdit && (description !== savedDraft.description || date !== savedDraft.date
     || valuationCurrencyId !== savedDraft.valuationCurrencyId || activeLines.length !== savedDraft.lines.length
+    || useExchangeFormat !== savedExchange.useExchangeFormat || spreadAccountId !== savedExchange.spreadAccountId
+    || exchangeRate !== savedExchange.exchangeRate
     || activeLines.some((line, index) => {
       const saved = savedDraft.lines[index];
       if (line.id !== saved.id || line.accountId !== saved.accountId || line.memo !== saved.memo
         || (line.sourceAt ?? "").trim() !== (saved.sourceAt ?? "").trim()
-        || (!line.accountId && (line.movementInput ?? "") !== (saved.movementInput ?? ""))
         || !sameDecimalInput(line.amount, saved.amount) || !sameDecimalInput(line.value, saved.value)) return true;
       if (line.rateSource !== "edited") return false;
       const savedRate = line.rateDirection === saved.rateDirection
         ? saved.rateDecimal : decimalRatio("1", saved.rateDecimal);
       return !sameDecimalInput(line.rateDecimal, savedRate);
     }));
+  useLayoutEffect(() => {
+    if (!navigationBlocked) return;
+    navigationBlocked.current = dirty || busy || tagEditor.busy;
+    return () => { navigationBlocked.current = false; };
+  }, [navigationBlocked, dirty, busy, tagEditor.busy]);
+
   const valueTotal = sumDecimals(activeLines.map((line) => line.value));
   const firstIncompleteLine = activeLines.findIndex((line) => !accountMap.has(Number(line.accountId))
     || !decimalParts(line.amount) || !decimalParts(line.value));
@@ -1335,7 +1318,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   })();
   const hasEnoughLines = activeLines.length >= 2 || singleLineQuantityAdjustment;
   const balanced = valueTotal === "0";
-  const unassignedBalancingLine = isRegisterEdit && lines.at(-1)?.autoBalance
+  const unassignedBalancingLine = layout !== "standard" && lines.at(-1)?.autoBalance
     && Boolean(lines.at(-1)?.value) && !lines.at(-1)?.accountId;
   const canSubmit = isExchange ? Boolean(date && calculatedExchange && !exchangeError)
     : Boolean(date && valuationCurrency && hasEnoughLines
@@ -1344,7 +1327,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   const liveStatus = isExchange ? exchangeError || `Exchange balances in ${exchangeValueAccount?.currencyCode}.`
     : !valuationCurrency ? "Choose the transaction value currency."
     : unassignedBalancingLine ? `Assign an account to the ${lines.at(-1)?.value} ${valuationCurrency.code} balancing line.`
-    : firstIncompleteLine >= 0 && !activeLines[firstIncompleteLine].accountId && activeLines[firstIncompleteLine].movementInput
+    : firstIncompleteLine >= 0 && !activeLines[firstIncompleteLine].accountId && activeLines[firstIncompleteLine].amount
       ? `Choose an account for split ${firstIncompleteLine + 1}.`
     : firstIncompleteLine >= 0 ? `Complete the account, amount, and value for split ${firstIncompleteLine + 1}.`
     : !hasEnoughLines ? "Add a balancing split; only a zero-value quantity adjustment may contain one split."
@@ -1356,7 +1339,9 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   async function submit(event?: FormEvent) {
     event?.preventDefault();
+    if (busy) return;
     if (!canSubmit) { setError(liveStatus); return; }
+    if (navigationBlocked) navigationBlocked.current = true;
     setBusy(true); setError("");
     try {
       if (isExchange && given && received && givenAccount && receivedAccount && exchangeValueAccount && calculatedExchange && outputRate) {
@@ -1505,15 +1490,13 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
       </td></tr>}
       {(isExchange ? visibleLines : activeLines.map((line, index) => ({ line, index }))).map(({ line, index }) => {
         const isSelectedAccountLine = line.id === initialLineItemId;
-        const isThisAccount = Number(line.accountId) === initialAccountId;
         const links = paymentLinks.filter((link) => link.lineItemId === line.id);
         if (links.length) return <tr className="register-inline-line register-transaction-card-line" key={line.id}>
           <td><span className="register-line-marker" aria-hidden="true">↳</span></td>
           <td>{line.memo}
             {onBrowseTag && line.id != null && <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
               onBrowse={onBrowseTag} />}</td>
-          <td className="amount">{isThisAccount ? line.amount : ""}</td>
-          <td className="amount">{isThisAccount ? "" : line.amount}</td>
+          <PostingAmountCells columnAccountType={initialAccount?.type} amount={line.amount} currencyCode={accountMap.get(Number(line.accountId))?.currencyCode} />
           <td title={fullNames.get(Number(line.accountId))}>{fullNames.get(Number(line.accountId))}
             <InvoiceLinksButton links={links} onOpen={onOpenInvoiceLinks} /></td>
           <td /><td />
@@ -1527,25 +1510,22 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
               {splitSourceTime(line, index)}
               {onBrowseTag && line.id != null && <TransactionTags editor={tagEditor} lineItemId={line.id} token={token}
                 onBrowse={onBrowseTag} />}</td>
-            <td>{isThisAccount && registerMovementInput(line, index)}</td>
-            <td>{!isThisAccount && registerMovementInput(line, index)}</td>
+            {registerAmountCells(line, index)}
             <td><div className="split-account-field">
               <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId} clearOnType={false}
                 choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} placeholder={line.autoBalance ? "Unassigned — choose account" : undefined}
                 onChange={(accountId) => changeRegisterLineAccount(index, accountId)} />
-              {!line.autoBalance && (!isSelectedAccountLine || (isExchange && shape != null
+              {(!line.autoBalance || line.balanceAccountChosen) && (!isSelectedAccountLine || (isExchange && shape != null
                 && (shape.movements.length > 2 || shape.extra.some((entry) => entry.index === index))))
                 && <button type="button" className="quiet"
                 aria-label={`Remove line ${index + 1}`}
-                onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>}
+                onClick={() => removeRegisterLine(index)}>×</button>}
             </div>
               {exchangeSpreadChoice(index)}
               {line.suspenseFee?.amountSource === "reference" && <small role="status">{feeQuoteNotice}</small>}
               {line.suspenseFee?.amountSource === "stored" && <small>Filled from the split’s existing USD value.</small>}
               {isSelectedAccountLine && initialAccount && <small>Opened from {fullNames.get(initialAccount.id) ?? initialAccount.name}</small>}
-              {line.autoBalance && line.value && <small>Automatic balancing posting to {line.accountId
-                ? fullNames.get(Number(line.accountId)) ?? "the designated suspense account"
-                : "the designated suspense account"}.</small>}</td>
+              {line.autoBalance && line.value && <small>Balancing amount in {valuationCurrency?.code}.</small>}</td>
             <td /><td />
           </tr>
           {registerEditValueRow(line, index)}
@@ -1578,7 +1558,7 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
             Delete transaction</button>}
           <div className="register-inline-save">
             <span className={`register-inline-status ${canSubmit ? "balanced" : "needs-attention"}`}>{liveStatus}</span>
-            <button type="button" className="secondary" onClick={onCancel}>{dirty ? "Cancel" : "Close"}</button>
+            <button type="button" className="secondary" disabled={busy} onClick={onCancel}>{dirty ? "Cancel" : "Close"}</button>
             <button type="button" className="primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
               {busy ? "Saving…" : "Save changes"}</button>
           </div>
@@ -1588,22 +1568,16 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
   }
 
   if (layout === "register") {
-    const currentAccountAmounts = lines.filter((line) => Number(line.accountId) === initialAccountId
-      && line.amount.trim() !== "").map((line) => line.amount);
-    const currentAccountTotal = currentAccountAmounts.length > 0 ? sumDecimals(currentAccountAmounts) : null;
     return <>
     <tr className="register-new-transaction-row">
       <td><input type="date" aria-label="New transaction date" value={date}
         onChange={(event) => setDate(event.target.value)} /></td>
       <td className="register-description"><input autoFocus aria-label="New transaction description" value={description}
         onChange={(event) => setDescription(event.target.value)} placeholder="Description" /></td>
-      <td className="amount">{initialAccount && currentAccountTotal
-        ? signedAccountMovementDecimal(currentAccountTotal, initialAccount) : null}</td>
-      <td /><td><span className="register-new-label">New transaction</span></td><td /><td />
+      <td /><td /><td><span className="register-new-label">New transaction</span></td><td /><td />
     </tr>
     {visibleLines.map(({ line, index }) => {
       const lineAccount = accountMap.get(Number(line.accountId));
-      const isThisAccount = Number(line.accountId) === initialAccountId;
       const isNative = Boolean(lineAccount && lineAccount.currencyId === resolvedValuationCurrencyId);
       const amount = decimalParts(line.amount);
       const value = decimalParts(line.value);
@@ -1621,15 +1595,14 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
           <td>{exchangePostingLabel(index)}<input aria-label={`Memo for line ${index + 1}`} value={line.memo}
             onChange={(event) => updateLine(index, { memo: event.target.value })} placeholder="Memo" />
             {splitSourceTime(line, index)}</td>
-          <td>{isThisAccount && registerMovementInput(line, index)}</td>
-          <td>{!isThisAccount && registerMovementInput(line, index)}</td>
+          {registerAmountCells(line, index)}
           <td><div className="split-account-field">{index === 0 && initialAccount
             ? <span className="register-fixed-account">{fullNames.get(initialAccount.id) ?? initialAccount.name}</span>
             : <AccountCombobox label={`Account for line ${index + 1}`} value={line.accountId} clearOnType={false}
                 choices={isExchange && exchangeRoleAt(index) === "fee" ? feeChoices : accountChoices} onChange={(accountId) => updateLine(index, { accountId })} />}
             <button type="button" className="quiet" aria-label={`Remove line ${index + 1}`}
-              disabled={index === 0 || lines.length <= 1}
-              onClick={() => setLines((current) => rebalanceLines(current.filter((_, lineIndex) => lineIndex !== index)))}>×</button>
+              disabled={index === 0 || (line.autoBalance && !line.balanceAccountChosen)}
+              onClick={() => removeRegisterLine(index)}>×</button>
           </div></td>
           <td /><td />
         </tr>
@@ -2531,8 +2504,8 @@ type AccountRegisterRow =
   | { kind: "assertion"; date: string; order: number; assertion: BalanceAssertion;
       projectedBalanceUnits: string };
 
-type RegisterSortKey = "date" | "description" | "thisAccount" | "runningBalance"
-  | "knownBalance" | "splitAccounts" | "otherAmounts";
+type RegisterSortKey = "date" | "description" | "debit" | "credit" | "runningBalance"
+  | "knownBalance" | "splitAccounts";
 type RegisterSort = { key: RegisterSortKey; direction: "asc" | "desc" };
 type RegisterAccountingQuestion = {
   lineItemId: number;
@@ -2631,40 +2604,28 @@ function registerRowSplitAccounts(row: AccountRegisterRow, accountId: number,
   return uniqueNames.length === 0 ? null : uniqueNames.join("\u0000");
 }
 
-function registerRowOtherAmounts(row: AccountRegisterRow, accountId: number) {
-  if (row.kind === "assertion") return null;
-  const values = row.kind === "import"
-    ? row.row.otherLines.map((line) => Number(line.amountDecimal))
-    : row.entry.splits.filter((split) => split.accountId !== accountId)
-      .map((split) => Number(unitsToDecimal(split.amountUnits, split.scale)));
-  if (values.length === 0 || values.some((value) => !Number.isFinite(value))) return null;
-  return values.reduce((total, value) => total + value, 0);
-}
-
 function registerRowSortValue(row: AccountRegisterRow, key: RegisterSortKey,
-  account: Account, accountNames: Map<number, string>): string | bigint | number | null {
+  account: Account, accountNames: Map<number, string>): string | bigint | null {
   if (key === "date") return row.date;
   if (key === "description") return registerRowDescription(row);
   if (key === "splitAccounts") return registerRowSplitAccounts(row, account.id, accountNames);
-  if (key === "otherAmounts") return registerRowOtherAmounts(row, account.id);
-  if (key === "thisAccount") {
+  if (key === "debit" || key === "credit") {
     if (row.kind === "assertion") return null;
     const units = BigInt(row.kind === "entry" ? row.totalAmountUnits : row.amountUnits);
-    return units * (debitIncreasesAccount(account.type) ? 1n : -1n);
+    return key === "debit" ? (units >= 0n ? units : null) : (units < 0n ? -units : null);
   }
   if (key === "knownBalance") return row.kind === "assertion" ? BigInt(row.assertion.knownBalanceUnits) : null;
   return row.kind === "assertion" ? null : BigInt(row.projectedBalanceUnits);
 }
 
-function compareRegisterSortValues(left: string | bigint | number | null,
-  right: string | bigint | number | null,
+function compareRegisterSortValues(left: string | bigint | null,
+  right: string | bigint | null,
   direction: RegisterSort["direction"]) {
   if (left == null || right == null) {
     if (left == null && right == null) return 0;
     return left == null ? 1 : -1;
   }
-  const numeric = (typeof left === "bigint" && typeof right === "bigint")
-    || (typeof left === "number" && typeof right === "number");
+  const numeric = typeof left === "bigint" && typeof right === "bigint";
   const comparison = numeric ? left < right ? -1 : left > right ? 1 : 0
     : registerSortCollator.compare(String(left), String(right));
   return direction === "asc" ? comparison : -comparison;
@@ -2757,6 +2718,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
   const [registerSort, setRegisterSort] = useState<RegisterSort>({ key: "date", direction: "desc" });
   const [showNewTransaction, setShowNewTransaction] = useState(false);
   const [selectedTransaction, setSelectedTransaction] = useState<TransactionDetail | null>(null);
+  const transactionNavigationBlocked = useRef(false);
   const seenRecurrenceRevision = useRef(recurrenceRevision);
   const selectedForRecurrence = selectedTransaction?.id;
   useEffect(() => {
@@ -3422,10 +3384,11 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
       if (selectedLineItemId === entry.lineItemId && openDateEditor) setDateEditorOpen(true);
       return;
     }
-    if (selectedTransaction) {
+    if (selectedTransaction && transactionNavigationBlocked.current) {
       setSelectionError("Save or cancel the selected transaction before opening another one.");
       return;
     }
+    if (selectedTransaction) closeSelectedTransaction();
     const request = ++selectionRequest.current;
     setSelectingTransactionId(entry.transactionId); setSelectionError("");
     try {
@@ -3903,8 +3866,8 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
         <thead><tr>
           <RegisterSortHeader label="Date" sortKey="date" sort={registerSort} onSort={changeRegisterSort} />
           <RegisterSortHeader label="Description" sortKey="description" sort={registerSort} onSort={changeRegisterSort} />
-          <RegisterSortHeader label="This account" sortKey="thisAccount" sort={registerSort} onSort={changeRegisterSort} />
-          <RegisterSortHeader label="Other accounts" sortKey="otherAmounts" sort={registerSort} onSort={changeRegisterSort} />
+          {postingSides(account.type).map((side) => <RegisterSortHeader key={side} label={postingSideLabels[side]}
+            sortKey={side} sort={registerSort} onSort={changeRegisterSort} />)}
           <RegisterSortHeader label="Split account(s)" sortKey="splitAccounts" sort={registerSort} onSort={changeRegisterSort} />
           <RegisterSortHeader label="Running balance" sortKey="runningBalance" sort={registerSort} onSort={changeRegisterSort} />
           <RegisterSortHeader label="Known balance" sortKey="knownBalance" sort={registerSort}
@@ -3962,7 +3925,10 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
             const review = importReviews.find((item) => item.importPlanId === row.importPlanId);
             if (!review) return null;
             const busyKey = `${review.importPlanId}:${row.row.externalId}`;
-            const otherAccounts = row.row.otherLines.map((line) => line.accountFullName);
+            const otherLines = row.row.otherLines.map((line) => ({
+              ...line, currencyCode: line.currencyCode ?? accountByFullName.get(line.accountFullName)?.currencyCode ?? account.currencyCode,
+            }));
+            const otherAccounts = otherLines.map((line) => line.accountFullName);
             return <Fragment key={`import-${row.importPlanId}-${row.row.externalId}`}>
               <tr className={`register-import-row ${row.row.decision === "exclude" ? "excluded" : "included"} ${view === "journal" ? "register-journal-header" : ""}`}>
                 <td>{formatRegisterDate(row.date)}</td>
@@ -3978,15 +3944,20 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                       row.row.decision === "include" ? "exclude" : "include")}>
                     {importReviewBusy === busyKey ? "Updating…"
                       : `Imported · ${row.row.decision}`}</button></td>
-                <td className={`amount ${movementEffectClass(row.amountUnits, account.type)}`}>
-                  {signedAccountMovement(row.amountUnits, account)}</td>
-                <td className="amount">{row.row.otherLines.map((line, index) => {
-                  const splitAccount = accountByFullName.get(line.accountFullName);
-                  return <span className="import-other-amount" key={`${line.accountFullName}-${index}`}>
-                    <small>{(line.currencyCode && line.memo) || (otherAccounts.length > 1 ? line.accountFullName : "")}</small>
-                    {splitAccount ? signedAccountMovement(decimalToUnits(line.amountDecimal, splitAccount.scale), splitAccount)
-                      : `${line.amountDecimal} ${line.currencyCode ?? account.currencyCode}`}</span>;
-                })}</td>
+                {view === "basic" ? postingSides(account.type).map((side) => {
+                  const accountAmount = amountForSide(unitsToDecimal(row.amountUnits, account.scale), side);
+                  return <td key={side} className="amount">
+                    {accountAmount && <span className={movementEffectClass(row.amountUnits, account.type)}>
+                      {accountAmount} {account.currencyCode}</span>}
+                    {otherLines.map((line, index) => {
+                      const amount = amountForSide(line.amountDecimal, side);
+                      return amount && <span className="import-other-amount" key={index}>
+                        <small>{line.memo || (otherLines.length > 1 ? line.accountFullName : "")}</small>
+                        {amount} {line.currencyCode}</span>;
+                    })}
+                  </td>;
+                }) : <PostingAmountCells columnAccountType={account.type} amount={view === "auto-split" ? unitsToDecimal(row.amountUnits, account.scale) : undefined}
+                  currencyCode={account.currencyCode} amountClass={movementEffectClass(row.amountUnits, account.type)} />}
                 <td title={otherAccounts.join("\n") || undefined}>
                   {otherAccounts.length === 1 ? otherAccounts[0] : otherAccounts.length > 1 ? "Split" : "—"}</td>
                 <td className="amount balance">{row.row.decision === "include"
@@ -3995,21 +3966,17 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
               </tr>
               {view !== "basic" && [
                 ...(view === "journal" ? [{ accountFullName: fullAccountNames.get(account.id) ?? account.name,
-                  amountDecimal: row.row.amountDecimal, memo: row.row.memo, thisAccount: true }] : []),
-                ...row.row.otherLines.map((line) => ({ ...line, thisAccount: false })),
+                  amountDecimal: row.row.amountDecimal, memo: row.row.memo, currencyCode: account.currencyCode, thisAccount: true }] : []),
+                ...otherLines.map((line) => ({ ...line, thisAccount: false })),
               ].map((line, index) => {
                 const splitAccount = line.thisAccount ? account : accountByFullName.get(line.accountFullName);
                 const amountUnits = splitAccount ? decimalToUnits(line.amountDecimal, splitAccount.scale) : null;
                 return <tr className={`register-line-item-row register-import-line ${row.row.decision === "exclude" ? "excluded" : ""}`}
                   key={`import-line-${row.importPlanId}-${row.row.externalId}-${index}`}>
                   <td></td><td>{line.memo && <small>{line.memo}</small>}</td>
-                  <td className={`amount ${line.thisAccount && amountUnits
-                    ? movementEffectClass(amountUnits, account.type) : ""}`}>
-                    {line.thisAccount && amountUnits ? signedAccountMovement(amountUnits, account) : ""}</td>
-                  <td className={`amount ${!line.thisAccount && splitAccount && amountUnits
-                    ? movementEffectClass(amountUnits, splitAccount.type) : ""}`}>
-                    {!line.thisAccount && splitAccount && amountUnits
-                      ? signedAccountMovement(amountUnits, splitAccount) : !line.thisAccount ? line.amountDecimal : ""}</td>
+                  <PostingAmountCells columnAccountType={account.type} amount={line.amountDecimal}
+                    currencyCode={line.currencyCode}
+                    amountClass={splitAccount && amountUnits ? movementEffectClass(amountUnits, splitAccount.type) : undefined} />
                   <td title={line.accountFullName}><strong>{line.accountFullName}</strong></td><td></td><td></td>
                 </tr>;
               })}
@@ -4101,6 +4068,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                 initialDateEditorOpen={dateEditorOpen}
                 evidenceFiles={entry.evidenceFiles}
                 knownBalanceAction={knownBalanceAction} layout="register-edit" token={token}
+                navigationBlocked={transactionNavigationBlocked}
                 onDelete={selectedTransaction.invoiceLinks?.length ? undefined : () => setDeletingTransactionId(entry.transactionId)}
                 onOpenInvoiceLinks={onOpenInvoiceLinks}
                 onBrowseTag={onBrowseTag}
@@ -4147,13 +4115,14 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                   && !paymentPicker && !bulkEditing && !selectedTransaction &&
                   <button type="button" className="link-button past-split-action" disabled={Boolean(suspenseReviewBusy)}
                     onClick={(event) => { event.stopPropagation(); setPastSplitLineId(entry.lineItemId); }}>Use a past split</button>}</>}
-              accountAmountClass={movementEffectClass(row.totalAmountUnits, account.type)}
-              accountAmount={<>{signedAccountMovement(row.totalAmountUnits, account)}
-                {paymentPicker && view !== "journal" && entry.splits.filter((line) => line.accountId === account.id
+              amountCells={<PostingAmountCells columnAccountType={account.type}
+                amount={view !== "journal" ? unitsToDecimal(row.totalAmountUnits, account.scale) : undefined}
+                currencyCode={account.currencyCode} amountClass={movementEffectClass(row.totalAmountUnits, account.type)}
+                actions={paymentPicker && entry.splits.filter((line) => line.accountId === account.id
                   && isInvoiceDeposit(paymentPicker.target, account, line.amountUnits)).map((line) =>
                   <LedgerInvoicePaymentPicker key={line.lineItemId} {...paymentPicker} lineItemId={line.lineItemId}
                     label={row.currentAccountLineCount > 1 ? signedAccountMovement(line.amountUnits, account) : undefined}
-                    token={token} />)}</>}
+                    token={token} />)} />}
               splitAccounts={counterpartLabel} splitAccountsTitle={counterpartTitle || undefined}
               trailingCells={<><td className="amount balance">{unitsToDecimal(row.projectedBalanceUnits, account.scale)}</td>
                 <td className="amount known-balance">{knownBalanceAction}</td></>} />
@@ -4161,10 +4130,9 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
               .filter((split) => view === "journal" || split.accountId !== account.id)
               .map((split) => {
                 const splitAccount = accountById.get(split.accountId);
-                const isThisAccount = split.accountId === account.id;
-                return <LedgerPostingRow key={split.lineItemId} memo={split.memo} accountName={split.accountName}
-                  accountTitle={fullAccountNames.get(split.accountId) ?? split.accountName} isThisAccount={isThisAccount}
-                  amount={splitAccount && signedAccountMovement(split.amountUnits, splitAccount)}
+                return <LedgerPostingRow key={split.lineItemId} memo={split.memo} accountName={split.accountName} columnAccountType={account.type}
+                  accountTitle={fullAccountNames.get(split.accountId) ?? split.accountName}
+                  amount={unitsToDecimal(split.amountUnits, split.scale)} currencyCode={split.currencyCode}
                   amountClass={splitAccount && movementEffectClass(split.amountUnits, splitAccount.type)}
                   onActivate={bulkEditing ? undefined : () => void activateTransaction(entry, false, split.lineItemId)}
                   lineActions={paymentPicker && isInvoiceDeposit(paymentPicker.target, splitAccount, split.amountUnits)
@@ -5027,7 +4995,7 @@ export default function App() {
     {taggedGroup && <div hidden={recurrenceReview != null || deletionRequest != null}><TransactionEditorModal
       eyebrow="Tagged transactions" title={tagName(taggedGroup)} onClose={() => setTaggedGroup(null)}>
       <TaggedTransactionGroup key={`${taggedGroup.id}:${recurrenceRevision}`} tagId={taggedGroup.id} token={token}
-        showAccountAmount={Boolean(groupAccount)}
+        columnAccountType={groupAccount?.type}
         onRecurrence={(tag) => setRecurrenceReview(tag.key === "accounting.recurrence" ? { tagId: tag.id } : { sourceTag: tag })}
         renderTransaction={(transaction) => <LedgerTransactionDetail transaction={transaction} accounts={accounts} token={token}
           group={{ account: groupAccount }}

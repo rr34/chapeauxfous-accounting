@@ -1,7 +1,9 @@
 import { Fragment, type Key, type ReactNode } from "react";
+import { postingSideLabels, postingSides } from "./LedgerTransactionRows";
+import type { Account } from "./types";
 
 export default function TransactionGroupView<Transaction>({ transactions, transactionKey, renderTransaction,
-  loadingMessage, emptyMessage, error, showAccountAmount = false, descriptionHeaderControl, dateSort, divider, forecast = false }: {
+  loadingMessage, emptyMessage, error, showAccountAmount = false, columnAccountType, descriptionHeaderControl, dateSort, divider, forecast = false }: {
   transactions: readonly Transaction[];
   transactionKey: (transaction: Transaction) => Key;
   renderTransaction: (transaction: Transaction) => ReactNode;
@@ -9,12 +11,13 @@ export default function TransactionGroupView<Transaction>({ transactions, transa
   emptyMessage?: string;
   error?: string;
   showAccountAmount?: boolean;
+  columnAccountType?: Account["type"];
   descriptionHeaderControl?: ReactNode;
   dateSort?: { direction: "asc" | "desc"; onToggle: () => void };
   divider?: { index: number; label: string };
   forecast?: boolean;
 }) {
-  const columnCount = forecast ? (showAccountAmount ? 5 : 3) : (showAccountAmount ? 5 : 4);
+  const columnCount = forecast ? (showAccountAmount ? 6 : 3) : 5;
   const dividerRow = divider && <tr className="transaction-group-divider">
     <td colSpan={columnCount}><div>{divider.label}</div></td>
   </tr>;
@@ -32,8 +35,8 @@ export default function TransactionGroupView<Transaction>({ transactions, transa
           </th> : <th scope="col">Date</th>}<th scope="col">
           <div className="transaction-group-description-heading">{descriptionHeaderControl}Description</div>
         </th>
-          {showAccountAmount && <th scope="col">This account</th>}
-          {!forecast && <th scope="col" className="group-amount-heading">{showAccountAmount ? "Other accounts" : "Amount"}</th>}
+          {(!forecast || showAccountAmount) && postingSides(columnAccountType).map((side) =>
+            <th scope="col" key={side} className="group-amount-heading">{postingSideLabels[side]}</th>)}
           <th scope="col">{forecast ? "Status" : "Split account(s)"}</th>
           {forecast && showAccountAmount && <th scope="col" className="group-amount-heading">Projected running balance</th>}
         </tr></thead>
