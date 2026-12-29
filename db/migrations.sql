@@ -7,6 +7,12 @@
 --   <schema and data SQL>
 --   -- end migration 0006
 
+-- migration 0049: standard-import-exchange-settings
+ALTER TABLE accounting_statement_import_jobs
+  ADD COLUMN IF NOT EXISTS exchange_import_json JSON NULL
+    COMMENT 'Selected independent reference source and fee account for exchanges in this standard import.';
+-- end migration 0049
+
 -- migration 0048: related-accounts-imports
 ALTER TABLE accounting_statement_import_jobs
   ADD COLUMN IF NOT EXISTS anchored_import_json JSON NULL

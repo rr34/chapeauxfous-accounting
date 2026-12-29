@@ -1,5 +1,5 @@
-import RelatedAccountsImport from "./RelatedAccountsImport";
-import { useEffect, useMemo, useRef, useState } from "react";
+import AccountCombobox from "./AccountCombobox";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent } from "react";
 import { api, downloadEvidenceFile, uploadEvidenceFile } from "./api";
 import { unitsToDecimal } from "./money";
@@ -31,7 +31,18 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   const paths = useMemo(() => fullPaths(accounts), [accounts]);
   const postable = accounts.filter((account) => !account.placeholder && !account.archivedAt);
   const [accountId, setAccountId] = useState(initialAccountId == null ? "" : String(initialAccountId));
-  const [includeRelatedAccounts, setIncludeRelatedAccounts] = useState(false);
+  const exchangeFieldId = useId();
+  const [includeExchanges, setIncludeExchanges] = useState(false);
+  const [rateSourceId, setRateSourceId] = useState("");
+  const [feeAccountId, setFeeAccountId] = useState("");
+  const [rateSources, setRateSources] = useState<Array<{
+    id: number; name: string; fromCurrencyId: number; toCurrencyId: number;
+  }>>([]);
+  const [exchangeExample, setExchangeExample] = useState<{
+    description: string | null; date: string; valuationCurrencyCode: string;
+    postings: Array<{ accountFullName: string; currencyCode: string; amount: string; memo: string | null;
+      sourceAt: string | null; quote: { validAt: string; fromDecimal: string; toDecimal: string } | null }>;
+  } | null>(null);
   const [designationId, setDesignationId] = useState("");
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [transactionText, setTransactionText] = useState("");
@@ -50,7 +61,21 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   const latestAssertion = assertions.filter((assertion) => assertion.accountId === account?.id)
     .sort((left, right) => right.date.localeCompare(left.date))[0];
   const activeStatementJob = statementJobs.find((job) => job.status !== "committed") ?? null;
-  const relatedMode = includeRelatedAccounts || Boolean(activeStatementJob?.anchoredImport);
+  const eligibleSources = rateSources.filter((source) =>
+    source.fromCurrencyId === account?.currencyId || source.toCurrencyId === account?.currencyId);
+  const rateSource = eligibleSources.find((source) => String(source.id) === rateSourceId);
+  const settlementCurrencyId = rateSource?.fromCurrencyId === account?.currencyId
+    ? rateSource?.toCurrencyId : rateSource?.fromCurrencyId;
+  const eligibleExpenses = postable.filter((candidate) => candidate.type === "expense" && !candidate.suspense
+    && candidate.currencyId === settlementCurrencyId);
+  const settlementSuspense = postable.find((candidate) => candidate.suspense
+    && candidate.currencyId === settlementCurrencyId);
+  const exchangeSettingsSaved = includeExchanges
+    ? String(activeStatementJob?.exchangeImport?.referenceRateSourceId) === rateSourceId
+      && String(activeStatementJob?.exchangeImport?.feeAccountId) === feeAccountId && Boolean(settlementSuspense)
+    : !activeStatementJob?.exchangeImport;
+  const canCopyHandoff = Boolean(activeStatementJob && !activeStatementJob.restartRequired
+    && ["ready", "processing"].includes(activeStatementJob.status) && suspense && exchangeSettingsSaved && !busy);
   const evidenceSignificance = activeStatementJob == null ? [] : [
     activeStatementJob.evidenceFile.startDate == null && activeStatementJob.evidenceFile.startAmountUnits == null
       ? null : `Start ${activeStatementJob.evidenceFile.startDate ?? "date not found"}${
@@ -70,7 +95,6 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
 
   useEffect(() => {
     setDesignationId("");
-    setIncludeRelatedAccounts(false);
   }, [accountId]);
 
   useEffect(() => () => {
@@ -80,6 +104,52 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   useEffect(() => {
     setHandoffCopied("");
   }, [activeStatementJob?.id]);
+
+  useEffect(() => {
+    const settings = activeStatementJob?.exchangeImport;
+    setIncludeExchanges(Boolean(settings));
+    setRateSourceId(settings ? String(settings.referenceRateSourceId) : "");
+    setFeeAccountId(settings ? String(settings.feeAccountId) : "");
+  }, [activeStatementJob?.id, activeStatementJob?.exchangeImport?.referenceRateSourceId,
+    activeStatementJob?.exchangeImport?.feeAccountId]);
+
+  useEffect(() => {
+    if (!includeExchanges) return;
+    let current = true;
+    void api<{ sources: typeof rateSources }>("/exchange-rate-sources", {}, token)
+      .then((result) => { if (current) setRateSources(result.sources); })
+      .catch((failure) => { if (current) setError(message(failure)); });
+    return () => { current = false; };
+  }, [includeExchanges, token]);
+
+  useEffect(() => {
+    setExchangeExample(null);
+    if (!activeStatementJob?.exchangeImport || !activeStatementJob.importPlanId) return;
+    let current = true;
+    void api<{ exchangeExample: typeof exchangeExample }>(
+      `/statement-import-jobs/${activeStatementJob.id}/exchange-example`, {}, token,
+    ).then((result) => { if (current) setExchangeExample(result.exchangeExample); })
+      .catch((failure) => { if (current) setError(message(failure)); });
+    return () => { current = false; };
+  }, [activeStatementJob?.id, activeStatementJob?.importPlanId, token]);
+
+  async function saveExchangeSettings() {
+    if (!activeStatementJob || (includeExchanges && (!rateSource
+      || !eligibleExpenses.some((candidate) => String(candidate.id) === feeAccountId)))) return;
+    setBusy("exchange"); setError(""); setNotice("");
+    try {
+      const { job } = await api<{ job: StatementImportJob }>(
+        `/statement-import-jobs/${activeStatementJob.id}/exchange`, {
+          method: "PUT",
+          body: JSON.stringify({ settings: includeExchanges
+            ? { referenceRateSourceId: rateSource?.id, feeAccountId: Number(feeAccountId) } : null }),
+        }, token,
+      );
+      setStatementJobs((current) => current.map((candidate) => candidate.id === job.id ? job : candidate));
+      setNotice("Exchange settings saved.");
+    } catch (failure) { setError(message(failure)); }
+    finally { setBusy(""); }
+  }
 
   async function loadStatementJobs() {
     if (!account) { setStatementJobs([]); return; }
@@ -164,7 +234,7 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
   }
 
   async function copyAgentHandoff(kind: "statement" | "transactions") {
-    if (!activeStatementJob || !suspense) return;
+    if (!activeStatementJob || !canCopyHandoff) return;
     try {
       await navigator.clipboard.writeText(kind === "statement"
         ? activeStatementJob.copiedPrompt : activeStatementJob.transactionListCopiedPrompt);
@@ -267,18 +337,50 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
             onClick={() => void clearSourceEvidence()}>
             {busy === "delete-evidence" ? "Clearing…" : "Clear saved source evidence"}</button></div></div>}
 
-        {activeStatementJob?.status === "ready" && !activeStatementJob.anchoredImport && <label className="related-import-choice">
-          <input type="checkbox" checked={includeRelatedAccounts}
-            onChange={(event) => setIncludeRelatedAccounts(event.target.checked)} /> Include related accounts
-        </label>}
-        {relatedMode && activeStatementJob && <RelatedAccountsImport key={activeStatementJob.id}
-          job={activeStatementJob} accounts={accounts} paths={paths} token={token}
-          onSaved={(saved) => setStatementJobs((current) => current.map((job) => job.id === saved.id ? saved : job))}
-          onCommitted={async () => {
-            setNotice("Related-accounts import posted."); setIncludeRelatedAccounts(false);
-            await loadStatementJobs(); await onChanged();
-          }} />}
-        {!relatedMode && <>
+        {activeStatementJob?.restartRequired && <p className="statement-warning">
+          Restart from the saved source evidence to use the standard import.
+        </p>}
+        {activeStatementJob && !activeStatementJob.restartRequired && <fieldset disabled={activeStatementJob.status !== "ready" || Boolean(busy)}>
+          <label className="related-import-choice">
+            <input type="checkbox" checked={includeExchanges}
+              onChange={(event) => setIncludeExchanges(event.target.checked)} /> Includes currency exchanges
+          </label>
+          {includeExchanges && <>
+            <label htmlFor={`${exchangeFieldId}-source`}>Independent reference price source</label>
+            <AccountCombobox id={`${exchangeFieldId}-source`} label="Independent reference price source" value={rateSourceId} clearOnType={false}
+              placeholder="Type to find a reference price source…"
+              choices={eligibleSources.map((source) => ({
+                value: String(source.id), label: source.name,
+                currencyCode: accounts.find((candidate) => candidate.currencyId === (
+                  source.fromCurrencyId === account?.currencyId ? source.toCurrencyId : source.fromCurrencyId
+                ))?.currencyCode ?? "",
+              }))}
+              onChange={(value) => { setRateSourceId(value); setFeeAccountId(""); }} />
+            <label htmlFor={`${exchangeFieldId}-expense`}>Fee and spread expense account</label>
+            <AccountCombobox id={`${exchangeFieldId}-expense`} label="Fee and spread expense account" value={feeAccountId} clearOnType={false}
+              disabled={!rateSourceId || activeStatementJob.status !== "ready" || Boolean(busy)}
+              placeholder="Type to find a fee and spread expense account…"
+              choices={eligibleExpenses.map((candidate) => ({
+                value: String(candidate.id), label: paths.get(candidate.id) ?? candidate.name, currencyCode: candidate.currencyCode,
+              }))}
+              onChange={setFeeAccountId} />
+            {rateSource && !settlementSuspense && <p className="statement-warning">
+              Designate a suspense account in the settlement currency to import exchanges.
+            </p>}
+          </>}
+          {(includeExchanges || activeStatementJob.exchangeImport) && activeStatementJob.status === "ready"
+            && <button type="button" className="secondary" disabled={includeExchanges
+              && (!rateSource || !eligibleExpenses.some((candidate) => String(candidate.id) === feeAccountId))}
+              onClick={() => void saveExchangeSettings()}>Save exchange settings</button>}
+        </fieldset>}
+        {exchangeExample && <div className="statement-file">
+          <strong>Exchange example · {exchangeExample.description || exchangeExample.date}</strong>
+          {exchangeExample.postings.map((line, index) => <span key={index}>
+            {line.accountFullName} · {line.amount} {line.currencyCode}{line.memo && ` · ${line.memo}`}
+            {line.sourceAt && ` · ${line.sourceAt}`}
+            {line.quote && ` · Reference quote ${line.quote.toDecimal} ${exchangeExample.valuationCurrencyCode} per ${line.quote.fromDecimal} ${line.currencyCode} at ${line.quote.validAt}`}
+          </span>)}
+        </div>}
         <h3>2. Designate where unknown sides wait</h3>
         {suspense && <p className="statement-file">Suspense account: {paths.get(suspense.id)} · {suspense.currencyCode}</p>}
         {account?.suspense && !suspense && <p className="statement-warning">This statement account is designated as the suspense account. Clear that designation in the chart of accounts before importing its own statement.</p>}
@@ -307,14 +409,13 @@ export default function StatementWorkspace({ accounts, assertions, token, initia
         </ol>}
         <p className="muted">Transaction-list intake needs only each movement’s date, signed amount, and useful identifying text. The agent may discard headings, incidental categories, formatting, navigation, and other copied noise. No category guessing happens during intake; unknown counterlines wait in the designated suspense account.</p>
         {activeStatementJob && <button type="button" className={`primary handoff-copy${handoffCopied === "statement" ? " copied" : ""}`}
-          disabled={!activeStatementJob || !suspense || Boolean(busy)}
+          disabled={!canCopyHandoff}
           onClick={() => void copyAgentHandoff("statement")} aria-live="polite">
           {handoffCopied === "statement" ? "✓ Copied to clipboard" : "Copy statement-import handoff"}</button>}
         {activeStatementJob && <button type="button"
           className={`primary handoff-copy${handoffCopied === "transactions" ? " copied" : ""}`}
-          disabled={!suspense || Boolean(busy)} onClick={() => void copyAgentHandoff("transactions")} aria-live="polite">
+          disabled={!canCopyHandoff} onClick={() => void copyAgentHandoff("transactions")} aria-live="polite">
           {handoffCopied === "transactions" ? "✓ Copied to clipboard" : "Copy transaction-list handoff"}</button>}
-        </>}
         {activeStatementJob && activeStatementJob.status !== "committed" && <button type="button" className="secondary"
           disabled={Boolean(busy)} onClick={() => void restartStatementJob()}>
           {busy === "restart" ? "Restarting…" : "Restart from source evidence"}</button>}

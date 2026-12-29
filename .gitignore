@@ -8,5 +8,5 @@ coverage/
 api/data/artifacts/
 api/data/evidence/
 
-text.*
+text*
 gnucash*

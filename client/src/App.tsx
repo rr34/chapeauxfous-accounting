@@ -831,8 +831,10 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
     const [rate] = initialTransaction.rates;
     const candidates = initialTransaction.lineItems.filter((line) => spreadMemo.test(line.memo ?? "")
       && line.currencyId === rate.toCurrencyId && accountMap.get(line.accountId)?.type === "expense");
-    const movements = initialTransaction.lineItems.filter((line) =>
-      ["asset", "liability"].includes(accountMap.get(line.accountId)?.type ?? ""));
+    const movements = initialTransaction.lineItems.filter((line) => {
+      const account = accountMap.get(line.accountId);
+      return account?.suspense || account?.type === "asset" || account?.type === "liability";
+    });
     if (candidates.length === 1 && movements.length === 2
       && movements.some((line) => line.currencyId === rate.fromCurrencyId)
       && movements.some((line) => line.currencyId === rate.toCurrencyId)) {
@@ -907,8 +909,8 @@ function TransactionCard({ accounts, currencies, initialAccountId, initialTransa
 
   function exchangeShape(current: EditableLine[]) {
     const entries = current.map((line, index) => ({ line, index, account: accountMap.get(Number(line.accountId)) }));
-    const movements = entries.filter(({ account }) => account?.type === "asset" || account?.type === "liability");
-    const fee = entries.filter(({ line, account }) => line.exchangeRole === "fee" || account?.type === "expense");
+    const movements = entries.filter(({ account }) => account?.suspense || account?.type === "asset" || account?.type === "liability");
+    const fee = entries.filter(({ line, account }) => line.exchangeRole === "fee" || (account?.type === "expense" && !account.suspense));
     if (new Set(movements.map(({ account }) => account?.currencyId)).size < 2 || initialTransaction?.invoiceLinks?.length) return null;
     const extra = entries.filter((entry) => !movements.includes(entry) && !fee.includes(entry)
       && (entry.line.accountId || entry.line.memo || entry.line.movementInput || (!entry.line.autoBalance && entry.line.amount)));
@@ -3753,7 +3755,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           {review.signsReversed ? " Signs have been reversed by the user in this preview." : ""}</small>}
         <small>Saved in this account register. Review the highlighted rows below, then accept to post them. Expires {formatImportReviewExpiry(review.expiresAt)}.</small></div>
       <div className="register-heading-actions">
-        {review.sourceSystem === "single_account_transaction_list" && <button type="button"
+        {review.sourceSystem === "single_account_transaction_list" && !review.containsExchanges && <button type="button"
           className="secondary" disabled={importReviewBusy !== ""}
           onClick={() => void reverseImportReviewSigns(review)}>
           {importReviewBusy === `${review.importPlanId}:reverse-signs` ? "Reversing…"

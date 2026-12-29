@@ -158,8 +158,8 @@ export const statementImportJobObjectDescription = Object.freeze({
   types: [{
     id: "accounting.statement_import_job",
     title: "Account evidence import job",
-    summary: "One disposable owner-scoped processing run for immutable statement or transaction-list evidence bound to one anchor account and optional user-selected related accounts.",
-    aliases: ["statement job", "pending statement", "statement import", "transaction list import", "related-accounts import"],
+    summary: "One disposable owner-scoped processing run for immutable statement or transaction-list evidence bound to one account with optional exchange settings.",
+    aliases: ["statement job", "pending statement", "statement import", "transaction list import"],
     identity: { field: "id", summary: "Disposable provider-owned statement-job UUID." },
     reference: { field: "sourceRef", summary: "Stable accounting://statement-import-jobs/{id} reference for this run." },
     display: { field: "displayName", summary: "Source filename, statement account, and current job state." },

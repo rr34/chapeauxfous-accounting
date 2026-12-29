@@ -4,7 +4,8 @@ import { access, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/pr
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withPoolTransaction } from "./db.js";
-import { readAnchoredImportSettings } from "./anchored-import.js";
+import { z } from "zod";
+import { listRateSources } from "./exchange-rate-sources.js";
 
 export const STATEMENT_EVIDENCE_MAX_BYTES = 64 * 1024 * 1024;
 export const STATEMENT_EVIDENCE_MEDIA_TYPE = "application/pdf";
@@ -221,6 +222,46 @@ function downloadDescriptor(evidence) {
   };
 }
 
+export const exchangeImportSettingsSchema = z.object({
+  referenceRateSourceId: z.number().int().positive(),
+  feeAccountId: z.number().int().positive(),
+  settlementCurrencyId: z.number().int().positive(),
+  maximumQuoteAgeMinutes: z.number().int().positive(),
+}).strict();
+
+export async function configureStatementExchangeImport({ pool, personId, statementImportJobId, settings }) {
+  const parsed = exchangeImportSettingsSchema.pick({ referenceRateSourceId: true, feeAccountId: true })
+    .nullable().safeParse(settings);
+  if (!parsed.success) throw statementError("Choose a reference price source and expense account.", "INVALID_EXCHANGE_IMPORT_SETTINGS");
+  return withPoolTransaction(pool, async (connection) => {
+    const job = await loadStatementJob(connection, personId, statementImportJobId, { lock: true });
+    if (job.job_status !== "ready" || job.anchored_import_json) {
+      throw statementError("Restart from the source evidence to change exchange settings.", "STATEMENT_JOB_NOT_READY", undefined, 409);
+    }
+    let configured = null;
+    if (parsed.data) {
+      const source = (await listRateSources(connection, personId)).find((item) => item.id === parsed.data.referenceRateSourceId);
+      const currencyId = Number(job.account_currency_id);
+      const settlementCurrencyId = source?.fromCurrencyId === currencyId ? source.toCurrencyId
+        : source?.toCurrencyId === currencyId ? source.fromCurrencyId : null;
+      if (!settlementCurrencyId) throw statementError("Choose a source that covers the import account’s currency.", "INVALID_EXCHANGE_IMPORT_SOURCE");
+      const [fees] = await connection.query(
+        `SELECT account_id FROM accounts WHERE account_id = ? AND owner_person_id = ? AND account_currency_id = ?
+           AND AccountType = 'expense' AND is_placeholder = 0 AND is_suspense = 0 AND archived_at IS NULL`,
+        [parsed.data.feeAccountId, personId, settlementCurrencyId],
+      );
+      if (!fees.length) throw statementError("Choose an active expense account in the settlement currency.", "INVALID_EXCHANGE_IMPORT_FEE_ACCOUNT");
+      configured = { ...parsed.data, settlementCurrencyId, maximumQuoteAgeMinutes: 60 };
+    }
+    await connection.query(
+      `UPDATE accounting_statement_import_jobs SET exchange_import_json = ?, updated_at = UTC_TIMESTAMP(6)
+          WHERE statement_import_job_id = ? AND owner_person_id = ?`,
+      [configured && JSON.stringify(configured), job.statement_import_job_id, ownerId(personId)],
+    );
+    return getStatementImportJob({ pool: connection, personId, statementImportJobId });
+  });
+}
+
 function statementJobValue(row) {
   const id = String(row.statement_import_job_id);
   const evidence = evidenceValue(row);
@@ -250,16 +291,14 @@ function statementJobValue(row) {
     download: downloadDescriptor(evidence),
     copiedPrompt: copiedPrompt(id, evidence.mediaType),
     transactionListCopiedPrompt: transactionListCopiedPrompt(id),
-    ...(row.anchored_import_json == null ? {} : {
-      anchoredImport: readAnchoredImportSettings(JSON.parse(row.anchored_import_json)),
-      anchoredCopiedPrompt: `Process my related-accounts Accounting import at accounting://statement-import-jobs/${id}. Call start_anchored_import_job. Apply the saved account rules and instructions, and prepare one preview for review.`,
-    }),
+    ...(row.anchored_import_json == null ? {} : { restartRequired: true }),
+    ...(row.exchange_import_json == null ? {} : { exchangeImport: JSON.parse(row.exchange_import_json) }),
   };
 }
 
 const statementJobSelect = `
   SELECT sij.statement_import_job_id, sij.account_id, sij.evidence_file_id, sij.job_status,
-         sij.import_plan_id, sij.canonical_artifact_id, sij.anchored_import_json, sij.created_at, sij.updated_at, sij.committed_at,
+         sij.import_plan_id, sij.canonical_artifact_id, sij.anchored_import_json, sij.exchange_import_json, sij.created_at, sij.updated_at, sij.committed_at,
          ef.original_file_name, ef.media_type, ef.byte_size, ef.sha256, ef.storage_key,
          ef.start_date, ef.start_amount_units, ef.end_date, ef.end_amount_units,
          ef.currency_id AS evidence_currency_id,
@@ -463,7 +502,7 @@ export async function listEvidenceFileObjectsPage(pool, personId, {
   return { objects, nextCursor: rows.length > resolvedLimit ? String(objects.at(-1).id) : null };
 }
 
-export async function startStatementImportJob({ pool, personId, statementImportJobId, anchored = false }) {
+export async function startStatementImportJob({ pool, personId, statementImportJobId }) {
   const existing = await getStatementImportJob({ pool, personId, statementImportJobId });
   if (![...STATEMENT_EVIDENCE_MEDIA_TYPES, TRANSACTION_LIST_EVIDENCE_MEDIA_TYPE]
     .includes(existing.evidenceFile.mediaType)) {
@@ -474,8 +513,8 @@ export async function startStatementImportJob({ pool, personId, statementImportJ
     await connection.query("SELECT person_id FROM people2_people WHERE person_id = ? FOR UPDATE",
       [ownerId(personId)]);
     const row = await loadStatementJob(connection, personId, statementImportJobId, { lock: true });
-    if (Boolean(row.anchored_import_json) !== anchored) {
-      throw statementError("Use the handoff for the saved import mode.", "IMPORT_MODE_MISMATCH", undefined, 409);
+    if (row.anchored_import_json) {
+      throw statementError("Restart this import from its saved evidence to use the standard workflow.", "IMPORT_MODE_MISMATCH", undefined, 409);
     }
     let transitioned = false;
     if (row.job_status === "ready") {
@@ -594,9 +633,9 @@ export async function restartStatementImportJob({ pool, personId, statementImpor
     }
     await connection.query(
       `INSERT INTO accounting_statement_import_jobs
-        (statement_import_job_id, owner_person_id, account_id, evidence_file_id, job_status, anchored_import_json)
+        (statement_import_job_id, owner_person_id, account_id, evidence_file_id, job_status, exchange_import_json)
        VALUES (?, ?, ?, ?, 'ready', ?)`,
-      [newJobId, ownerId(personId), row.account_id, row.evidence_file_id, row.anchored_import_json ?? null],
+      [newJobId, ownerId(personId), row.account_id, row.evidence_file_id, row.exchange_import_json ?? null],
     );
     return { canonicalArtifactId: row.canonical_artifact_id == null ? null : String(row.canonical_artifact_id) };
   });

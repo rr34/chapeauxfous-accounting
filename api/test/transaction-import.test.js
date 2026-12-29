@@ -48,7 +48,6 @@ function memoryPool() {
     statementJobs: [],
     lineItemEvidenceLinks: [],
     assertionEvidenceLinks: [],
-    anchoredMatches: [],
     plans: new Map(),
     nextTransactionId: 100,
     nextLineItemId: 1000,
@@ -64,7 +63,7 @@ function memoryPool() {
         transactions: state.transactions, lineItems: state.lineItems, rates: state.rates,
         tags: state.tags, tagJoins: state.tagJoins, balanceAssertions: state.balanceAssertions,
         statementJobs: state.statementJobs, lineItemEvidenceLinks: state.lineItemEvidenceLinks,
-        assertionEvidenceLinks: state.assertionEvidenceLinks, anchoredMatches: state.anchoredMatches,
+        assertionEvidenceLinks: state.assertionEvidenceLinks,
         plans: [...state.plans], nextTransactionId: state.nextTransactionId,
         nextLineItemId: state.nextLineItemId, nextRateId: state.nextRateId, nextTagId: state.nextTagId,
       });
@@ -82,7 +81,6 @@ function memoryPool() {
           state.statementJobs = snapshot.statementJobs;
           state.lineItemEvidenceLinks = snapshot.lineItemEvidenceLinks;
           state.assertionEvidenceLinks = snapshot.assertionEvidenceLinks;
-          state.anchoredMatches = snapshot.anchoredMatches;
           state.plans = new Map(snapshot.plans);
           state.nextTransactionId = snapshot.nextTransactionId;
           state.nextLineItemId = snapshot.nextLineItemId;
@@ -92,57 +90,6 @@ function memoryPool() {
         release() {},
         async query(sql, params = []) {
           if (sql.startsWith("DELETE FROM accounting_import_plans")) return [{ affectedRows: 0 }];
-          if (sql.includes("SELECT account_id, evidence_file_id, job_status, import_plan_id, anchored_import_json")) {
-            return [state.statementJobs.filter((job) => job.owner_person_id === params[0] && job.statement_import_job_id === params[1])];
-          }
-          if (sql.includes("SELECT account_id, is_suspense FROM accounts")) {
-            return [state.accounts.filter((account) => params[1].includes(account.account_id))];
-          }
-          if (sql.includes("SELECT xrate_source_id FROM xrate_sources")) return [[{ xrate_source_id: params[1] }]];
-          if (sql.includes("FROM accounting_anchored_import_matches")) {
-            return [state.anchoredMatches.filter((match) => match.owner_person_id === params[0]
-              && match.source_system === params[1] && params[2].includes(match.source_id))];
-          }
-          if (sql.includes("FROM line_items chosen JOIN transactions t")) {
-            const picked = state.lineItems.find((line) => line.line_item_id === params[1]);
-            const transaction = state.transactions.find((row) => row.transaction_id === picked?.transaction_id
-              && row.owner_person_id === params[0]);
-            return [transaction ? state.lineItems.filter((line) => line.transaction_id === transaction.transaction_id)
-              .map((line) => ({ ...transaction, ...line, date: transaction.TransactionDate, amount: line.amount_units,
-                value: line.value_units, open_question: line.open_question ?? 0 })) : []];
-          }
-          if (sql.includes("INSERT INTO accounting_anchored_import_matches")) {
-            const [owner_person_id, transaction_id, source_system, source_id, source_fingerprint] = params;
-            state.anchoredMatches.push({ owner_person_id, transaction_id, source_system, source_id, source_fingerprint });
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.startsWith("DELETE FROM line_items WHERE line_item_id = ? AND transaction_id = ?")) {
-            state.lineItems = state.lineItems.filter((line) =>
-              line.line_item_id !== params[0] || line.transaction_id !== params[1]);
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("UPDATE transactions SET UpdatedAt")) return [{ affectedRows: 1 }];
-          if (sql.includes("UPDATE accounting_statement_import_jobs SET import_plan_id")) {
-            const job = state.statementJobs.find((item) => item.owner_person_id === params[1]
-              && item.statement_import_job_id === params[2]);
-            job.import_plan_id = params[0];
-            job.job_status = "preview_ready";
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("INSERT IGNORE INTO line_item_evidence_links") && sql.includes("SELECT ?,")) {
-            const [evidenceFileId, transactionId, accountId] = params;
-            for (const line of state.lineItems.filter((item) => item.transaction_id === transactionId && item.account_id === accountId)) {
-              state.lineItemEvidenceLinks.push({ evidence_file_id: evidenceFileId,
-                line_item_id: line.line_item_id, source_record_id: line.source_id });
-            }
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("UPDATE accounting_statement_import_jobs SET job_status = 'committed'")) {
-            const job = state.statementJobs.find((item) => item.owner_person_id === params[0]
-              && item.statement_import_job_id === params[1]);
-            job.job_status = "committed";
-            return [{ affectedRows: 1 }];
-          }
           if (sql.includes("FROM accounting_statement_import_jobs sij")
               && sql.includes("JOIN accounting_evidence_files")) {
             const [jobId, ownerPersonId] = params;
@@ -1154,112 +1101,59 @@ test("transaction import normalizes and summarizes durable question metadata on 
   ]);
 });
 
-test("a related-accounts preview replaces checking suspense without changing its reconciled posting", async () => {
+test("standard account import values a sale before adding cash to suspense", async () => {
+  const { compileSingleAccountStatementImport } = await import("../src/single-account-import.js");
   const pool = memoryPool();
-  const jobId = "a2c29541-fd35-4a63-9198-84c72cd8c616";
   pool.state.currencies.push({ currency_id: 3, owner_person_id: 7, CurrencyAbbreviation: "BTC", scale: 8 });
   pool.state.accounts.push(
     { account_id: 30, AccountName: "Coinbase BTC", parent_account_id: 10, AccountType: "asset",
-      account_currency_id: 3, is_placeholder: 0, archived_at: null, is_suspense: 0 },
+      account_currency_id: 3, is_placeholder: 0, archived_at: null },
     { account_id: 31, AccountName: "Conversion Costs", parent_account_id: 20, AccountType: "expense",
-      account_currency_id: 1, is_placeholder: 0, archived_at: null, is_suspense: 0 },
+      account_currency_id: 1, is_placeholder: 0, archived_at: null },
     { account_id: 32, AccountName: "USD Suspense", parent_account_id: 10, AccountType: "asset",
       account_currency_id: 1, is_placeholder: 0, archived_at: null, is_suspense: 1 },
+    { account_id: 33, AccountName: "BTC Suspense", parent_account_id: 10, AccountType: "asset",
+      account_currency_id: 3, is_placeholder: 0, archived_at: null, is_suspense: 1 },
   );
-  pool.state.statementJobs.push({
-    owner_person_id: 7, statement_import_job_id: jobId, account_id: 30, evidence_file_id: 99,
-    job_status: "processing", import_plan_id: null,
-    anchored_import_json: JSON.stringify({
-      accounts: [
-        { accountId: 11, role: "preserve" }, { accountId: 32, role: "suspense" }, { accountId: 31, role: "expense" },
-      ], referenceRateSourceId: 12, maximumQuoteAgeMinutes: 5,
-    }),
-  });
   pool.state.referenceRates.push(
     { xrate_id: 90, xrate_source_id: 12, owner_person_id: 7, ValidAt: "2026-12-24 17:17:00",
       from_currency_id: 3, to_currency_id: 1, from_units: "100000000", to_units: "5000000" },
     { xrate_id: 91, xrate_source_id: 13, owner_person_id: 7, ValidAt: "2026-12-24 17:17:59",
       from_currency_id: 3, to_currency_id: 1, from_units: "100000000", to_units: "9900000" },
   );
-  pool.state.transactions.push({
-    transaction_id: 70, owner_person_id: 7, TransactionDate: "2026-12-26", TransactionState: "posted", valuation_currency_id: 1,
-  });
-  const checking = {
-    transaction_id: 70, line_item_id: 71, account_id: 11, side: "debit", amount_magnitude_units: "370063",
-    value_magnitude_units: "370063", amount_units: "370063", value_units: "370063",
-    memo: "Bank credit", reconciliation_state: "reconciled", source_at_utc: null,
+  const accounts = pool.state.accounts.map((row) => ({
+    id: row.account_id, name: row.AccountName, parentAccountId: row.parent_account_id, type: row.AccountType,
+    currencyId: row.account_currency_id, currencyCode: row.account_currency_id === 3 ? "BTC" : "USD",
+    suspense: Boolean(row.is_suspense), placeholder: Boolean(row.is_placeholder),
+  }));
+  const sale = {
+    externalId: "sale-row", sourceRecordId: "sale-row", transactionDate: "2026-12-24", amountDecimal: "-0.075",
+    exchange: { sourceAt: "2026-12-24T17:17:59Z", settlementAmount: "3700.63",
+      settlementSourceRecordId: "withdrawal-row", feeAmount: "-2.00" },
   };
-  pool.state.lineItems.push(checking, {
-    transaction_id: 70, line_item_id: 72, account_id: 32, side: "credit", amount_magnitude_units: "370063",
-    value_magnitude_units: "370063", amount_units: "-370063", value_units: "-370063",
-    memo: "Unknown transfer", reconciliation_state: "unreconciled", open_question: 1,
-  });
-  const trade = {
-    externalId: "coinbase-sale", transactionDate: "2026-12-26", valuationCurrencyCode: "USD",
-    replaceSuspenseLineId: 72, feeAccountFullName: "Expenses:Conversion Costs",
-    lineItems: [
-      { accountFullName: "Assets:Checking", amountDecimal: "3700.63" },
-      { accountFullName: "Assets:Coinbase BTC", externalId: "sale-row", amountDecimal: "-0.075",
-        sourceAt: "2026-12-24T17:17:59Z", valueDecimal: "0" },
-    ],
-  };
-  const options = { pool, personId: 7, sourceSystem: "coinbase", anchoredJobId: jobId };
-  const missingTime = await previewTransactionImport({ ...options, transactions: [{
-    ...trade, lineItems: [trade.lineItems[0], { ...trade.lineItems[1], sourceAt: null }],
-  }] });
-  assert.equal(missingTime.transactions[0].errors[0].code, "ANCHORED_IMPORT_QUOTE_REQUIRED");
-  await assert.rejects(previewTransactionImport({ ...options,
-    transactions: [{ ...trade, replaceSuspenseLineId: null }] }), { code: "INVALID_ANCHORED_IMPORT" });
-
-  const originalSettings = pool.state.statementJobs[0].anchored_import_json;
-  const addOnlySuspense = JSON.parse(originalSettings);
-  addOnlySuspense.accounts[1].role = "add_only";
-  pool.state.statementJobs[0].anchored_import_json = JSON.stringify(addOnlySuspense);
-  await assert.rejects(previewTransactionImport({ ...options, transactions: [trade] }),
-    /requires the Add, match, and clear rule/);
-  pool.state.statementJobs[0].anchored_import_json = originalSettings;
-
-  const preview = await previewTransactionImport({ ...options, transactions: [trade] });
-  assert.equal(preview.wouldCreateTransactionCount, 0);
-  assert.equal(preview.wouldReuseTransactionCount, 1);
-  assert.equal(preview.summary.anchoredReview.accountChanges.find((row) => row.accountId === 11).amountUnits, "0");
-  assert.deepEqual(preview.summary.anchoredReview.transactions[0].lines.map((line) => line.valueUnits),
-    ["370063", "-375000", "4937"]);
-  assert.equal(pool.state.lineItems.length, 2);
-
-  const commit = await commitTransactionImportPlan({ pool, personId: 7, importPlanId: preview.importPlanId });
-  assert.equal(commit.createdTransactionCount, 0);
-  assert.equal(commit.reusedTransactionCount, 1);
-  assert.deepEqual(pool.state.lineItems.find((line) => line.line_item_id === 71), checking);
-  assert.equal(pool.state.lineItems.some((line) => line.line_item_id === 72), false);
-  assert.equal(pool.state.lineItems.find((line) => line.account_id === 30).source_at_utc, "2026-12-24 17:17:59.000");
-  assert.equal(pool.state.lineItems.find((line) => line.account_id === 31).memo, "Spread");
-  assert.equal(pool.state.statementJobs[0].job_status, "committed");
-  assert.equal((await commitTransactionImportPlan({ pool, personId: 7, importPlanId: preview.importPlanId })).alreadyCommitted, true);
-});
-
-test("an add-only related asset can receive new postings", async () => {
-  const pool = memoryPool();
-  const jobId = "a2c29541-fd35-4a63-9198-84c72cd8c616";
-  pool.state.accounts.push({
-    account_id: 30, AccountName: "Brokerage Cash", parent_account_id: 10, AccountType: "asset",
-    account_currency_id: 1, is_placeholder: 0, archived_at: null,
-  });
-  pool.state.statementJobs.push({
-    owner_person_id: 7, statement_import_job_id: jobId, account_id: 30, evidence_file_id: 99,
-    job_status: "processing", import_plan_id: null,
-    anchored_import_json: JSON.stringify({ accounts: [{ accountId: 11, role: "add_only" }] }),
-  });
-  const preview = await previewTransactionImport({ pool, personId: 7, anchoredJobId: jobId, sourceSystem: "brokerage",
-    transactions: [{ externalId: "cash-transfer", transactionDate: "2026-12-26", valuationCurrencyCode: "USD",
-      lineItems: [
-        { accountFullName: "Assets:Checking", amountDecimal: "-25.00" },
-        { accountFullName: "Assets:Brokerage Cash", externalId: "cash-row", amountDecimal: "25.00" },
-      ],
-    }],
-  });
-  assert.equal(preview.wouldCreateTransactionCount, 1);
+  const receipt = { externalId: "wallet-row", sourceRecordId: "wallet-row",
+    transactionDate: "2026-12-24", amountDecimal: "0.075" };
+  const settings = { accounts, accountId: 30, valuationCurrencyCode: "BTC",
+    exchangeImport: { referenceRateSourceId: 12, feeAccountId: 31, settlementCurrencyId: 1, maximumQuoteAgeMinutes: 60 } };
+  assert.throws(() => compileSingleAccountStatementImport({ ...settings, lines: [sale,
+    { ...receipt, sourceRecordId: sale.exchange.settlementSourceRecordId }] }),
+  { code: "DUPLICATE_EXCHANGE_SOURCE_ROW" });
+  const { transactions } = compileSingleAccountStatementImport({ ...settings, lines: [sale, receipt] });
+  const options = { pool, personId: 7, sourceSystem: "single_account_transaction_list", transactions };
+  const preview = await previewTransactionImport(options);
+  assert.equal(preview.readyToCommit, true);
+  const example = preview.summary.exchangeExample;
+  assert.equal(example.postings[0].quote.toDecimal, "50000");
+  assert.deepEqual(example.postings.slice(1).map(({ amount }) => amount), ["3700.63", "-2.00", "51.37"]);
   const result = await commitTransactionImportPlan({ pool, personId: 7, importPlanId: preview.importPlanId });
-  assert.equal(result.createdTransactionCount, 1);
-  assert.equal(pool.state.lineItems.find((line) => line.account_id === 11).amount_units, "-2500");
+  assert.equal(result.createdTransactionCount, 2);
+  assert.deepEqual(pool.state.lineItems.map(({ account_id, amount_units }) => [account_id, amount_units]),
+    [[30, "-7500000"], [32, "370063"], [31, "-200"], [31, "5137"], [30, "7500000"], [33, "-7500000"]]);
+  assert.equal(pool.state.lineItems[1].source_id, "withdrawal-row");
+  assert.equal(pool.state.lineItems[0].source_at_utc, "2026-12-24 17:17:59.000");
+  assert.equal(pool.state.rates[0].to_units, "5000000");
+  pool.state.referenceRates.shift();
+  const missingQuote = await previewTransactionImport(options);
+  assert.equal(missingQuote.readyToCommit, false);
+  assert.equal(missingQuote.transactions[0].errors[0].code, "EXCHANGE_IMPORT_QUOTE_REQUIRED");
 });

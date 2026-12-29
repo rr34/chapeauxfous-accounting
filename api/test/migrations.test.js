@@ -17,7 +17,7 @@ test("SQL splitter ignores semicolons inside strings", () => {
 
 test("the repository migration ledger is valid and contiguous", () => {
   const migrations = readMigrationLedger(new URL("../../db/migrations.sql", import.meta.url));
-  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 48 }, (_, index) => index + 1));
+  assert.deepEqual(migrations.map((migration) => migration.version), Array.from({ length: 49 }, (_, index) => index + 1));
   const sourceTime = migrations.find(({ version }) => version === 47);
   const sourceTimeStatements = splitMariaDbStatements(sourceTime.sql);
   assert.match(sourceTimeStatements[0], /ADD COLUMN IF NOT EXISTS source_at_utc DATETIME\(3\)/);

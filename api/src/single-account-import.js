@@ -55,7 +55,7 @@ function requiredText(value, field, maximum) {
 }
 
 export function compileSingleAccountStatementImport({
-  accounts, accountId, valuationCurrencyCode, lines, questionAudience = "human",
+  accounts, accountId, valuationCurrencyCode, lines, questionAudience = "human", exchangeImport = null,
 }) {
   const resolvedAccountId = Number(accountId);
   if (!Number.isInteger(resolvedAccountId) || resolvedAccountId <= 0) {
@@ -93,6 +93,12 @@ export function compileSingleAccountStatementImport({
       });
   }
   const paths = accountPaths(accounts);
+  const expense = exchangeImport && accounts.find((account) => account.id === exchangeImport.feeAccountId
+    && account.type === "expense" && !account.placeholder && !account.archivedAt && !account.suspense
+    && account.currencyId === exchangeImport.settlementCurrencyId);
+  const settlementAccounts = exchangeImport ? accounts.filter((account) => account.suspense
+    && account.currencyId === exchangeImport.settlementCurrencyId && !account.archivedAt && !account.placeholder) : [];
+  const usedSourceRows = new Set(lines.map((line) => line.sourceRecordId).filter(Boolean));
   const audience = requiredText(questionAudience, "question_audience", 50).toLocaleLowerCase("en-US");
   const transactions = lines.map((line, index) => {
     const externalId = requiredText(line?.externalId, `lines[${index}].external_id`, 128);
@@ -102,6 +108,44 @@ export function compileSingleAccountStatementImport({
     const description = String(line?.description ?? "").trim() || null;
     const prompt = String(line?.questionPrompt ?? "").trim()
       || `What evidence identifies the other side of ${description ? JSON.stringify(description) : `statement line ${JSON.stringify(externalId)}`}? Check for a matching imported account entry, including near matches affected by fees.`;
+    if (line.exchange) {
+      if (!exchangeImport || !expense || expense.currencyId === statementAccount.currencyId) {
+        throw workflowError("Save exchange settings with a postable expense account in the settlement currency.",
+          "EXCHANGE_IMPORT_SETTINGS_REQUIRED");
+      }
+      if (settlementAccounts.length !== 1) {
+        throw workflowError(`Designate a postable ${expense.currencyCode} suspense account before importing exchanges.`,
+          "EXCHANGE_SETTLEMENT_SUSPENSE_REQUIRED");
+      }
+      const [settlement] = settlementAccounts;
+      const { sourceAt, settlementAmount, settlementSourceRecordId, feeAmount } = line.exchange;
+      const cash = decimalText(settlementAmount, "settlement_amount_decimal");
+      const isZero = (decimal) => !/[1-9]/u.test(decimal);
+      if (isZero(amountDecimal) || isZero(cash) || cash.startsWith("-") === amountDecimal.startsWith("-")) {
+        throw workflowError("Exchange quantities must be nonzero with opposite directions.", "INVALID_EXCHANGE_AMOUNTS");
+      }
+      if (settlementSourceRecordId) {
+        if (usedSourceRows.has(settlementSourceRecordId)) {
+          throw workflowError("A settlement source row may support only one record.", "DUPLICATE_EXCHANGE_SOURCE_ROW");
+        }
+        usedSourceRows.add(settlementSourceRecordId);
+      }
+      return {
+        externalId, transactionDate: line.transactionDate, description,
+        valuationCurrencyCode: settlement.currencyCode,
+        feeAccountFullName: paths.get(expense.id),
+        exchangeReferenceSourceId: exchangeImport.referenceRateSourceId,
+        exchangeMaximumQuoteAgeMinutes: exchangeImport.maximumQuoteAgeMinutes,
+        lineItems: [
+          { externalId, sourceAt, accountFullName: paths.get(statementAccount.id), amountDecimal,
+            reconciliationState: "cleared" },
+          { externalId: settlementSourceRecordId ?? null, accountFullName: paths.get(settlement.id),
+            amountDecimal: cash, question: { audience, prompt } },
+          ...(feeAmount == null ? [] : [{ accountFullName: paths.get(expense.id),
+            amountDecimal: decimalText(feeAmount, "fee_amount_decimal"), memo: "Stated fee" }]),
+        ],
+      };
+    }
     return {
       externalId,
       transactionDate: line?.transactionDate,
@@ -134,16 +178,16 @@ export function compileSingleAccountStatementImport({
 
 export async function previewSingleAccountStatementImport({
   pool, personId, accountId, sourceSystem, valuationCurrencyCode,
-  lines, questionAudience = "human", reconciliation = null, knownBalanceAssertions = [], importReview = null,
+  lines, questionAudience = "human", reconciliation = null, knownBalanceAssertions = [], importReview = null, exchangeImport = null,
 }) {
   const accounts = await listAccounts(pool, personId);
   const compiled = compileSingleAccountStatementImport({
-    accounts, accountId, valuationCurrencyCode, lines, questionAudience,
+    accounts, accountId, valuationCurrencyCode, lines, questionAudience, exchangeImport,
   });
   return previewTransactionImport({
     pool, personId, sourceSystem, transactions: compiled.transactions,
     maximumTransactions: SINGLE_ACCOUNT_IMPORT_MAX_TRANSACTIONS,
-    maximumLineItems: SINGLE_ACCOUNT_IMPORT_MAX_LINE_ITEMS,
+    maximumLineItems: exchangeImport ? 2 * SINGLE_ACCOUNT_IMPORT_MAX_LINE_ITEMS : SINGLE_ACCOUNT_IMPORT_MAX_LINE_ITEMS,
     knownBalanceAssertions,
     importReview,
     reconciliation: reconciliation == null ? null : {

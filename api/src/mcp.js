@@ -1,4 +1,3 @@
-import { anchoredImportSettingsSchema } from "./anchored-import.js";
 import { createHash, randomUUID } from "node:crypto";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
@@ -10,7 +9,6 @@ import {
   bindArtifactToImportJob,
   mountArtifactUploadRoutes,
   parseCanonicalStatementArtifact,
-  parseCanonicalTransactionArtifact,
   readCompleteArtifact,
   removeArtifactUpload,
 } from "./artifact-upload.js";
@@ -147,8 +145,6 @@ import {
   stageTransactionImportArtifact,
   stageTransactionImportChunk,
   TRANSACTION_IMPORT_CANONICAL_SCHEMA_URI,
-  anchoredImportCanonicalJsonSchema,
-  groupCanonicalTransactionRecords,
   transactionImportCanonicalJsonSchema,
 } from "./transaction-import-job.js";
 import {
@@ -159,7 +155,6 @@ import {
 import { analyzeStatementObservations } from "./statement-analysis.js";
 import { getStatementReconciliationContext } from "./statement-reconciliation.js";
 import {
-  SINGLE_ACCOUNT_IMPORT_MAX_LINE_ITEMS,
   SINGLE_ACCOUNT_IMPORT_MAX_TRANSACTIONS,
   TRANSACTION_IMPORT_MAX_LINE_ITEMS,
   TRANSACTION_IMPORT_MAX_TRANSACTIONS,
@@ -167,6 +162,7 @@ import {
 import { searchTransactionsPage } from "./transaction-search.js";
 import {
   bindStatementImportPreview,
+  exchangeImportSettingsSchema,
   getStatementImportJob as getSingleAccountStatementImportJob,
   listEvidenceFileObjectsPage,
   listStatementImportJobObjectsPage,
@@ -185,11 +181,6 @@ import {
   submitPurchaseEvidencePreview,
 } from "./purchase-evidence-jobs.js";
 import { mergeSuspenseTransferPair } from "./suspense-transfer-merge.js";
-
-const anchoredImportArtifactUpload = Object.freeze({
-  ...transactionImportArtifactUpload,
-  transportId: "anchored_transaction_import",
-});
 
 const readOnly = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
 const writesData = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
@@ -1516,8 +1507,8 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     importPlanId: z.string().uuid().nullable(), canonicalArtifactId: z.string().uuid().nullable(),
     createdAt: z.string().min(1), updatedAt: z.string().min(1), committedAt: z.string().nullable(),
     copiedPrompt: z.string().min(1),
-    anchoredImport: anchoredImportSettingsSchema.optional(),
-    anchoredCopiedPrompt: z.string().min(1).optional(),
+    exchangeImport: exchangeImportSettingsSchema.optional(),
+    restartRequired: z.literal(true).optional(),
   });
   const statementImportJobObjectOutput = successOutputSchema({
     objects: z.array(statementImportJobObjectSchema), resultMetadata: resultMetadataSchema,
@@ -1676,7 +1667,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     }),
   });
   const transactionImportSummarySchema = z.object({
-    anchoredReview: z.json().optional(),
+    exchangeExample: z.json().optional(),
     transactionsCreated: z.number().int().nonnegative(), transactionsReused: z.number().int().nonnegative(),
     transactionsExcluded: z.number().int().nonnegative().optional(),
     lineItemsCreated: z.number().int().nonnegative(), lineItemsReused: z.number().int().nonnegative(),
@@ -1728,7 +1719,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       description: z.string().nullable(), valuationCurrencyCode: z.string().min(1),
       lineItemCount: z.number().int().min(1), status: z.enum(["planned", "existing", "excluded", "created", "rejected"]),
       transactionId: z.number().int().positive().nullable(), errors: z.array(importIssueSchema),
-      completion: z.json().optional(),
       importDecision: z.object({
         externalId: z.string().min(1), decision: z.enum(["include", "exclude"]),
         confidence: z.string().nullable(), reason: z.string().nullable(), sourceRecordId: z.string().nullable(),
@@ -3372,7 +3362,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         evidenceFileId: job.evidenceFile.id, fileName: job.evidenceFile.fileName,
         sha256: job.evidenceFile.sha256,
       } : null,
-      extraction: await statementJobExtractionGuide(job.account.id, job.evidenceFile.mediaType),
+      extraction: exchangeExtraction(job, await statementJobExtractionGuide(job.account.id, job.evidenceFile.mediaType)),
       effectReceipt: effectReceipt("start_statement_import_job", { statement_import_job_id },
         transitioned ? "updated" : "unchanged", [
           { type: "statement_import_job", id: statement_import_job_id },
@@ -3402,7 +3392,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         evidenceFileId: job.evidenceFile.id, fileName: job.evidenceFile.fileName,
         sha256: job.evidenceFile.sha256,
       } : null,
-      extraction: {
+      extraction: exchangeExtraction(job, {
         workflow: "single_account_transaction_list",
         canonicalArtifactSchema: singleAccountStatementImportCanonicalJsonSchema,
         artifactUpload: transactionListImportJobArtifactUpload,
@@ -3423,43 +3413,12 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
           "Do not invent categories, statement dates, opening balances, closing balances, or counteraccounts.",
           "Accounting resolves its configured same-currency suspense account internally and creates only a pending preview.",
         ],
-      },
+      }),
       effectReceipt: effectReceipt("start_transaction_list_import_job", { statement_import_job_id },
         transitioned ? "updated" : "unchanged", [
           { type: "statement_import_job", id: statement_import_job_id },
           { type: "evidence_file", id: job.evidenceFile.id },
         ]),
-    };
-  }));
-
-  registerTool("start_anchored_import_job", {
-    title: "Start related-accounts import",
-    description: "Read the saved anchor account, selected account roles, and instructions for a related-accounts import. Retrieve the original evidence through download. Search and verify matches under each account's ledger rule. Preserve keeps existing postings intact, match_and_clear allows clearing open suspense splits, and add_only permits new postings only. Use import_transactions with anchored_job_id to save one reviewable plan.",
-    inputSchema: { statement_import_job_id: z.string().uuid() },
-    outputSchema: successOutputSchema({
-      job: statementImportJobSchema,
-      download: transactionListDownloadSchema,
-      nextTool: z.literal("import_transactions"),
-      canonicalArtifactSchema: z.json(),
-      artifactUpload: z.json(),
-      effectReceipt: effectReceiptSchema,
-    }),
-    annotations: idempotentWrite,
-    _meta: toolMetadata("accounting.reconciliation", {
-      dependencies: ["list_statement_import_job_objects"],
-      objectInputs: [{ path: "/statement_import_job_id", objectType: "accounting.statement_import_job", value: "id" }],
-    }),
-  }, async ({ statement_import_job_id }) => safeToolResult(async () => {
-    const { job, transitioned } = await accounting.startStatementImportJob({ pool, personId,
-      statementImportJobId: statement_import_job_id, anchored: true });
-    return {
-      job: statementJobMetadata(job),
-      download: { ...job.download, transportId: "transaction_list_evidence_download" },
-      nextTool: "import_transactions",
-      canonicalArtifactSchema: anchoredImportCanonicalJsonSchema,
-      artifactUpload: anchoredImportArtifactUpload,
-      effectReceipt: effectReceipt("start_anchored_import_job", { statement_import_job_id },
-        transitioned ? "updated" : "unchanged", [{ type: "statement_import_job", id: statement_import_job_id }]),
     };
   }));
 
@@ -3489,10 +3448,34 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   }).strict();
   const oneSidedStatementLinesSchema = z.array(oneSidedStatementLineSchema)
     .min(1).max(SINGLE_ACCOUNT_IMPORT_MAX_TRANSACTIONS);
+  const exchangeStatementLineSchema = oneSidedStatementLineSchema.extend({
+    exchange: z.object({
+      source_at: z.string().datetime().describe("Exact UTC trade timestamp."),
+      settlement_amount_decimal: z.string().regex(SIGNED_DECIMAL_INPUT_PATTERN).max(128)
+        .describe("Exact net cash, positive for proceeds and negative for payment."),
+      settlement_source_record_id: z.string().trim().min(1).max(96).optional()
+        .describe("Matching withdrawal or deposit row supporting the cash amount. Do not emit it again as its own movement."),
+      fee_amount_decimal: z.string().regex(SIGNED_DECIMAL_INPUT_PATTERN).max(128).optional()
+        .describe("Separately evidenced fee in the settlement currency, positive for a fee and negative for a rebate. A combined 'Fees and/or Spread' column does not establish a separate fee."),
+    }).strict().optional().describe("Only on a currency exchange. Ignore the source trade price and let Accounting calculate spread using the selected reference source."),
+  });
+  const exchangeStatementLinesSchema = z.array(exchangeStatementLineSchema).min(1).max(SINGLE_ACCOUNT_IMPORT_MAX_TRANSACTIONS);
+  const evidenceLineSchema = (job) => job.exchangeImport ? exchangeStatementLinesSchema : oneSidedStatementLinesSchema;
+  const exchangeExtraction = (job, extraction) => job.exchangeImport ? {
+    ...extraction,
+    canonicalArtifactSchema: z.toJSONSchema(exchangeStatementLineSchema),
+    rules: [...extraction.rules,
+      "Use one exchange record per trade. Omit the exchange object for ordinary transfers. Match supporting cash rows by evidence and include their source IDs. Accounting selects the independent quote, computes spread, and sends exact cash to designated suspense.",
+      "For a small text/CSV file, use read_one_account_import_evidence_text if the native file reader is unavailable."],
+  } : extraction;
   const previewSingleAccountStatement = async ({ statement_id, account_id,
     statement_import_job_id = null, evidence_file_id = null,
     start_date, start_amount, end_date, end_amount, line_items, transaction_list = false,
-    sign_interpretation = null }) => {
+    sign_interpretation = null, exchangeImport = null }) => {
+    if (exchangeImport && !line_items.some((line) => line.exchange)) {
+      throw Object.assign(new Error("This job is configured for exchanges. Identify the exchange rows before preparing the preview."),
+        { status: 400, code: "EXCHANGE_IMPORT_ROWS_REQUIRED" });
+    }
     const openingBalanceDate = start_date.found && start_amount.found
       ? previousCalendarDate(start_date.value) : null;
     const closingBalanceDate = end_date.found && end_amount.found ? end_date.value : null;
@@ -3517,6 +3500,11 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     const rows = line_items.map((line) => ({
       externalId: `sha256:${createHash("sha256").update(`${statement_id}\u0000${line.source_record_id}`, "utf8").digest("hex")}`,
       transactionDate: line.transaction_date, description: line.available_text,
+      ...(exchangeImport ? { sourceRecordId: line.source_record_id } : {}),
+      ...(line.exchange ? { exchange: {
+        sourceAt: line.exchange.source_at, settlementAmount: line.exchange.settlement_amount_decimal,
+        settlementSourceRecordId: line.exchange.settlement_source_record_id, feeAmount: line.exchange.fee_amount_decimal,
+      } } : {}),
       amountDecimal: unitsToDecimal(BigInt(decimalToUnits(line.amount_decimal, account.scale))
         * normalBalanceSign(account.type), account.scale),
     }));
@@ -3573,6 +3561,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       pool, personId, sourceSystem: transaction_list ? "single_account_transaction_list" : "single_account_statement", accountId: account_id,
       valuationCurrencyCode: account.currencyCode,
       questionAudience: "human", lines: reviewedRows,
+      ...(exchangeImport ? { exchangeImport } : {}),
       knownBalanceAssertions,
       importReview: {
         accountId: account_id,
@@ -3725,7 +3714,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   }, async ({ statement_import_job_id, artifact_id, include_row_details, ...answers }) => safeWorkflowResult(async () => {
     const job = await accounting.getStatementImportJob({ pool, personId,
       statementImportJobId: statement_import_job_id });
-    if (job.anchoredImport) throw Object.assign(new Error("Use import_transactions with this related-accounts job ID."),
+    if (job.restartRequired) throw Object.assign(new Error("Restart this import from its saved source evidence."),
       { status: 409, code: "IMPORT_MODE_MISMATCH" });
     if (job.status !== "processing") throw Object.assign(
       new Error(job.status === "preview_ready"
@@ -3735,7 +3724,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         status: 409,
       });
     const uploaded = await accounting.readCompleteArtifact({ artifactRoot, personId, artifactId: artifact_id });
-    const parsed = oneSidedStatementLinesSchema.safeParse(
+    const parsed = evidenceLineSchema(job).safeParse(
       parseCanonicalStatementArtifact(uploaded.bytes, uploaded.artifact.media_type),
     );
     if (!parsed.success) throw Object.assign(new Error("The statement artifact does not match the canonical line schema."), {
@@ -3748,7 +3737,13 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       statement_import_job_id,
       evidence_file_id: job.evidenceFile.id,
       line_items: parsed.data,
+      exchangeImport: job.exchangeImport,
     });
+    if (!preview.importPlanId && job.exchangeImport) throw Object.assign(
+      new Error("Resolve the exchange import issues before retrying the preview."), {
+        status: 409, code: "EXCHANGE_IMPORT_PREVIEW_NOT_SAVED",
+        details: preview.transactions?.filter((row) => row.errors?.length).slice(0, 25),
+      });
     if (!preview.importPlanId) throw Object.assign(new Error(
       "No statement import preview was saved. Restart the statement job before trying a fresh extraction."), {
       code: "STATEMENT_PREVIEW_NOT_SAVED", status: 409,
@@ -3812,7 +3807,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     include_row_details }) => safeWorkflowResult(async () => {
     const job = await accounting.getStatementImportJob({ pool, personId,
       statementImportJobId: statement_import_job_id });
-    if (job.anchoredImport) throw Object.assign(new Error("Use import_transactions with this related-accounts job ID."),
+    if (job.restartRequired) throw Object.assign(new Error("Restart this import from its saved source evidence."),
       { status: 409, code: "IMPORT_MODE_MISMATCH" });
     if (job.status !== "processing") throw Object.assign(
       new Error(job.status === "preview_ready"
@@ -3822,7 +3817,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         status: 409,
       });
     const uploaded = await accounting.readCompleteArtifact({ artifactRoot, personId, artifactId: artifact_id });
-    const parsed = oneSidedStatementLinesSchema.safeParse(
+    const parsed = evidenceLineSchema(job).safeParse(
       parseCanonicalStatementArtifact(uploaded.bytes, uploaded.artifact.media_type),
     );
     if (!parsed.success) throw Object.assign(new Error(
@@ -3837,9 +3832,15 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
       evidence_file_id: job.evidenceFile.id,
       start_date: absent, start_amount: absent, end_date: absent, end_amount: absent,
       line_items: parsed.data,
+      exchangeImport: job.exchangeImport,
       transaction_list: true,
       sign_interpretation,
     });
+    if (!preview.importPlanId && job.exchangeImport) throw Object.assign(
+      new Error("Resolve the exchange import issues before retrying the preview."), {
+        status: 409, code: "EXCHANGE_IMPORT_PREVIEW_NOT_SAVED",
+        details: preview.transactions?.filter((row) => row.errors?.length).slice(0, 25),
+      });
     if (!preview.importPlanId) throw Object.assign(new Error(
       "No transaction-list preview was saved. Restart the job before trying a fresh extraction."), {
       code: "TRANSACTION_LIST_PREVIEW_NOT_SAVED", status: 409,
@@ -4261,7 +4262,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   const importedTransactionSchema = z.object({
     external_id: z.string().trim().min(1).max(128)
       .describe("Stable transaction identifier within source_system. Group flat source rows by this generic identifier before submitting one nested transaction."),
-    replace_suspense_line_id: positiveInteger("Existing open suspense split to replace while preserving the other posting. Requires anchored_job_id.").optional(),
     transaction_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     transaction_at: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/).nullable().optional(),
     description: z.string().trim().max(16000).nullable().optional(),
@@ -4271,13 +4271,11 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   });
   registerTool("import_transactions", {
     title: "Preview transaction import",
-    description: `Preview complete-transaction assembly, including configured related-accounts imports. For a related-accounts job, supply anchored_job_id and include the unchanged protected posting only as match evidence, with replace_suspense_line_id identifying its existing open suspense counterpart. Use source_at on each dated split and the exact ledger date of the existing transaction. When importing an exchange, provide the selected add-only expense path as fee_account_full_name for the calculated spread and use a memo for each separately evidenced fee. Do not use this for initial intake of one account statement or a CSV listing movements in one account; start_single_account_statement_import and import_single_account_statement handle that case and add designated suspense counterlines. Validate and preview an atomic source-neutral batch of up to ${TRANSACTION_IMPORT_MAX_TRANSACTIONS} complete transactions and ${TRANSACTION_IMPORT_MAX_LINE_ITEMS.toLocaleString("en-US")} nested line items. The caller, normally the LLM, must parse source files and group flat rows into complete nested transactions; this MCP does not parse CSV. When multiple statements contain counterpart rows for the same transfer, call analyze_statement_observations and analyze all statements before submitting either side. Join the evidence into one complete transaction, use a stable composite external_id, and preserve each source row identifier on its corresponding line. Do not require sent and received native amounts to match: represent the difference as an explicit fee when the evidence supports it. For statement imports, reconciliation is optional and reports any difference between proposed movement and known balances without blocking a valid transaction plan. When exact opening and closing balances prove residual movement but its category remains unknown, use that exact balance-derived residual in a balanced transaction against a user-selected ordinary postable suspense account of the same currency, and add question metadata to the suspense line. This records uncertainty without pretending it came from a source row. For larger datasets, split only between complete transactions, keep the same stable source_system across every batch, and preview and confirm each plan sequentially. Commit a confirmed plan before submitting the next batch. Stable external IDs make repeated or resumed batches idempotent. source_system plus each generic external_id provides idempotency; this tool is not specific to GnuCash. Exact full account paths are resolved against the existing tree. Account-currency amounts retain their exact established scale. Accounting selects the nearest owner-scoped reference rate at transaction_at (or midnight UTC on transaction_date) in either currency direction and derives each foreign line valuation from its exact amount; a supplied source value is only a fallback when no rate exists. Keep exact matched cash consideration as its own native-currency line. When the reference-rate value and exact cash differ, Accounting derives the residual fee in fee_account_full_name, which must name an existing postable expense account in the valuation currency. An unmatched account side is never treated as a fee. A single-line nonzero quantity with explicit zero value remains a quantity-only adjustment only when no reference rate is available. The transaction must balance in its valuation currency. The result lists unknown or ambiguous paths, rejected transactions, numerical create/reuse/reject counts, and summaries by status, currency, year, and top-level branch. A rejection-free result saves a durable owner-scoped plan and returns readyToCommit=true plus importPlanId. Present the preview and its one final confirmation question. After confirmation call commit_transaction_import with only the plan ID; never replay the batch.`,
+    description: `Preview complete-transaction assembly. For configured standard imports with exchanges, submit the configured statement or transaction-list job artifact. Do not use this for initial intake of one account statement or a CSV listing movements in one account; start_single_account_statement_import and import_single_account_statement handle that case and add designated suspense counterlines. Validate and preview an atomic source-neutral batch of up to ${TRANSACTION_IMPORT_MAX_TRANSACTIONS} complete transactions and ${TRANSACTION_IMPORT_MAX_LINE_ITEMS.toLocaleString("en-US")} nested line items. The caller, normally the LLM, must parse source files and group flat rows into complete nested transactions; this MCP does not parse CSV. When multiple statements contain counterpart rows for the same transfer, call analyze_statement_observations and analyze all statements before submitting either side. Join the evidence into one complete transaction, use a stable composite external_id, and preserve each source row identifier on its corresponding line. Do not require sent and received native amounts to match: represent the difference as an explicit fee when the evidence supports it. For statement imports, reconciliation is optional and reports any difference between proposed movement and known balances without blocking a valid transaction plan. When exact opening and closing balances prove residual movement but its category remains unknown, use that exact balance-derived residual in a balanced transaction against a user-selected ordinary postable suspense account of the same currency, and add question metadata to the suspense line. This records uncertainty without pretending it came from a source row. For larger datasets, split only between complete transactions, keep the same stable source_system across every batch, and preview and confirm each plan sequentially. Commit a confirmed plan before submitting the next batch. Stable external IDs make repeated or resumed batches idempotent. source_system plus each generic external_id provides idempotency; this tool is not specific to GnuCash. Exact full account paths are resolved against the existing tree. Account-currency amounts retain their exact established scale. Accounting selects the nearest owner-scoped reference rate at transaction_at (or midnight UTC on transaction_date) in either currency direction and derives each foreign line valuation from its exact amount; a supplied source value is only a fallback when no rate exists. Keep exact matched cash consideration as its own native-currency line. When the reference-rate value and exact cash differ, Accounting derives the residual fee in fee_account_full_name, which must name an existing postable expense account in the valuation currency. An unmatched account side is never treated as a fee. A single-line nonzero quantity with explicit zero value remains a quantity-only adjustment only when no reference rate is available. The transaction must balance in its valuation currency. The result lists unknown or ambiguous paths, rejected transactions, numerical create/reuse/reject counts, and summaries by status, currency, year, and top-level branch. A rejection-free result saves a durable owner-scoped plan and returns readyToCommit=true plus importPlanId. Present the preview and its one final confirmation question. After confirmation call commit_transaction_import with only the plan ID; never replay the batch.`,
     inputSchema: {
-      anchored_job_id: z.string().uuid().optional().describe("Saved related-accounts import whose account rules govern this entire plan."),
       source_system: z.string().trim().min(1).max(32)
         .describe("Stable, source-neutral namespace for external IDs, such as an application or dataset name."),
-      transactions: z.array(importedTransactionSchema).min(1).max(TRANSACTION_IMPORT_MAX_TRANSACTIONS).optional(),
-      artifact_id: z.string().uuid().optional().describe("For a related-accounts job, a verified JSON Lines artifact matching the job's canonical schema. Supply this or transactions."),
+      transactions: z.array(importedTransactionSchema).min(1).max(TRANSACTION_IMPORT_MAX_TRANSACTIONS),
       reconciliation: z.object({
         account_ids: z.array(positiveInteger("Statement-backed account to compare with known balances.")).min(1).max(25),
         opening_balance_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -4290,42 +4288,19 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
     annotations: writesData,
     _meta: toolMetadata("accounting.transactions", {
       dependencies: ["list_account_objects", "list_currencies"],
-      artifactUpload: anchoredImportArtifactUpload,
       attachmentHints: ["Submit the complete transaction batch on every preview retry.",
         "For counterpart statements, finish cross-statement matching before importing either statement."],
       objectInputs: [
         { path: "/reconciliation/account_ids/*", objectType: "accounting.account", value: "id" },
-        { path: "/anchored_job_id", objectType: "accounting.statement_import_job", value: "id" },
-        { path: "/transactions/*/replace_suspense_line_id", objectType: "accounting.question", value: "id" },
       ],
     }),
-  }, async ({ source_system, transactions, reconciliation, anchored_job_id, artifact_id }) => safeWorkflowResult(async () => {
-    if (Boolean(transactions) === Boolean(artifact_id) || (artifact_id && !anchored_job_id)) {
-      throw Object.assign(new Error("Supply either inline transactions or a canonical artifact for a saved related-accounts job."),
-        { status: 400, code: "IMPORT_RECORDS_REQUIRED" });
-    }
-    let groupedTransactions;
-    if (artifact_id) {
-      const { bytes, artifact } = await accounting.readCompleteArtifact({ artifactRoot, personId, artifactId: artifact_id });
-      const records = parseCanonicalTransactionArtifact(bytes, artifact.media_type);
-      const groups = groupCanonicalTransactionRecords(records, { anchored: true });
-      const errors = groups.flatMap((group) => group.errors);
-      if (errors.length) throw Object.assign(new Error("Correct the canonical artifact before previewing it."),
-        { status: 400, code: "INVALID_CANONICAL_RECORDS", details: { total: errors.length, examples: errors.slice(0, 25) } });
-      groupedTransactions = groups.map((group) => group.transaction);
-    }
+  }, async ({ source_system, transactions, reconciliation }) => safeWorkflowResult(async () => {
     const imported = transactionPreviewWorkflow(await accounting.previewTransactionImport({
       pool,
       personId,
       sourceSystem: source_system,
-      ...(anchored_job_id == null ? {} : { anchoredJobId: anchored_job_id }),
-      ...(artifact_id ? {
-        maximumTransactions: SINGLE_ACCOUNT_IMPORT_MAX_TRANSACTIONS,
-        maximumLineItems: SINGLE_ACCOUNT_IMPORT_MAX_LINE_ITEMS,
-      } : {}),
-      transactions: groupedTransactions ?? transactions.map((transaction) => ({
+      transactions: transactions.map((transaction) => ({
         externalId: transaction.external_id,
-        ...(transaction.replace_suspense_line_id == null ? {} : { replaceSuspenseLineId: transaction.replace_suspense_line_id }),
         transactionDate: transaction.transaction_date,
         transactionAt: transaction.transaction_at,
         description: transaction.description,
@@ -4348,15 +4323,6 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
         closingBalanceDate: reconciliation.closing_balance_date,
       },
     }));
-    if (anchored_job_id && imported.readyToCommit) {
-      imported.nextAction.instruction = "Review the new entries and suspense replacements in the anchor import workspace, then confirm this exact plan.";
-    }
-    if (artifact_id && imported.readyToCommit) {
-      const { transactions: rows, summary, ...compact } = imported;
-      const { anchoredReview: review, ...counts } = summary ?? {};
-      const result = { ...compact, transactions: [], summary: counts };
-      return { ...result, import: result };
-    }
     return { ...imported, import: imported };
   }, { retryTool: "import_transactions", preserveEntireBatch: true }));
 
@@ -4373,12 +4339,12 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
 
   registerTool("commit_transaction_import", {
     title: "Commit transaction import",
-    description: "After the user confirms a successful transaction dry run, commit that exact durable plan using only import_plan_id. The server revalidates account paths, currencies, scales, per-line valuation values, balance, and source-ID conflicts; then it atomically creates the planned batch and applies any reviewed suspense replacements, preserving protected postings. The result reports actual created and reused entries. Plans are owner-scoped and expiring, and repeated calls are idempotent. For a single-account statement, present completionNote as the user-facing outcome and do not replace it with internal line-item, rejected, or excluded counters.",
+    description: "After the user confirms a successful transaction dry run, commit that exact durable plan using only import_plan_id. The server revalidates account paths, currencies, scales, per-line valuation values, balance, and source-ID conflicts; then it atomically creates the planned batch. The result reports actual created and reused entries. Plans are owner-scoped and expiring, and repeated calls are idempotent. For a single-account statement, present completionNote as the user-facing outcome and do not replace it with internal line-item, rejected, or excluded counters.",
     inputSchema: {
       import_plan_id: z.string().trim().uuid().describe("importPlanId returned by import_transactions."),
     },
     outputSchema: transactionWorkflowOutput,
-    annotations: destructiveWrite,
+    annotations: idempotentWrite,
     _meta: toolMetadata("accounting.transactions", { dependencies: ["import_transactions"] }),
   }, async ({ import_plan_id }) => safeWorkflowResult(async () => {
     const imported = await accounting.commitTransactionImportPlan({ pool, personId, importPlanId: import_plan_id });

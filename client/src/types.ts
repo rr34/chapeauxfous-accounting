@@ -67,11 +67,10 @@ export type EvidenceFile = {
   downloadPath?: string;
 };
 
-export type AnchoredImportSettings = {
-  instructions: string;
-  anchorInstructions: string;
-  accounts: Array<{ accountId: number; role: "preserve" | "match_and_clear" | "add_only"; instructions: string }>;
-  referenceRateSourceId: number | null;
+export type ExchangeImportSettings = {
+  referenceRateSourceId: number;
+  feeAccountId: number;
+  settlementCurrencyId: number;
   maximumQuoteAgeMinutes: number;
 };
 
@@ -99,8 +98,8 @@ export type StatementImportJob = {
   committedAt: string | null;
   copiedPrompt: string;
   transactionListCopiedPrompt: string;
-  anchoredImport?: AnchoredImportSettings;
-  anchoredCopiedPrompt?: string;
+  exchangeImport?: ExchangeImportSettings;
+  restartRequired?: boolean;
 };
 
 export type AccountLedgerEntry = {
@@ -141,6 +140,7 @@ export type TransactionImportReview = {
     confidence: "explicit" | "strong_inference" | "ambiguous";
   } | null;
   signsReversed: boolean;
+  containsExchanges?: boolean;
   statementSummary: {
     beginningDate: string | null;
     beginningAmountUnits: string | null;

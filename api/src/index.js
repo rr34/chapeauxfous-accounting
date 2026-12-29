@@ -1,4 +1,3 @@
-import { configureAnchoredImport } from "./anchored-import.js";
 import express from "express";
 import cors from "cors";
 import "./env.js";
@@ -43,6 +42,7 @@ import {
 import {
   STATEMENT_EVIDENCE_MAX_BYTES,
   STATEMENT_EVIDENCE_MEDIA_TYPES,
+  configureStatementExchangeImport,
   createStatementImportFromFile,
   createTransactionListImportFromText,
   deleteStatementImportJob,
@@ -436,33 +436,21 @@ app.get("/api/statement-import-jobs/:statementImportJobId", requireAuth, async (
     statementImportJobId: req.params.statementImportJobId }) }); } catch (error) { next(error); }
 });
 
-app.put("/api/statement-import-jobs/:statementImportJobId/related-accounts", requireAuth, async (req, res, next) => {
+app.put("/api/statement-import-jobs/:statementImportJobId/exchange", requireAuth, async (req, res, next) => {
   try {
-    const jobId = req.params.statementImportJobId;
-    const personId = req.auth.personId;
-    await configureAnchoredImport({ pool, personId, jobId, settings: req.body });
-    res.json({ job: await getStatementImportJob({ pool, personId, statementImportJobId: jobId }) });
+    res.json({ job: await configureStatementExchangeImport({ pool, personId: req.auth.personId,
+      statementImportJobId: req.params.statementImportJobId, settings: req.body?.settings }) });
   } catch (error) { next(error); }
 });
 
-app.get("/api/statement-import-jobs/:statementImportJobId/related-accounts/preview", requireAuth, async (req, res, next) => {
+app.get("/api/statement-import-jobs/:statementImportJobId/exchange-example", requireAuth, async (req, res, next) => {
   try {
     const personId = req.auth.personId;
     const job = await getStatementImportJob({ pool, personId, statementImportJobId: req.params.statementImportJobId });
-    if (!job.anchoredImport || !job.importPlanId) return res.status(404).json({ message: "No related-accounts preview is saved." });
-    res.json(await getTransactionImportPlan({ pool, personId, importPlanId: job.importPlanId }));
-  } catch (error) { return next(error); }
-});
-
-app.post("/api/statement-import-jobs/:statementImportJobId/related-accounts/commit", requireAuth, async (req, res, next) => {
-  try {
-    const personId = req.auth.personId;
-    const job = await getStatementImportJob({ pool, personId, statementImportJobId: req.params.statementImportJobId });
-    if (!job.anchoredImport || !job.importPlanId || job.importPlanId !== req.body?.importPlanId) {
-      return res.status(409).json({ message: "Refresh and approve the current related-accounts preview." });
-    }
-    res.json({ result: await commitTransactionImportPlan({ pool, personId, importPlanId: job.importPlanId }) });
-  } catch (error) { return next(error); }
+    if (!job.exchangeImport || !job.importPlanId) return res.json({ exchangeExample: null });
+    const plan = await getTransactionImportPlan({ pool, personId, importPlanId: job.importPlanId });
+    res.json({ exchangeExample: plan.summary.exchangeExample ?? null });
+  } catch (error) { next(error); }
 });
 
 app.post("/api/statement-import-jobs/:statementImportJobId/restart", requireAuth, async (req, res, next) => {

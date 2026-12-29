@@ -1,4 +1,3 @@
-import { linkAnchoredEvidence, loadAnchoredImport, readAnchoredImportSettings, validateAnchoredEntries } from "./anchored-import.js";
 import { postingStorageUnits } from "./posting-units.js";
 import { createHash, randomUUID } from "node:crypto";
 import { withPoolTransaction } from "./db.js";
@@ -102,9 +101,12 @@ function normalizeTransaction(transaction) {
   const transactionDate = normalizeDate(transaction?.transactionDate);
   return {
     externalId,
-    ...(transaction?.replaceSuspenseLineId == null ? {} : { replaceSuspenseLineId: transaction.replaceSuspenseLineId }),
     transactionDate,
     transactionAt: normalizeTransactionAt(transaction?.transactionAt),
+    ...(transaction?.exchangeReferenceSourceId == null ? {} : {
+      exchangeReferenceSourceId: transaction.exchangeReferenceSourceId,
+      exchangeMaximumQuoteAgeMinutes: transaction.exchangeMaximumQuoteAgeMinutes,
+    }),
     description: optionalLimitedText(transaction?.description, "description", 16000),
     valuationCurrencyCode: limitedRequiredText(transaction?.valuationCurrencyCode, "valuation currency code", 50),
     feeAccountFullName: transaction?.feeAccountFullName == null ? null
@@ -528,7 +530,6 @@ function fingerprintFor(transaction) {
   })).sort((left, right) => left.fromCurrencyId - right.fromCurrencyId);
   return createHash("sha256").update(JSON.stringify({
     transactionDate: transaction.transactionDate,
-    ...(transaction.replaceSuspenseLineId == null ? {} : { replaceSuspenseLineId: transaction.replaceSuspenseLineId }),
     ...(transaction.transactionAt == null ? {} : { transactionAt: transaction.transactionAt }),
     description: transaction.description,
     valuationCurrencyId: transaction.valuationCurrencyId,
@@ -548,7 +549,6 @@ function importResolutionDigest(entries) {
   return createHash("sha256").update(JSON.stringify(entries.map((entry) => ({
     externalId: entry.input.externalId,
     status: entry.status,
-    ...(entry.completion == null ? {} : { completion: entry.completion }),
     signature: entry.resolved == null ? null : transactionValuationSignature(entry.resolved),
   }))), "utf8").digest("hex");
 }
@@ -621,7 +621,10 @@ function resolveTransaction(input, context, conflictingExternalIds) {
           valueUnits = amountUnits;
         } else if (account.currencyId !== valuationCurrency.id) {
           const pair = referenceRatePairKey(account.currencyId, valuationCurrency.id);
-          const policy = context.anchoredImport?.settings;
+          const policy = input.exchangeReferenceSourceId == null ? null : {
+            referenceRateSourceId: input.exchangeReferenceSourceId,
+            maximumQuoteAgeMinutes: input.exchangeMaximumQuoteAgeMinutes,
+          };
           const referenceRates = context.referenceRatesByPair.get(pair);
           const sourceAt = policy ? line.sourceAt : line.sourceAt === undefined ? input.transactionAt : line.sourceAt;
           const selected = nearestReferenceRate(policy
@@ -630,7 +633,7 @@ function resolveTransaction(input, context, conflictingExternalIds) {
             sourceAt ?? `${input.transactionDate}T00:00:00.000Z`,
             account.currencyId, valuationCurrency.id);
           if (policy && (!sourceAt || !selected || selected.distance > policy.maximumQuoteAgeMinutes * 60000)) {
-            errors.push(issue("ANCHORED_IMPORT_QUOTE_REQUIRED",
+            errors.push(issue("EXCHANGE_IMPORT_QUOTE_REQUIRED",
               "A foreign posting requires a source timestamp and a close quote from the selected independent reference source.",
               { accountFullName: line.accountFullName, referenceRateSourceId: policy.referenceRateSourceId }));
           } else if (selected) {
@@ -639,7 +642,11 @@ function resolveTransaction(input, context, conflictingExternalIds) {
               validAt: new Date(selected.validAtMs).toISOString(),
               ...(policy ? { sourceId: Number(selected.rate.xrate_source_id), distanceMs: selected.distance,
                 fromUnits: String(selected.direct ? selected.rate.from_units : selected.rate.to_units),
-                toUnits: String(selected.direct ? selected.rate.to_units : selected.rate.from_units) } : {}) };
+                toUnits: String(selected.direct ? selected.rate.to_units : selected.rate.from_units),
+                ...(input.exchangeReferenceSourceId ? {
+                  fromDecimal: unitsToDecimal(selected.direct ? selected.rate.from_units : selected.rate.to_units, account.scale),
+                  toDecimal: unitsToDecimal(selected.direct ? selected.rate.to_units : selected.rate.from_units, valuationCurrency.scale),
+                } : {}) } : {}) };
             const nativeValue = BigInt(valueUnits);
             if (nativeValue < signedBigIntMinimum || nativeValue > signedBigIntMaximum) {
               errors.push(issue("REFERENCE_VALUATION_OUT_OF_RANGE",
@@ -679,6 +686,10 @@ function resolveTransaction(input, context, conflictingExternalIds) {
     }
   }
 
+  if (input.exchangeReferenceSourceId && resolvedLines.some((line) => line.question != null && !line.suspense)) {
+    errors.push(issue("EXCHANGE_SETTLEMENT_SUSPENSE_REQUIRED",
+      "The exchange cash posting requires a designated settlement-currency suspense account."));
+  }
   const allSourceLinesResolved = resolvedLines.length === input.lineItems.length;
   if (valuationCurrency && allSourceLinesResolved) {
     let valueTotal = resolvedLines.reduce((sum, line) => sum + BigInt(line.valueUnits ?? "0"), 0n);
@@ -686,23 +697,17 @@ function resolveTransaction(input, context, conflictingExternalIds) {
     const hasRatedForeignLine = ratedForeignLines.length > 0;
     const hasNativeCashLine = resolvedLines.some((line) => line.accountCurrencyId === valuationCurrency.id
       && (line.accountType === "asset" || line.accountType === "liability"
-        || (context.anchoredImport && line.suspense)));
+        || (input.exchangeReferenceSourceId && line.suspense)));
     if (errors.length === 0 && resolvedLines.length >= 2 && hasRatedForeignLine
-        && hasNativeCashLine && (valueTotal !== 0n || (context.anchoredImport && input.feeAccountFullName))) {
-      const eligibleExpensePaths = context.anchoredImport == null ? []
-        : [...context.accountsByPath].filter(([, accounts]) => accounts.length === 1
-          && accounts[0].currencyId === valuationCurrency.id
-          && accounts[0].type === "expense" && !accounts[0].suspense && !accounts[0].placeholder && !accounts[0].archived
-          && context.anchoredImport.settings.accounts.some((account) =>
-            account.accountId === accounts[0].id && account.role === "add_only")).map(([path]) => path);
-      const feePath = input.feeAccountFullName ?? (eligibleExpensePaths.length === 1 ? eligibleExpensePaths[0] : null);
+        && hasNativeCashLine && (valueTotal !== 0n || (input.exchangeReferenceSourceId && input.feeAccountFullName))) {
+      const feePath = input.feeAccountFullName;
       const candidates = feePath == null ? [] : context.accountsByPath.get(feePath) ?? [];
       const feeAccount = candidates.length === 1 ? candidates[0] : null;
       if (feeAccount == null || feeAccount.type !== "expense" || feeAccount.currencyId !== valuationCurrency.id
           || feeAccount.placeholder || feeAccount.archived
-          || (context.anchoredImport && !eligibleExpensePaths.includes(feePath))) {
+          || (input.exchangeReferenceSourceId && feeAccount.suspense)) {
         errors.push(issue("FEE_ACCOUNT_REQUIRED",
-          context.anchoredImport ? "Select an add-only expense account in the valuation currency for the spread."
+          input.exchangeReferenceSourceId ? "Select an expense account in the settlement currency for the spread."
             : "The reference-rate valuation and exact cash amount differ; supply one postable expense account in the valuation currency for the residual fee.", {
             feeAccountFullName: feePath, feeValueUnits: (-valueTotal).toString(),
           }));
@@ -714,8 +719,8 @@ function resolveTransaction(input, context, conflictingExternalIds) {
           const feeDecimal = unitsToDecimal(feeUnits, valuationCurrency.scale);
           resolvedLines.push({ externalId: null, accountFullName: feePath,
             amountDecimal: feeDecimal, valueDecimal: feeDecimal,
-            memo: context.anchoredImport ? "Spread" : "Reference-rate valuation difference", question: null,
-            ...(context.anchoredImport ? { sourceAt: null } : {}),
+            memo: input.exchangeReferenceSourceId ? "Spread" : "Reference-rate valuation difference", question: null,
+            ...(input.exchangeReferenceSourceId ? { sourceAt: null } : {}),
             reconciliationState: "unreconciled", accountId: feeAccount.id,
             accountCurrencyId: feeAccount.currencyId, accountCurrencyCode: feeAccount.currencyCode,
             accountType: feeAccount.type,
@@ -799,7 +804,6 @@ function transactionSummary(entry) {
     lineItemCount: transaction.lineItems.length,
     status: entry.status,
     ...(entry.reviewDecision == null ? {} : { importDecision: entry.reviewDecision }),
-    ...(entry.completion == null ? {} : { completion: entry.completion }),
     transactionId: entry.transactionId ?? null,
     errors: entry.errors ?? [],
   };
@@ -833,15 +837,15 @@ function summarize(normalized, entries, { importPlanId = null, expiresAt = null,
     uniqueTransactionCount: normalized.transactions.length,
     duplicateInputTransactionCount: normalized.duplicateInputTransactionCount,
     submittedLineItemCount: normalized.submittedLineItemCount,
-    wouldCreateTransactionCount: ledgerChanged ? 0 : planned.filter((entry) => !entry.completion).length,
-    wouldReuseTransactionCount: ledgerChanged ? 0 : existing.length + planned.filter((entry) => entry.completion).length,
+    wouldCreateTransactionCount: ledgerChanged ? 0 : planned.length,
+    wouldReuseTransactionCount: ledgerChanged ? 0 : existing.length,
     wouldCreateLineItemCount: ledgerChanged ? 0
-      : planned.reduce((sum, entry) => sum + entry.resolved.lineItems.length - Number(Boolean(entry.completion)), 0),
+      : planned.reduce((sum, entry) => sum + entry.resolved.lineItems.length, 0),
     wouldReuseLineItemCount: ledgerChanged ? 0
       : existing.reduce((sum, entry) => sum + entry.existingLineItemCount, 0),
-    createdTransactionCount: created.filter((entry) => !entry.completion).length,
-    reusedTransactionCount: ledgerChanged ? existing.length + created.filter((entry) => entry.completion).length : 0,
-    createdLineItemCount: created.reduce((sum, entry) => sum + entry.resolved.lineItems.length - Number(Boolean(entry.completion)), 0),
+    createdTransactionCount: created.length,
+    reusedTransactionCount: ledgerChanged ? existing.length : 0,
+    createdLineItemCount: created.reduce((sum, entry) => sum + entry.resolved.lineItems.length, 0),
     reusedLineItemCount: ledgerChanged
       ? existing.reduce((sum, entry) => sum + entry.existingLineItemCount, 0) : 0,
     rejectedTransactionCount: rejected.length,
@@ -877,6 +881,19 @@ function reversedDecimal(value) {
   return `-${normalized}`;
 }
 
+function summarizeExchangeExample(entries) {
+  const example = entries.find((entry) => entry.status === "planned" && entry.resolved.exchangeReferenceSourceId);
+  return example && {
+    description: example.resolved.description,
+    date: example.resolved.transactionDate,
+    valuationCurrencyCode: example.resolved.valuationCurrencyCode,
+    postings: example.resolved.lineItems.map((line) => ({
+      accountFullName: line.accountFullName, currencyCode: line.accountCurrencyCode,
+      amount: line.amountDecimal, memo: line.memo, sourceAt: line.sourceAt ?? null, quote: line.referenceRate,
+    })),
+  };
+}
+
 async function saveChangedImportReview(connection, personId, normalized, plan) {
   const entries = await analyzeTransactionImport(connection, personId, normalized, false);
   if (entries.some((entry) => entry.status === "rejected")) {
@@ -891,6 +908,7 @@ async function saveChangedImportReview(connection, personId, normalized, plan) {
   const preview = { ...summarize(normalized, entries),
     ...(balanceAssertions.length ? { balanceAssertions } : {}),
     ...(reconciliationValidation == null ? {} : { reconciliationValidation }) };
+  const exchangeExample = summarizeExchangeExample(entries);
   const transactionSummaryValue = {
     transactionsCreated: preview.wouldCreateTransactionCount,
     transactionsReused: preview.wouldReuseTransactionCount,
@@ -899,6 +917,7 @@ async function saveChangedImportReview(connection, personId, normalized, plan) {
     lineItemsReused: preview.wouldReuseLineItemCount,
     rejectedTransactions: preview.rejectedTransactionCount,
     statementSummary: statementReviewSummary(normalized, entries, balanceAssertions),
+    ...(exchangeExample ? { exchangeExample } : {}),
   };
   const payloadJson = JSON.stringify(normalized);
   const previewHash = payloadHash(JSON.stringify({ preview,
@@ -996,22 +1015,10 @@ async function loadReferenceRatesForImport(connection, personId, transactions, c
 
 export async function analyzeTransactionImport(connection, personId, normalized, lock = false) {
   const context = await loadContext(connection, personId, lock);
-  context.anchoredImport = normalized.anchoredImport ?? null;
   context.referenceRatesByPair = await loadReferenceRatesForImport(connection, personId,
     normalized.transactions, context);
   const existingByExternalId = await loadExistingTransactions(connection, personId, normalized.sourceSystem,
     normalized.transactions.map((transaction) => transaction.externalId), lock);
-  if (context.anchoredImport) {
-    const [matches] = await connection.query(
-      `SELECT transaction_id, source_id, source_fingerprint FROM accounting_anchored_import_matches
-        WHERE owner_person_id = ? AND source_system = ? AND source_id IN (?)${lock ? " FOR UPDATE" : ""}`,
-      [personId, normalized.sourceSystem, normalized.transactions.map((transaction) => transaction.externalId)],
-    );
-    for (const match of matches) existingByExternalId.set(match.source_id, {
-      transactionId: Number(match.transaction_id), fingerprint: match.source_fingerprint,
-      lineItemCount: 0,
-    });
-  }
   const conflictingExternalIds = new Set(normalized.conflictingExternalIds);
   const reviewByExternalId = new Map((normalized.importReview?.decisions ?? [])
     .map((decision) => [decision.externalId, decision]));
@@ -1078,37 +1085,8 @@ function transactionPlanIdentity(plan) {
   };
 }
 
-function anchoredImportReview(config, entries, reconciliationValidation) {
-  const changes = new Map([config.anchorAccountId, ...config.settings.accounts.map((account) => account.accountId)]
-    .map((accountId) => [accountId, 0n]));
-  const transactions = entries.map((entry) => {
-    const lines = entry.resolved.lineItems.map((line) => {
-      const preserved = entry.completion?.preservedAccountId === line.accountId;
-      if (entry.status === "planned" && !preserved) {
-        changes.set(line.accountId, changes.get(line.accountId) + BigInt(line.amountUnits));
-      }
-      return {
-        accountId: line.accountId, amountUnits: line.amountUnits, valueUnits: line.valueUnits,
-        memo: line.memo, externalId: line.externalId, sourceAt: line.sourceAt === undefined ? entry.resolved.transactionAt : line.sourceAt,
-        quote: line.referenceRate ?? null, preserved,
-      };
-    });
-    if (entry.completion) {
-      const { suspenseAccountId, suspenseAmountUnits } = entry.completion;
-      changes.set(suspenseAccountId, changes.get(suspenseAccountId) - BigInt(suspenseAmountUnits));
-    }
-    return { ...transactionSummary(entry), lines };
-  });
-  return {
-    anchorAccountId: config.anchorAccountId,
-    transactions,
-    accountChanges: [...changes].map(([accountId, amount]) => ({ accountId, amountUnits: amount.toString() })),
-    reconciliation: reconciliationValidation,
-  };
-}
-
 export async function previewTransactionImport({ pool, personId, sourceSystem, transactions,
-  reconciliation = null, knownBalanceAssertions = [], importReview = null, anchoredJobId = null,
+  reconciliation = null, knownBalanceAssertions = [], importReview = null,
   maximumTransactions = TRANSACTION_IMPORT_MAX_TRANSACTIONS,
   maximumLineItems = TRANSACTION_IMPORT_MAX_LINE_ITEMS }) {
   const normalized = normalizeTransactionImport({ sourceSystem, transactions,
@@ -1118,28 +1096,10 @@ export async function previewTransactionImport({ pool, personId, sourceSystem, t
   normalized.importReview = normalizeImportReview(importReview, normalized.transactions);
   return withPoolTransaction(pool, async (connection) => {
     await pruneOwnerAccountingImportPlans(connection, personId);
-    if (anchoredJobId != null) {
-      normalized.anchoredImport = await loadAnchoredImport(connection, personId, anchoredJobId, true);
-      if (!["ready", "processing"].includes(normalized.anchoredImport.status)) {
-        throw importError("The related-accounts import already has a preview or has been posted.", "ANCHORED_IMPORT_ALREADY_PREVIEWED");
-      }
-      if (normalized.reconciliation?.accountIds.some((id) => id !== normalized.anchoredImport.anchorAccountId)) {
-        throw importError("Balance assertions for this plan must belong to the anchor account.", "INVALID_ANCHORED_RECONCILIATION");
-      }
-    } else if (normalized.transactions.some((transaction) => transaction.replaceSuspenseLineId != null)) {
-      throw importError("A saved related-accounts import is required to replace suspense.", "ANCHORED_IMPORT_REQUIRED");
-    }
     const entries = await analyzeTransactionImport(connection, personId, normalized, false);
     if (entries.some((entry) => entry.status === "rejected")) return summarize(normalized, entries);
-    if (normalized.anchoredImport) {
-      await validateAnchoredEntries(connection, personId, normalized.anchoredImport, entries, false);
-    }
     const reconciliationValidation = await validateReconciliation(connection, personId,
       normalized.reconciliation, entries);
-    if (normalized.anchoredImport && reconciliationValidation && !reconciliationValidation.passed) {
-      throw importError("The proposed anchor movements do not match the supplied balance interval.",
-        "ANCHORED_IMPORT_BALANCE_MISMATCH", reconciliationValidation);
-    }
     const balanceAssertions = await inspectKnownBalanceAssertions(connection, personId,
       normalized.knownBalanceAssertions);
 
@@ -1151,6 +1111,7 @@ export async function previewTransactionImport({ pool, personId, sourceSystem, t
     const preview = { ...summarize(normalized, entries),
       ...(balanceAssertions.length ? { balanceAssertions } : {}),
       ...(reconciliationValidation == null ? {} : { reconciliationValidation }) };
+    const exchangeExample = summarizeExchangeExample(entries);
     const transactionSummary = {
       transactionsCreated: preview.wouldCreateTransactionCount,
       transactionsReused: preview.wouldReuseTransactionCount,
@@ -1159,9 +1120,7 @@ export async function previewTransactionImport({ pool, personId, sourceSystem, t
       lineItemsReused: preview.wouldReuseLineItemCount,
       rejectedTransactions: preview.rejectedTransactionCount,
       statementSummary: statementReviewSummary(normalized, entries, balanceAssertions),
-      ...(normalized.anchoredImport ? {
-        anchoredReview: anchoredImportReview(normalized.anchoredImport, entries, reconciliationValidation),
-      } : {}),
+      ...(exchangeExample ? { exchangeExample } : {}),
     };
     const previewHash = payloadHash(JSON.stringify(preview));
     await connection.query(
@@ -1172,13 +1131,6 @@ export async function previewTransactionImport({ pool, personId, sourceSystem, t
       [importPlanId, personId, normalized.sourceSystem, payloadHash(payloadJson), previewHash,
         payloadJson, JSON.stringify(transactionSummary), expiresAt],
     );
-    if (normalized.anchoredImport) {
-      await connection.query(
-        `UPDATE accounting_statement_import_jobs SET import_plan_id = ?, job_status = 'preview_ready',
-                updated_at = UTC_TIMESTAMP(6) WHERE owner_person_id = ? AND statement_import_job_id = ?`,
-        [importPlanId, personId, anchoredJobId],
-      );
-    }
     return {
       ...summarize(normalized, entries, { importPlanId, expiresAt: expiresAtDate.toISOString() }),
       ...(balanceAssertions.length ? { balanceAssertions } : {}),
@@ -1260,6 +1212,7 @@ function importReviewView(normalized, plan) {
     sourceSystem: normalized.sourceSystem,
     signInterpretation: review.signInterpretation ?? null,
     signsReversed: Boolean(review.signsReversed),
+    ...(normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId) ? { containsExchanges: true } : {}),
     statementSummary: storedSummary.statementSummary ?? null,
     rows,
     includedCount: rows.filter((row) => row.decision === "include").length,
@@ -1365,7 +1318,8 @@ export async function reverseTransactionImportReviewSigns({ pool, personId, impo
       throw importError("Transaction import review not found for this account.",
         "IMPORT_REVIEW_NOT_FOUND", undefined, 404);
     }
-    if (normalized.sourceSystem !== "single_account_transaction_list") {
+    if (normalized.sourceSystem !== "single_account_transaction_list"
+      || normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId)) {
       throw importError("Only a transaction-list review can reverse every movement sign.",
         "IMPORT_REVIEW_SIGN_REVERSAL_UNAVAILABLE", undefined, 409);
     }
@@ -1404,27 +1358,6 @@ async function insertImportedRates(connection, personId, transactionId, rates) {
       [personId, transactionId, rate.fromUnits, rate.fromCurrencyId, rate.toUnits, rate.toCurrencyId],
     );
   }
-}
-
-async function completeAnchoredTransaction(connection, personId, sourceSystem, entry) {
-  const { transactionId, suspenseLineItemId, preservedAccountId, suspenseMemo } = entry.completion;
-  const { resolved } = entry;
-  await connection.query(
-    `INSERT INTO accounting_anchored_import_matches
-      (owner_person_id, transaction_id, source_system, source_id, source_fingerprint,
-       original_suspense_line_item_id, original_suspense_memo)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [personId, transactionId, sourceSystem, resolved.externalId, resolved.fingerprint, suspenseLineItemId, suspenseMemo],
-  );
-  await insertImportedPostings(connection, personId, transactionId, {
-    ...resolved, lineItems: resolved.lineItems.filter((line) => line.accountId !== preservedAccountId),
-  });
-  await connection.query("DELETE FROM line_items WHERE line_item_id = ? AND transaction_id = ?",
-    [suspenseLineItemId, transactionId]);
-  await insertImportedRates(connection, personId, transactionId, resolved.rates);
-  await validateTransaction(connection, transactionId, personId, { lock: true });
-  await connection.query("UPDATE transactions SET UpdatedAt = CURRENT_TIMESTAMP() WHERE transaction_id = ?", [transactionId]);
-  return transactionId;
 }
 
 export async function insertImportedTransaction(connection, personId, sourceSystem, resolved) {
@@ -1569,20 +1502,10 @@ export async function commitTransactionImportPlan({ pool, personId, importPlanId
       return { failure: importError("Valuation rules changed; review a new import preview.",
         "IMPORT_PLAN_VALUATION_CHANGED") };
     }
-    const anchor = normalized.anchoredImport;
-    if (anchor) {
-      anchor.settings = readAnchoredImportSettings(anchor.settings);
-      const current = await loadAnchoredImport(connection, personId, anchor.jobId, true);
-      if (current.status !== "preview_ready" || current.planId !== resolvedPlanId
-        || current.anchorAccountId !== anchor.anchorAccountId || current.evidenceFileId !== anchor.evidenceFileId
-        || JSON.stringify(current.settings) !== JSON.stringify(anchor.settings)) {
-        throw importError("The related-accounts import has changed.", "ANCHORED_IMPORT_CHANGED");
-      }
+    if (normalized.anchoredImport) {
+      throw importError("Restart this import from its saved source evidence.", "RETIRED_IMPORT_MODE");
     }
     const entries = await analyzeTransactionImport(connection, personId, normalized, true);
-    if (anchor && !entries.some((entry) => entry.status === "rejected")) {
-      await validateAnchoredEntries(connection, personId, anchor, entries, true);
-    }
     if (entries.some((entry) => entry.status === "rejected")) {
       const details = summarize(normalized, entries);
       await connection.query(
@@ -1608,27 +1531,10 @@ export async function commitTransactionImportPlan({ pool, personId, importPlanId
     }
     const reconciliationValidation = await validateReconciliation(connection, personId,
       normalized.reconciliation ?? null, entries);
-    if (anchor && reconciliationValidation && !reconciliationValidation.passed) {
-      throw importError("The anchor balance has changed since preview.", "ANCHORED_IMPORT_BALANCE_MISMATCH",
-        reconciliationValidation);
-    }
-
     for (const entry of entries) {
       if (entry.status !== "planned") continue;
-      entry.transactionId = entry.completion
-        ? await completeAnchoredTransaction(connection, personId, normalized.sourceSystem, entry)
-        : await insertImportedTransaction(connection, personId, normalized.sourceSystem, entry.resolved);
+      entry.transactionId = await insertImportedTransaction(connection, personId, normalized.sourceSystem, entry.resolved);
       entry.status = "created";
-    }
-    if (anchor) {
-      for (const entry of entries) {
-        if (entry.transactionId != null) await linkAnchoredEvidence(connection, anchor, entry.transactionId);
-      }
-      await connection.query(
-        `UPDATE accounting_statement_import_jobs SET job_status = 'committed',
-          committed_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
-          WHERE owner_person_id = ? AND statement_import_job_id = ?`, [personId, anchor.jobId],
-      );
     }
     const balanceAssertions = await inspectKnownBalanceAssertions(connection, personId,
       normalized.knownBalanceAssertions ?? [], { commit: true });
