@@ -3753,6 +3753,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
         </div> : <small>{review.rows.length} proposed rows ({review.includedCount} included · {review.excludedCount} excluded) · {importReviewDateRange(review)}</small>}
         {review.signInterpretation && <small><b>Sign interpretation:</b> {review.signInterpretation.summary}
           {review.signsReversed ? " Signs have been reversed by the user in this preview." : ""}</small>}
+        {review.exchangeDetailsStale && <small role="status">Exchange postings have changed since this preview was saved. Prepare a new preview before posting.</small>}
         <small>Saved in this account register. Review the highlighted rows below, then accept to post them. Expires {formatImportReviewExpiry(review.expiresAt)}.</small></div>
       <div className="register-heading-actions">
         {review.sourceSystem === "single_account_transaction_list" && !review.containsExchanges && <button type="button"
@@ -3760,7 +3761,7 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
           onClick={() => void reverseImportReviewSigns(review)}>
           {importReviewBusy === `${review.importPlanId}:reverse-signs` ? "Reversing…"
             : review.signsReversed ? "Restore original signs" : "Reverse all movement signs"}</button>}
-        <button type="button" className="primary" disabled={importReviewBusy !== ""}
+        <button type="button" className="primary" disabled={importReviewBusy !== "" || review.exchangeDetailsStale}
           onClick={() => void acceptImportReview(review)}>
           {importReviewBusy === review.importPlanId ? "Accepting…" : "Accept import settings"}</button>
       </div>
@@ -3982,9 +3983,9 @@ function AccountRegister({ account, accounts, currencies, entries, assertions, l
                 <td className="amount">{row.row.otherLines.map((line, index) => {
                   const splitAccount = accountByFullName.get(line.accountFullName);
                   return <span className="import-other-amount" key={`${line.accountFullName}-${index}`}>
-                    <small>{otherAccounts.length > 1 ? line.accountFullName : ""}</small>
+                    <small>{(line.currencyCode && line.memo) || (otherAccounts.length > 1 ? line.accountFullName : "")}</small>
                     {splitAccount ? signedAccountMovement(decimalToUnits(line.amountDecimal, splitAccount.scale), splitAccount)
-                      : `${line.amountDecimal} ${account.currencyCode}`}</span>;
+                      : `${line.amountDecimal} ${line.currencyCode ?? account.currencyCode}`}</span>;
                 })}</td>
                 <td title={otherAccounts.join("\n") || undefined}>
                   {otherAccounts.length === 1 ? otherAccounts[0] : otherAccounts.length > 1 ? "Split" : "—"}</td>

@@ -141,6 +141,7 @@ export type TransactionImportReview = {
   } | null;
   signsReversed: boolean;
   containsExchanges?: boolean;
+  exchangeDetailsStale?: boolean;
   statementSummary: {
     beginningDate: string | null;
     beginningAmountUnits: string | null;
@@ -173,7 +174,7 @@ export type TransactionImportReview = {
     confidence: string | null;
     reason: string | null;
     matchedTransactionIds: number[];
-    otherLines: Array<{ accountFullName: string; amountDecimal: string; memo: string | null }>;
+    otherLines: Array<{ accountFullName: string; amountDecimal: string; memo: string | null; currencyCode?: string }>;
   }>;
 };
 

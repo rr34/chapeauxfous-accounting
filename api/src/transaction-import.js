@@ -896,6 +896,17 @@ function summarizeExchangeExample(entries) {
   };
 }
 
+function exchangeReviewSplits(entries) {
+  return entries.filter(({ resolved }) => resolved?.exchangeReferenceSourceId !== undefined)
+    .map(({ resolved }) => ({
+      externalId: resolved.externalId,
+      otherLines: resolved.lineItems.slice(1).map((line) => ({
+        accountFullName: line.accountFullName, amountDecimal: line.amountDecimal,
+        currencyCode: line.accountCurrencyCode, memo: line.memo,
+      })),
+    }));
+}
+
 async function saveChangedImportReview(connection, personId, normalized, plan) {
   const entries = await analyzeTransactionImport(connection, personId, normalized, false);
   if (entries.some((entry) => entry.status === "rejected")) {
@@ -903,6 +914,8 @@ async function saveChangedImportReview(connection, personId, normalized, plan) {
       "IMPORT_PLAN_NO_LONGER_VALID", summarize(normalized, entries), 409);
   }
   normalized.previewResolutionDigest = importResolutionDigest(entries);
+  const resolvedExchangeSplits = exchangeReviewSplits(entries);
+  if (resolvedExchangeSplits.length) normalized.exchangeReviewSplits = resolvedExchangeSplits;
   const reconciliationValidation = await validateReconciliation(connection, personId,
     normalized.reconciliation ?? null, entries);
   const balanceAssertions = await inspectKnownBalanceAssertions(connection, personId,
@@ -1109,6 +1122,8 @@ export async function previewTransactionImport({ pool, personId, sourceSystem, t
     const expiresAtDate = new Date(Date.now() + 24 * 60 * 60 * 1000);
     const expiresAt = mariaDbUtcTimestamp(expiresAtDate);
     normalized.previewResolutionDigest = importResolutionDigest(entries);
+    const resolvedExchangeSplits = exchangeReviewSplits(entries);
+    if (normalized.importReview && resolvedExchangeSplits.length) normalized.exchangeReviewSplits = resolvedExchangeSplits;
     const payloadJson = JSON.stringify(normalized);
     const preview = { ...summarize(normalized, entries),
       ...(balanceAssertions.length ? { balanceAssertions } : {}),
@@ -1180,10 +1195,11 @@ export async function getTransactionImportPlan({ pool, personId, importPlanId })
   });
 }
 
-function importReviewView(normalized, plan) {
+function importReviewView(normalized, plan, exchangeDetailsStale = false) {
   const review = normalized.importReview;
   if (review == null) return null;
   const decisions = new Map(review.decisions.map((decision) => [decision.externalId, decision]));
+  const exchangeSplits = new Map((normalized.exchangeReviewSplits ?? []).map((entry) => [entry.externalId, entry.otherLines]));
   const rows = normalized.transactions.map((transaction) => {
     const decision = decisions.get(transaction.externalId);
     const statementLine = transaction.lineItems[0];
@@ -1199,7 +1215,7 @@ function importReviewView(normalized, plan) {
       confidence: decision?.confidence ?? null,
       reason: decision?.reason ?? null,
       matchedTransactionIds: decision?.matchedTransactionIds ?? [],
-      otherLines: transaction.lineItems.slice(1).map((line) => ({
+      otherLines: exchangeSplits.get(transaction.externalId) ?? transaction.lineItems.slice(1).map((line) => ({
         accountFullName: line.accountFullName, amountDecimal: line.amountDecimal, memo: line.memo,
       })),
     };
@@ -1215,6 +1231,7 @@ function importReviewView(normalized, plan) {
     signInterpretation: review.signInterpretation ?? null,
     signsReversed: Boolean(review.signsReversed),
     ...(normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId !== undefined) ? { containsExchanges: true } : {}),
+    ...(exchangeDetailsStale ? { exchangeDetailsStale: true } : {}),
     statementSummary: storedSummary.statementSummary ?? null,
     rows,
     includedCount: rows.filter((row) => row.decision === "include").length,
@@ -1245,7 +1262,14 @@ export async function listAccountTransactionImportReviews({ pool, personId, acco
       const key = String(normalized.importReview.statementId);
       if (seenStatements.has(key)) continue;
       seenStatements.add(key);
-      reviews.push(importReviewView(normalized, plan));
+      let exchangeDetailsStale = false;
+      if (!normalized.exchangeReviewSplits
+          && normalized.transactions.some((transaction) => transaction.exchangeReferenceSourceId !== undefined)) {
+        const entries = await analyzeTransactionImport(connection, personId, normalized);
+        exchangeDetailsStale = importResolutionDigest(entries) !== normalized.previewResolutionDigest;
+        if (!exchangeDetailsStale) normalized.exchangeReviewSplits = exchangeReviewSplits(entries);
+      }
+      reviews.push(importReviewView(normalized, plan, exchangeDetailsStale));
     }
     return reviews;
   });

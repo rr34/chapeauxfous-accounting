@@ -1,4 +1,5 @@
 import { signedFixtureUnits } from "./posting-fixtures.js";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -1140,11 +1141,30 @@ test("standard account import values a sale before adding cash to suspense", asy
   { code: "DUPLICATE_EXCHANGE_SOURCE_ROW" });
   const { transactions } = compileSingleAccountStatementImport({ ...settings, lines: [sale, receipt] });
   const options = { pool, personId: 7, sourceSystem: "single_account_transaction_list", transactions };
-  const preview = await previewTransactionImport(options);
+  const preview = await previewTransactionImport({ ...options, importReview: { accountId: 30, statementId: "coinbase-register" } });
   assert.equal(preview.readyToCommit, true);
   const example = preview.summary.exchangeExample;
   assert.equal(example.postings[0].quote.toDecimal, "50000");
   assert.deepEqual(example.postings.slice(1).map(({ amount }) => amount), ["3700.63", "-2.00", "51.37"]);
+  const readReview = async () => (await listAccountTransactionImportReviews({ pool, personId: 7, accountId: 30 }))[0];
+  const plannedSplits = (await readReview()).rows[0].otherLines;
+  assert.deepEqual(plannedSplits.map(({ amountDecimal, currencyCode, memo }) => [amountDecimal, currencyCode, memo]),
+    [["3700.63", "USD", null], ["-2.00", "USD", "Stated fee"], ["51.37", "USD", "Spread"]]);
+
+  // Reopening an earlier preview recovers its exchange postings only when its valuation still matches.
+  const plan = pool.state.plans.get(preview.importPlanId);
+  const legacy = JSON.parse(plan.payload_json);
+  delete legacy.exchangeReviewSplits;
+  plan.payload_json = JSON.stringify(legacy);
+  plan.payload_sha256 = createHash("sha256").update(plan.payload_json).digest("hex");
+  assert.deepEqual((await readReview()).rows[0].otherLines, plannedSplits);
+  const quote = pool.state.referenceRates[0];
+  quote.to_units = "5010000";
+  const stale = await readReview();
+  assert.equal(stale.exchangeDetailsStale, true);
+  assert.equal(stale.rows[0].otherLines.some(({ memo }) => memo === "Spread"), false);
+  quote.to_units = "5000000";
+
   const result = await commitTransactionImportPlan({ pool, personId: 7, importPlanId: preview.importPlanId });
   assert.equal(result.createdTransactionCount, 2);
   assert.deepEqual(pool.state.lineItems.map(({ account_id, amount_units }) => [account_id, amount_units]),
