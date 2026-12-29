@@ -1243,6 +1243,18 @@ test("the MCP exposes scoped tool and object contracts", async () => {
     "balance_date_meaning"), false);
   assert.match(statementGuide.structuredContent.rules.join(" "),
     /never saves an opening balance.*only a closing date and closing balance can create one/i);
+  const statementInputUri = statementJobFixture().sourceRef;
+  const templates = await client.listResourceTemplates();
+  const statementInputTemplate = templates.resourceTemplates.find(({ name }) =>
+    name === "accounting-statement-import-request");
+  assert.equal(statementInputTemplate._meta["agent-slayer/request-input"], 1);
+  const statementInput = await client.readResource({ uri: statementInputUri });
+  const requestInput = JSON.parse(statementInput.contents[0].text);
+  assert.equal(requestInput.sourceRef, statementInputUri);
+  assert.equal(requestInput.objects[0].status, "ready");
+  assert.match(requestInput.summary, /complete original evidence/);
+  assert.deepEqual(requestInput.evidenceDownloads, [statementJobFixture().download]);
+
   const statementJobObjects = await client.callTool({
     name: "list_statement_import_job_objects", arguments: {
       statement_import_job_id: "728c67d8-37b6-4ef0-9c5a-16150fb1f1b3",

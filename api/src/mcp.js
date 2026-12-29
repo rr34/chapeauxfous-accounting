@@ -989,6 +989,33 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
   });
   const resourceTemplate = (uri) => new ResourceTemplate(uri, { list: undefined });
 
+  server.registerResource("accounting-statement-import-request",
+    resourceTemplate("accounting://statement-import-jobs/{statementImportJobId}"), {
+      title: "Accounting evidence import request",
+      description: "The exact saved import job, account settings, and complete original evidence for request assembly.",
+      mimeType: "application/json",
+      _meta: { "agent-slayer/request-input": 1 },
+    }, async (uri, { statementImportJobId }) => {
+      const job = await accounting.getStatementImportJob({ pool, personId, statementImportJobId });
+      const { account, evidenceFile, exchangeImport, restartRequired } = job;
+      const summary = [
+        `Accounting import job for ${account.displayName} (${account.currencyCode}, ${account.type}). Status: ${job.status}.`,
+        `Source evidence: ${evidenceFile.fileName} (${evidenceFile.mediaType}). Process the complete original evidence for the workflow requested by the user.`,
+        exchangeImport
+          ? `Saved exchange settings: reference rate source ${exchangeImport.referenceRateSourceId}, fee account ${exchangeImport.feeAccountId}, settlement currency ${exchangeImport.settlementCurrencyId}, maximum quote age ${exchangeImport.maximumQuoteAgeMinutes} minutes.`
+          : null,
+        restartRequired ? "This retired import job must be restarted from its saved evidence in Accounting." : null,
+        "For an import preparation request, create one pending preview for review.",
+      ].filter(Boolean).join("\n");
+      return entityResource(uri, {
+        contractVersion: 1,
+        sourceRef: uri.href,
+        summary,
+        objects: [statementJobObject(job), account, evidenceFile],
+        evidenceDownloads: [job.download],
+      });
+    });
+
   server.registerResource("accounting-currency", resourceTemplate("accounting://currencies/{currencyId}"), {
     title: "Accounting currency or unit",
     description: "One currently accessible global or owner-scoped accounting unit by stable Accounting ID.",
@@ -3309,7 +3336,7 @@ export function createAccountingMcpServer({ personId, pool, artifactRoot, eviden
 
   registerTool("get_statement_import_job", {
     title: "Read statement import job",
-    description: "Inspect the current metadata and status of one already-identified one-account evidence job without starting or continuing its processing. Do not select this tool in the normal initial processing path: after resolution, call the start tool named by the copied handoff. This read returns no evidence download descriptor; an idempotent start call is the sole way to obtain or regain the authenticated byte-access contract.",
+    description: "Inspect the current metadata and status of one already-identified one-account evidence job without starting or continuing its processing. Do not select this tool in the normal initial processing path: after resolution, call the start tool named by the copied handoff. This read returns no evidence download descriptor. The job URI is also a read-only MCP request resource with the complete evidence download descriptor. The start tool continues to return the descriptor for clients that did not read that resource.",
     inputSchema: { statement_import_job_id: z.string().trim().uuid() },
     outputSchema: statementImportJobOutput,
     annotations: readOnly,

@@ -192,7 +192,7 @@ function copiedPrompt(id, mediaType) {
     "",
     `accounting://statement-import-jobs/${id}`,
     "",
-    `Use the Accounting MCP to resolve this exact work item, obtain the ${source} and current statement extraction requirements, and create a pending import preview. Do not commit the preview. Stop after reporting the summary and asking for my approval.`,
+    `Use the attached ${source} and the saved account settings to prepare one pending statement import preview. Do not commit the preview. Stop after reporting the summary and asking for my approval.`,
   ].join("\n");
 }
 
@@ -202,7 +202,7 @@ function transactionListCopiedPrompt(id) {
     "",
     `accounting://statement-import-jobs/${id}`,
     "",
-    "Use the Accounting MCP to start this exact work item as a transaction-list import, retrieve its complete source evidence, and extract the dated movements for the already-selected account. The copied source may contain headings, categories, formatting, navigation, summaries, or other irrelevant text; discard anything that is not needed for the transactions. Keep useful merchant or transaction text in available_text when it helps identify the movement, but do not invent categories. Create a pending import preview, do not commit it, and stop after reporting the summary and asking for my approval.",
+    "Use the attached source evidence and saved account settings to extract the dated movements for the already-selected account. The copied source may contain headings, categories, formatting, navigation, summaries, or other irrelevant text; discard anything that is not needed for the transactions. Keep useful merchant or transaction text in available_text when it helps identify the movement, but do not invent categories. Create a pending import preview, do not commit it, and stop after reporting the summary and asking for my approval.",
   ].join("\n");
 }
 
